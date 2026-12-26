@@ -240,9 +240,10 @@ impl AlignmentSimulation {
             let vis = &tooth_vidxs[&fdi];
             let centroid = centroids[&fdi];
 
-            // 3a. Centered FACC vertical long axis (cervical 20% -> occlusal/incisal 20%
-            //     computed on the central 60% mesiodistal band so asymmetric marginal ridges or
-            //     palatal gingiva never tilt or shift the vertical axis)
+            // 3a. Vertical long axis (midline / FACC) from the mesial & distal contact points:
+            //     1) Take mesial (P_M) and distal (P_D) contact points at the same height.
+            //     2) Trace the line P_M -> P_D and find its exact midpoint M.
+            //     3) Launch the perpendicular axis from M in the crown's buccal/labial plane.
             let prev_c = if idx > 0 {
                 centroids[&present[idx - 1]]
             } else {
@@ -261,40 +262,90 @@ impl AlignmentSimulation {
                 e_lr
             };
 
-            let mut md_coords: Vec<(f64, usize)> = vis
+            let mut h_all: Vec<(f64, usize)> = vis
                 .iter()
-                .map(|&vi| ((mesh.positions[vi] - centroid).dot(rough_md), vi))
+                .map(|&vi| ((mesh.positions[vi] - arch_center).dot(n_occ), vi))
                 .collect();
-            md_coords.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let c_lo = md_coords.len() / 5;
-            let c_hi = (md_coords.len() * 4 / 5).max(c_lo + 1);
-            let central_vis = &md_coords[c_lo..c_hi];
+            h_all.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-            let mut h_pairs: Vec<(f64, DVec3)> = central_vis
-                .iter()
-                .map(|&(_, vi)| {
-                    let p = mesh.positions[vi];
-                    ((p - arch_center).dot(n_occ), p)
-                })
-                .collect();
-            h_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (min_anat_w, max_anat_w) = anatomical_md_bounds_mm(fdi);
+            let (p_m_raw, p_d_raw) = if let Some(&(pa, pb)) = md_overrides.get(&fdi) {
+                if (pb - pa).dot(rough_md) >= 0.0 {
+                    (pa, pb)
+                } else {
+                    (pb, pa)
+                }
+            } else {
+                // Mid-crown contact band (35%–75% of crown height along n_occ)
+                let b_lo = h_all.len() * 35 / 100;
+                let b_hi = (h_all.len() * 75 / 100).max(b_lo + 1);
+                let contact_band = &h_all[b_lo..b_hi];
 
-            let band_n = (h_pairs.len() / 5).max(1);
-            let ging_base: DVec3 =
-                h_pairs[..band_n].iter().map(|(_, p)| *p).sum::<DVec3>() / (band_n as f64);
-            let occ_peak: DVec3 = h_pairs[h_pairs.len() - band_n..]
-                .iter()
-                .map(|(_, p)| *p)
-                .sum::<DVec3>()
-                / (band_n as f64);
+                let mut md_pairs: Vec<(f64, DVec3)> = contact_band
+                    .iter()
+                    .map(|&(_, vi)| {
+                        let p = mesh.positions[vi];
+                        ((p - centroid).dot(rough_md), p)
+                    })
+                    .collect();
+                md_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
 
-            let raw_vert = (occ_peak - ging_base).normalize_or_zero();
-            // Reject extreme tilted axes (e.g. clipped terminal molars or mucosal bleed)
-            let e_vert = if raw_vert.length_squared() > 0.5 && raw_vert.dot(n_occ) > 0.82 {
-                raw_vert
-            } else if raw_vert.length_squared() > 0.5 && raw_vert.dot(n_occ) > 0.55 {
-                // Blend softly toward occlusal normal so visual axis stays anatomically grounded
-                (raw_vert * 0.4 + n_occ * 0.6).normalize()
+                // Outer 10% centroids on each side of the contact band -> stable P_M and P_D
+                let end_n = (md_pairs.len() / 10).max(1);
+                let pm: DVec3 =
+                    md_pairs[..end_n].iter().map(|(_, p)| *p).sum::<DVec3>() / (end_n as f64);
+                let pd: DVec3 = md_pairs[md_pairs.len() - end_n..]
+                    .iter()
+                    .map(|(_, p)| *p)
+                    .sum::<DVec3>()
+                    / (end_n as f64);
+                (pm, pd)
+            };
+
+            // Level both contact points to the exact same height along n_occ
+            let h_contact =
+                0.5 * ((p_m_raw - arch_center).dot(n_occ) + (p_d_raw - arch_center).dot(n_occ));
+            let p_m = p_m_raw + n_occ * (h_contact - (p_m_raw - arch_center).dot(n_occ));
+            let p_d = p_d_raw + n_occ * (h_contact - (p_d_raw - arch_center).dot(n_occ));
+
+            // Midpoint M of the leveled mesial-distal contact chord
+            let m_contact = 0.5 * (p_m + p_d);
+            let t_md = {
+                let d = (p_d - p_m).normalize_or_zero();
+                if d.length_squared() > 0.5 {
+                    d
+                } else {
+                    rough_md
+                }
+            };
+
+            // Outward buccal/labial normal of the crown (pointing away from arch interior)
+            let mut outward = t_md.cross(n_occ).normalize_or_zero();
+            if outward.dot(centroid - arch_center) < 0.0 {
+                outward = -outward;
+            }
+            let mut lab_n_sum = DVec3::ZERO;
+            for &vi in vis {
+                let vn = mesh.normals[vi];
+                if vn.dot(outward) > 0.35 {
+                    lab_n_sum += vn;
+                }
+            }
+            let n_lab = if lab_n_sum.length_squared() > 1e-6 {
+                lab_n_sum.normalize()
+            } else {
+                outward
+            };
+
+            // Perpendicular axis launched from midpoint M (follows crown torque/tip cleanly)
+            let mut v_perp = n_lab.cross(t_md).normalize_or_zero();
+            if v_perp.dot(n_occ) < 0.0 {
+                v_perp = -v_perp;
+            }
+            let e_vert = if v_perp.length_squared() > 0.5 && v_perp.dot(n_occ) > 0.72 {
+                v_perp
+            } else if v_perp.length_squared() > 0.5 && v_perp.dot(n_occ) > 0.45 {
+                (v_perp * 0.5 + n_occ * 0.5).normalize()
             } else {
                 n_occ
             };
@@ -307,24 +358,14 @@ impl AlignmentSimulation {
                 e_lr
             };
 
-            // 3b. Mesiodistal axis & exact incompressible width (5%-95% span + anatomical bounds
-            //     so stray boundary triangles can never inflate a crown and open fake diastemas)
-            let (min_anat_w, max_anat_w) = anatomical_md_bounds_mm(fdi);
+            // 3b. Exact incompressible mesiodistal width & pivot at contact midpoint M
             let (e_md, width_mm, pivot) = if let Some(&(pa, pb)) = md_overrides.get(&fdi) {
-                let mut md = pb - pa;
-                let w = md.length().clamp(min_anat_w, max_anat_w);
-                md -= e_vert * md.dot(e_vert);
-                let mut md_dir = if md.length_squared() > 1e-6 {
-                    md.normalize()
-                } else {
-                    tan_hint
-                };
+                let w = (pb - pa).length().clamp(min_anat_w, max_anat_w);
+                let mut md_dir = t_md;
                 if md_dir.dot(tan_hint) < 0.0 {
                     md_dir = -md_dir;
                 }
-                let mid_override = 0.5 * (pa + pb);
-                let occ_shift = (centroid - mid_override).dot(n_occ);
-                (md_dir, w, mid_override + n_occ * occ_shift)
+                (md_dir, w, m_contact)
             } else {
                 let u_loc = tan_hint;
                 let v_loc = e_vert.cross(u_loc).normalize();
@@ -378,9 +419,7 @@ impl AlignmentSimulation {
                     })
                     .unwrap_or(measured_w);
 
-                let md_center_offset = 0.5 * (p_lo + p_hi);
-                let true_pivot = centroid + md_dir * md_center_offset;
-                (md_dir, w, true_pivot)
+                (md_dir, w, m_contact)
             };
 
             locals.insert(
