@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Local-first digital orthodontics desktop, CLI &amp; MCP suite written in Rust.</strong><br/>
-  3D intraoral STL viewer · Orthodontics (Bolton &amp; arch discrepancy) · Kabsch + Trimmed ICP · Crown segmentation · Chairside outcome simulator · 2D Cephalometry · Clinical photography · Opt-in local SQLite patient vault.
+  3D intraoral STL viewer · Orthodontics (Bolton &amp; arch discrepancy) · Kabsch + Trimmed ICP · Crown segmentation · Chairside outcome simulator · 2D Cephalometry · 9-view Clinical photography · Encrypted local patient vault (`XChaCha20-Poly1305`).
 </p>
 
 ---
@@ -19,7 +19,7 @@
 
 ## Core Principles
 
-- **100% Local & Privacy-First**: Runs entirely on your machine with no cloud uploads and no telemetry. In **Quick Analysis** (no active patient), everything stays in memory with zero patient files written to disk. When a case is created or selected for a patient, OrthoCraft stores that patient's records (visits, STLs, segmentation cache, radiographs, landmarks, calibrations, clinical photos/edits, and 3D metrics) in a local SQLite + media vault on disk, including automatic saving of work in progress. No patient data ever leaves this machine.
+- **100% Local & Privacy-First (Zero-Knowledge Encrypted Vault)**: Runs entirely on your machine with no cloud uploads and no telemetry. In **Quick Analysis** (no active patient), everything stays in memory with zero patient files written to disk. When a case is created or selected for a patient, OrthoCraft encrypts all patient records, STLs, radiographs, photos, and segmentation caches at rest using **XChaCha20-Poly1305** (AEAD) + **Argon2id** Recovery Key wrapping + native OS Keychain (**macOS Keychain**, **Windows Credential Manager**, **Linux Secret Service**), decrypting directly into RAM with zero plaintext temp files. No patient data ever leaves this machine.
 - **Double-Precision Geometry (`f64`)**: All mesh operations, BVH raycasting, 3D caliper distances, Kabsch/ICP registration, and orthodontic calculations run in `f64` for numerical stability, converting to `f32` only for GPU rendering.
 - **Native GPU Performance**: Built with `eframe` / `egui` and a native `wgpu` renderer (Metal on macOS Apple Silicon, Vulkan on Linux/Windows, DX12 on Windows) capable of orbiting 1.4M+ triangle intraoral scans smoothly.
 - **Unidirectional Headless Architecture (`GUI = CLI = MCP`)**: Geometry, orthodontic math, cephalometry, and SQLite persistence live in headless Rust crates with zero UI/GPU dependencies—invocable identically from the desktop app, CLI, or stdio MCP server (for scripts and AI agents).
@@ -57,9 +57,12 @@
 - **Optional 1-Click Auto-Tracing (`CEPHA29`)**: Downloads `landmarks-cepha29.int8.onnx` on demand from Hugging Face and runs locally via `ort`, with **`★ PT`** and **`★ Xi`** highlighted for priority manual placement/review.
 - **Clinical Panels & Export**: **Steiner**, **Ricketts**, **Palatal & Soft Tissue (E-Line)**, and **Björk–Jarabak** using **Chilean-Latin norms (Wang et al., 2023)** alongside classical norms. Exports directly to **Markdown** and **PDF**.
 
-### 6. Clinical Photography (`Fotografías`) & Local Patient Vault (`Pacientes`)
-- **8-View Orthodontic Photo Grid**: 3 extraorals + 5 intraorals with non-destructive mirror flip (H/V), 90° rotation, brightness/contrast, horizon/occlusal alignment grid, and **4×2 Clinical Collage PNG export**.
-- **Local Encrypted Patient Vault (`orthocraft-vault`)**: When a patient is active, imported STLs, radiographs, clinical photos, segmentation caches, cephalometry landmarks/calibrations, and 3D metrics are automatically encrypted at rest (**XChaCha20-Poly1305** AEAD, **Argon2id** Recovery Key wrapping, and transparent **macOS Keychain** unlock) in `~/Library/Application Support/OrthoCraft/` (`vault.db` + `vault.header.json` + `patients/patient_<id>/*.enc`). Deleting a patient removes both their database record and local encrypted media folder.
+### 6. Clinical Photography (`Fotografías`)
+- **9-View Orthodontic Cross Montage**: 4 extraoral carnet 3:4 views (`Frontal Reposo`, `Frontal Sonrisa`, `Perfil`, `Perfil 3/4`) + 5 intraoral views arranged in clinical cross layout (`Oclusal Superior` / `Lateral Der. | Intraoral Frontal | Lateral Izq.` / `Oclusal Inferior`) with native `.heic`/`.heif` support, non-destructive mirror flip, rotation, brightness/contrast, **Full-Screen Lightbox** (swipe/prev-next, interactive crop & degree rotation), optional local AI (`YuNet` + `CLIP`), and **PNG Clinical Montage export**.
+
+### 7. Encrypted Local Patient Vault (`Pacientes`)
+- **Zero-Knowledge Encryption at Rest (`orthocraft-vault`)**: All patient records in SQLite (`code_or_name`, `notes`, `snapshot_json`), imported STLs, radiographs, clinical photos, and `iMeshSegNet` segmentation caches are automatically encrypted with **XChaCha20-Poly1305** AEAD (`<sha256_16>.enc`) and **Argon2id** Recovery Key wrapping (`OC-XXXX-…`).
+- **Transparent Cross-Platform OS Keychain**: Automatically unlocks via **macOS Keychain**, **Windows Credential Manager**, or **Linux Secret Service** (with manual Recovery Key fallback on any other machine). Decrypts media directly into RAM without leaving plaintext temporary files. Deleting a patient removes both their encrypted database record and local encrypted media folder.
 
 ---
 
@@ -72,7 +75,7 @@ crates/
 ├── orthocraft-ortho    # Headless orthodontic math: transverse widths, arch discrepancy, Bolton 6/12, evidence.rs
 ├── orthocraft-ceph     # Headless 2D cephalometry: Steiner, Ricketts (Wang et al. 2023 CL), Björk-Jarabak,
 │                       # CEPHA29 ONNX detector, Markdown/PDF export, evidence.rs
-├── orthocraft-vault    # Opt-in local SQLite patient & visit persistence (rusqlite)
+├── orthocraft-vault    # Encrypted local patient vault (XChaCha20-Poly1305 + Argon2id + OS Keychain + SQLite)
 ├── orthocraft-render   # Native wgpu 3D renderer (per-vertex heatmaps & FDI crown colors, Y-Up/Z-Up camera)
 ├── orthocraft-app      # Thin desktop GUI shell (eframe/egui)
 └── orthocraft-cli      # Headless CLI & stdio JSON-RPC 2.0 MCP server
@@ -129,7 +132,7 @@ No model weights are bundled in this repository. Models are stored locally in yo
 
 - [x] **Phase 1**: 3D STL viewer (`wgpu`), 3D caliper, orthodontic analysis (Bolton, discrepancy, widths), 2D Cephalometry (`CEPHA29`, Wang et al. 2023 CL norms, PDF/MD).
 - [x] **Phase 2A**: Kabsch + Trimmed ICP registration with mm distance heatmap, `iMeshSegNet` ONNX crown segmentation, guided manual `6–6` crown caliper.
-- [x] **Phase 2B**: Chairside outcome simulator (`Antes ↔ Después`), 8-view clinical photography editor & collage export, opt-in SQLite patient vault, headless CLI & MCP server.
+- [x] **Phase 2B**: Chairside outcome simulator (`Antes ↔ Después`), 9-view clinical photography cross montage & full-screen editor (`YuNet` + `CLIP` optional AI), Zero-Knowledge encrypted local patient vault (`XChaCha20-Poly1305` + `Argon2id` + OS Keychain), headless CLI & MCP server.
 - [ ] **Phase 3**: STL mesh trimming & 3D-printable model bases (zócalos), staged aligner STL export, automated facial/background AI photo alignment (`YuNet` / `MODNet`), and `Q3DC` 3D cephalometry.
 
 ---

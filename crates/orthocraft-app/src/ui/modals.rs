@@ -11,7 +11,7 @@ impl OrthoCraftApp {
         let mut close_window = false;
         let mut load_visit_id: Option<i64> = None;
 
-        egui::Window::new("Registro local de Pacientes (SQLite · Opt-in)")
+        egui::Window::new("Registro local de Pacientes (Vault Cifrada · Opt-in)")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
@@ -456,7 +456,7 @@ impl OrthoCraftApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Abre el registro local (SQLite) para gestionar pacientes, visitas y retomar STL, cefalometrías y fotografías clínicas.",
+                                "Abre la vault cifrada (XChaCha20-Poly1305 · Keychain) para gestionar pacientes, visitas y retomar STL, cefalometrías y fotografías clínicas.",
                             )
                             .size(12.0)
                             .color(TEXT_MUTED),
