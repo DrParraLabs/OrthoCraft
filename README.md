@@ -90,14 +90,53 @@ crates/
 
 ---
 
-## Quick Start
+## Installation (Build from Source)
 
-Requires Rust `1.101.0` (pinned automatically via [rust-toolchain.toml](rust-toolchain.toml)).
+> **Why build from source in `v0.1.0-preview`?**  
+> Pre-built unsigned binaries trigger **macOS Gatekeeper** and **Windows SmartScreen** warnings until notarized releases are published. Compiling locally with Rust takes ~2–3 minutes on the first run and runs natively with zero Gatekeeper warnings.
 
-### Desktop Application (Recommended: `--release` for 1M+ triangle STLs)
+### macOS (Apple Silicon & Intel)
 
 ```bash
+# 1. Install Xcode Command Line Tools & Rust (if not installed)
+xcode-select --install
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# 2. Clone & run OrthoCraft (Rust toolchain 1.101.0 is installed automatically via rust-toolchain.toml)
+git clone https://github.com/DrParraLabs/OrthoCraft.git
+cd OrthoCraft
 cargo run --release --bin OrthoCraft
+```
+
+### Windows (10 / 11)
+
+1. Install [Rust (`rustup-init.exe`)](https://rustup.rs/) with **Visual Studio C++ Build Tools**.
+2. Open PowerShell or Terminal:
+
+```powershell
+git clone https://github.com/DrParraLabs/OrthoCraft.git
+cd OrthoCraft
+cargo run --release --bin OrthoCraft
+```
+
+### Linux (Ubuntu / Debian)
+
+```bash
+# 1. Install desktop & keyring build headers + Rust
+sudo apt-get update && sudo apt-get install -y \
+  build-essential pkg-config libdbus-1-dev libgtk-3-dev libxkbcommon-dev libwayland-dev libssl-dev
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# 2. Clone & run OrthoCraft
+git clone https://github.com/DrParraLabs/OrthoCraft.git
+cd OrthoCraft
+cargo run --release --bin OrthoCraft
+```
+
+### Optional Build Without Photo AI (`YuNet` + `CLIP`)
+
+```bash
+cargo run --release --bin OrthoCraft --no-default-features
 ```
 
 ### Headless CLI & MCP Server
