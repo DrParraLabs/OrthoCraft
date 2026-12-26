@@ -458,14 +458,17 @@ impl AlignmentSimulation {
                 e_lr
             };
 
-            // 3b. Exact incompressible mesiodistal width & pivot at intersection center
+            // 3b. Exact incompressible mesiodistal width & pivot:
+            //     Keep `m_contact` (the leveled M-D contact midpoint) on the ideal arch curve so
+            //     incisors retract naturally to the curve instead of protruding labially, while
+            //     rotating around the crown's true center (`axis_center`).
             let (e_md, width_mm, pivot) = if let Some(&(pa, pb)) = md_overrides.get(&fdi) {
                 let w = (pb - pa).length().clamp(min_anat_w, max_anat_w);
                 let mut md_dir = t_md;
                 if md_dir.dot(tan_hint) < 0.0 {
                     md_dir = -md_dir;
                 }
-                (md_dir, w, axis_center)
+                (md_dir, w, m_contact)
             } else {
                 let u_loc = tan_hint;
                 let v_loc = e_vert.cross(u_loc).normalize();
@@ -521,7 +524,10 @@ impl AlignmentSimulation {
                 let w = measured_w;
                 let _ = &width_fallback;
 
-                (md_dir, w, axis_center)
+                // Keep pivot aligned along the symmetry-refined vertical axis at `m_contact` height
+                // so the M-D contact chord lands tangentially ON the green ideal arch curve!
+                let shift_along_md = (axis_center - m_contact).dot(t_md);
+                (md_dir, w, m_contact + t_md * shift_along_md)
             };
 
             locals.insert(
