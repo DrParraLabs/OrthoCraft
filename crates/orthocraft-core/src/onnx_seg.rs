@@ -1,0 +1,86 @@
+use std::path::Path;
+
+use ort::session::Session;
+use ort::value::Tensor;
+
+use crate::mesh::{ArchKind, TriangleMesh};
+use crate::segmentation::{
+    LABEL_GINGIVA, MeshSegmentation, propagate_and_smooth_labels, sample_mesh_for_segmentation,
+};
+
+/// Runs a user-supplied MeshSegNet-compatible `.onnx` model (`[1, 15, N]` -> `[1, C, N]` or `[1, N, C]`)
+/// locally via ONNX Runtime (`ort`), then propagates & smooths FDI labels onto the full STL mesh.
+pub fn segment_mesh_onnx(
+    model_path: &Path,
+    mesh: &TriangleMesh,
+    kind: ArchKind,
+    target_faces: usize,
+) -> Result<MeshSegmentation, String> {
+    let sampled = sample_mesh_for_segmentation(mesh, target_faces);
+    let n = sampled.centroids.len();
+
+    let env = ort::init()
+        .with_name("OrthoCraft-MeshSeg")
+        .build()
+        .map_err(|e| format!("Error inicializando ORT: {e}"))?;
+
+    let mut session = Session::builder(&env)
+        .map_err(|e| e.to_string())?
+        .with_intra_threads(4)
+        .map_err(|e| e.to_string())?
+        .commit_from_file(model_path)
+        .map_err(|e| format!("No se pudo cargar el modelo ONNX: {e}"))?;
+
+    let input_tensor = Tensor::from_array(([1usize, 15, n], sampled.features_15_n))
+        .map_err(|e| format!("Error creando tensor de malla: {e}"))?;
+
+    let outputs = session
+        .run(ort::inputs![input_tensor])
+        .map_err(|e| format!("Error en inferencia ONNX: {e}"))?;
+
+    let (shape, logits) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| format!("Error leyendo salida ONNX: {e}"))?;
+
+    let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
+    if dims.len() != 3 {
+        return Err(format!("Se esperaba salida 3D [1, C, N] o [1, N, C], llegó {dims:?}"));
+    }
+
+    let (classes_first, num_classes) = if dims[2] == n {
+        (true, dims[1])
+    } else if dims[1] == n {
+        (false, dims[2])
+    } else {
+        return Err(format!(
+            "La salida {dims:?} no coincide con N={n} caras muestreadas"
+        ));
+    };
+
+    let mut sampled_labels = vec![LABEL_GINGIVA; n];
+    for (i, out_lbl) in sampled_labels.iter_mut().enumerate() {
+        let mut best_c = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for c in 0..num_classes {
+            let idx = if classes_first { c * n + i } else { i * num_classes + c };
+            let v = logits.get(idx).copied().unwrap_or(f32::NEG_INFINITY);
+            if v > best_v {
+                best_v = v;
+                best_c = c;
+            }
+        }
+        // Exact iMeshSegNet 17-class FDI mapping (Tai-Hsien/MeshSegNet/meshsegnet/data.py):
+        // 0 = gingiva; 1..=8 = 11..=18 (Upper) / 31..=38 (Lower); 9..=16 = 21..=28 (Upper) / 41..=48 (Lower)
+        *out_lbl = match (kind, best_c) {
+            (_, 0) => LABEL_GINGIVA,
+            (ArchKind::Upper, 1..=8) => 10 + best_c as u8,
+            (ArchKind::Upper, 9..=16) => 20 + (best_c - 8) as u8,
+            (ArchKind::Lower, 1..=8) => 30 + best_c as u8,
+            (ArchKind::Lower, 9..=16) => 40 + (best_c - 8) as u8,
+            _ => LABEL_GINGIVA,
+        };
+    }
+
+    let tri_labels = propagate_and_smooth_labels(mesh, &sampled.centroids, &sampled_labels, 2);
+    Ok(MeshSegmentation::from_triangle_labels(mesh, tri_labels))
+}

@@ -1,0 +1,140 @@
+<p align="center">
+  <img src="assets/icons/icon-rounded-512.png" alt="OrthoCraft Logo" width="128" />
+</p>
+
+<h1 align="center">OrthoCraft</h1>
+
+<p align="center">
+  <strong>Local-first digital orthodontics desktop, CLI &amp; MCP suite written in Rust.</strong><br/>
+  3D intraoral STL viewer · Orthodontics (Bolton &amp; arch discrepancy) · Kabsch + Trimmed ICP · Crown segmentation · Chairside outcome simulator · 2D Cephalometry · Clinical photography · Opt-in local SQLite patient vault.
+</p>
+
+---
+
+> [!CAUTION]
+> **MEDICAL DISCLAIMER — NOT A MEDICAL DEVICE**  
+> OrthoCraft has **no** CE mark, FDA 510(k), ISP, or other regulatory clearance. It is provided strictly for **research, educational, and non-commercial use** under the [PolyForm Noncommercial License 1.0.0](LICENSE). **Do not use OrthoCraft for clinical diagnosis, treatment planning, or patient-care decisions.** See [NOTICE.md](NOTICE.md).
+
+---
+
+## Core Principles
+
+- **100% Local & Privacy-First**: Runs entirely on your machine. No cloud uploads, no telemetry, and **no patient data written to disk by default** (all models, radiographs, and photos stay in memory unless you explicitly save a visit in the opt-in local SQLite vault).
+- **Double-Precision Geometry (`f64`)**: All mesh operations, BVH raycasting, 3D caliper distances, Kabsch/ICP registration, and orthodontic calculations run in `f64` for numerical stability, converting to `f32` only for GPU rendering.
+- **Native GPU Performance**: Built with `eframe` / `egui` and a native `wgpu` renderer (Metal on macOS Apple Silicon, Vulkan on Linux/Windows, DX12 on Windows) capable of orbiting 1.4M+ triangle intraoral scans smoothly.
+- **Unidirectional Headless Architecture (`GUI = CLI = MCP`)**: Geometry, orthodontic math, cephalometry, and SQLite persistence live in headless Rust crates with zero UI/GPU dependencies—invocable identically from the desktop app, CLI, or stdio MCP server (for scripts and AI agents).
+- **Traceable Clinical Evidence**: Every default clinical norm and formula is documented alongside its primary publication in [SOURCES.md](SOURCES.md) and `evidence.rs`.
+
+---
+
+## Features
+
+### 1. 3D Intraoral Models (`Modelos 3D`)
+- **Drag & Drop / File Picker STL Loading**: Supports binary and ASCII `.stl` scans with automatic vertex welding, smooth area-weighted normals, and automatic **Y-Up** (Medit / iTero) vs. **Z-Up** (3Shape / CAD) detection.
+- **Interactive Viewport**: Orbit, pan, pinch-to-zoom, persistent top-right visibility & opacity HUD (`Sup.` / `Inf.`), and floating bottom camera presets (`3D`, `Superior`, `Inferior`, `Frontal`, `Lat. Der.`, `Lat. Izq.`, `Encuadrar`, `Y-Up/Z-Up`).
+- **3D Surface Caliper (`Regla 3D`, shortcut `M`)**: Instant BVH Möller–Trumbore picking in mm with floating badges and 1-click linking to orthodontic fields.
+- **Undo (`⌘Z` / `Ctrl+Z`)**: Multi-step undo across measurements, Kabsch pairs, ICP transforms, and FDI brush edits.
+
+### 2. Orthodontic Analysis (`Ortodoncia`)
+- **Guided Manual Mesiodistal Caliper (`6–6`)**: 2-click mesial → distal measurement per tooth (`16..26` / `46..36`) with auto-advance, 3D amber crown chords, and live calculation of:
+  - **Bolton Index**: Anterior (6) (`77.2 ± 1.65%`) and Overall (12) (`91.3 ± 1.91%`) with excess in mm ([Bolton, 1958](SOURCES.md)).
+  - **Arch Length Discrepancy**: Available vs. required space (`5–5`) with crowding severity classification.
+  - **Transverse Widths**: Intercanine (`3–3`), intermolar (`6–6`), and Maxillary − Mandibular delta.
+- **3D Visual Verification Overlay**: Toggleable 3D lines showing arch perimeter (green), crown mesiodistal chords (amber), and intercanine/intermolar chords (teal).
+
+### 3. 3D Registration (`ICP`)
+- **Initial 3-Point Kabsch Alignment**: Pick homologous pairs (`M1/R1`, `M2/R2`, `M3/R3`) on moving and reference models.
+- **Trimmed ICP Refinement**: Iterative closest-point alignment with configurable inlier ratio (default `80%`, rejecting gingival/bracket outliers) and RMSE reporting in mm.
+- **Distance Heatmap (mm)**: Per-vertex color-mapped surface discrepancy (`0 mm` blue → green → red max).
+
+### 4. Crown Segmentation (`Coronas`) & Chairside Outcome Simulator (`Simulador`)
+- **Native ONNX Segmentation (`iMeshSegNet`)**: Supports 17-class `iMeshSegNet` `.onnx` models locally via ONNX Runtime (`ort`) with adjacency smoothing and a 3D **FDI Correction Brush** (plus a fast geometric fallback for quick demos).
+- **Chairside Outcome Simulator**: Fits an ideal arch curve (**Ovoide**, **Cuadrada**, **Triangular**), computes per-crown alignment plans (derotation + arch alignment + occlusal leveling), and animates **Antes (0%) ↔ Después (100%)** in real time with natural tooth shading.
+
+### 5. 2D Cephalometry (`Cefalometría 2D`)
+- **In-Memory Radiograph Viewer**: Drag & drop PNG/JPG lateral cephalograms with organic trackpad pinch-to-zoom (cursor-anchored), 2-finger pan, and direct landmark dragging (including macOS 3-finger drag).
+- **Ruler Calibration (`px/mm`)**: 2-point ruler calibration; millimeter metrics remain hidden until calibrated.
+- **Optional 1-Click Auto-Tracing (`CEPHA29`)**: Downloads `landmarks-cepha29.int8.onnx` on demand from Hugging Face and runs locally via `ort`, with **`★ PT`** and **`★ Xi`** highlighted for priority manual placement/review.
+- **Clinical Panels & Export**: **Steiner**, **Ricketts**, **Palatal & Soft Tissue (E-Line)**, and **Björk–Jarabak** using **Chilean-Latin norms (Wang et al., 2023)** alongside classical norms. Exports directly to **Markdown** and **PDF**.
+
+### 6. Clinical Photography (`Fotografías`) & Local Patient Vault (`Pacientes`)
+- **8-View Orthodontic Photo Grid**: 3 extraorals + 5 intraorals with non-destructive mirror flip (H/V), 90° rotation, brightness/contrast, horizon/occlusal alignment grid, and **4×2 Clinical Collage PNG export**.
+- **Opt-In Local SQLite Vault (`orthocraft-vault`)**: Save and restore complete patient visits (STLs, 3D/2D measurements, cephalometry landmarks, and photo edits) locally in `~/Library/Application Support/OrthoCraft/vault.db`.
+
+---
+
+## Architecture
+
+```text
+crates/
+├── orthocraft-core     # Headless f64 geometry: STL I/O, BVH raycast/closest-point, Kabsch+Trimmed ICP,
+│                       # crown segmentation (+ optional ONNX), chairside outcome simulator
+├── orthocraft-ortho    # Headless orthodontic math: transverse widths, arch discrepancy, Bolton 6/12, evidence.rs
+├── orthocraft-ceph     # Headless 2D cephalometry: Steiner, Ricketts (Wang et al. 2023 CL), Björk-Jarabak,
+│                       # CEPHA29 ONNX detector, Markdown/PDF export, evidence.rs
+├── orthocraft-vault    # Opt-in local SQLite patient & visit persistence (rusqlite)
+├── orthocraft-render   # Native wgpu 3D renderer (per-vertex heatmaps & FDI crown colors, Y-Up/Z-Up camera)
+├── orthocraft-app      # Thin desktop GUI shell (eframe/egui)
+└── orthocraft-cli      # Headless CLI & stdio JSON-RPC 2.0 MCP server
+```
+
+---
+
+## Quick Start
+
+Requires Rust `1.101.0` (pinned automatically via [rust-toolchain.toml](rust-toolchain.toml)).
+
+### Desktop Application (Recommended: `--release` for 1M+ triangle STLs)
+
+```bash
+cargo run --release --bin orthocraft
+```
+
+### Headless CLI & MCP Server
+
+```bash
+# Calculate Bolton Anterior 6 & Overall 12
+cargo run --bin orthocraft-cli -- bolton 46.0 35.5 94.0 85.8
+
+# Inspect STL geometry
+cargo run --bin orthocraft-cli -- stl-info path/to/scan.stl
+
+# Run Trimmed ICP alignment
+cargo run --bin orthocraft-cli -- icp moving.stl reference.stl 0.80
+
+# Start stdio JSON-RPC 2.0 MCP server (for AI agents / OpenBot)
+cargo run --bin orthocraft-cli -- mcp
+```
+
+### Run All Unit & Golden Clinical Tests
+
+```bash
+cargo test --workspace
+```
+
+---
+
+## Optional External AI Models
+
+No model weights are bundled in this repository. Models are stored locally in your OS app-data folder (`~/Library/Application Support/OrthoCraft/models/` on macOS):
+
+| Module | Model | Format | License & Attribution | How to Install |
+|---|---|---|---|---|
+| **2D Cephalometry** | `CEPHA29` (HRNet-W32, 29 landmarks) | `.onnx` (~28 MB) | **CC-BY-4.0** · `MuhammadNabeelSh/cephalometry-landmarks` (Aariz dataset) | 1-click download inside **Modelos IA** |
+| **3D Crown Segmentation** | `iMeshSegNet` (17 classes FDI) | `.onnx` (~7 MB) | **MIT** · `Tai-Hsien/MeshSegNet` (Lian, Wu et al.) | Export via [scripts/export_imeshsegnet_onnx.py](scripts/export_imeshsegnet_onnx.py) and select in **Modelos IA** |
+
+---
+
+## Roadmap
+
+- [x] **Phase 1**: 3D STL viewer (`wgpu`), 3D caliper, orthodontic analysis (Bolton, discrepancy, widths), 2D Cephalometry (`CEPHA29`, Wang et al. 2023 CL norms, PDF/MD).
+- [x] **Phase 2A**: Kabsch + Trimmed ICP registration with mm distance heatmap, `iMeshSegNet` ONNX crown segmentation, guided manual `6–6` crown caliper.
+- [x] **Phase 2B**: Chairside outcome simulator (`Antes ↔ Después`), 8-view clinical photography editor & collage export, opt-in SQLite patient vault, headless CLI & MCP server.
+- [ ] **Phase 3**: STL mesh trimming & 3D-printable model bases (zócalos), staged aligner STL export, automated facial/background AI photo alignment (`YuNet` / `MODNet`), and `Q3DC` 3D cephalometry.
+
+---
+
+## License & Citations
+
+- Licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (source-available, non-commercial use).
+- Clinical norms, geometric algorithms, and third-party model attributions are documented in [SOURCES.md](SOURCES.md) and [NOTICE.md](NOTICE.md).

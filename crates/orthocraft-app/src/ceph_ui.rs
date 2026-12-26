@@ -1,0 +1,977 @@
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+
+use eframe::egui::{self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
+use orthocraft_ceph::{
+    ALL_LANDMARKS, CEPHA29_ATTRIBUTION, CEPHA29_INT8_FILENAME, CEPHA29_INT8_URL,
+    Cepha29OnnxDetector, CephCalibration, CephPanel, CephReport, DetectorError, LandmarkDetector,
+    LandmarkId, PredictedLandmark, evaluate_cephalometry, export_markdown, export_pdf_bytes,
+    landmark_from_code,
+};
+
+use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CephTool {
+    PlaceLandmark,
+    CalibrateRuler,
+}
+
+#[derive(Clone)]
+struct CephUndoSnapshot {
+    points: HashMap<LandmarkId, [f64; 2]>,
+    confidences: HashMap<LandmarkId, f32>,
+    calibration: Option<CephCalibration>,
+    calibration_pts: Vec<[f64; 2]>,
+}
+
+pub struct CephUiState {
+    pub image_name: Option<String>,
+    pub image_path: Option<String>,
+    pub image_bytes: Option<Vec<u8>>,
+    pub image_size: [usize; 2],
+    pub texture: Option<TextureHandle>,
+    pub points: HashMap<LandmarkId, [f64; 2]>,
+    pub confidences: HashMap<LandmarkId, f32>,
+    undo_stack: Vec<CephUndoSnapshot>,
+    pub active_landmark: Option<LandmarkId>,
+    pub dragging_landmark: Option<LandmarkId>,
+    pub tool: CephTool,
+    pub calibration_pts: Vec<[f64; 2]>,
+    pub ruler_known_mm: f64,
+    pub calibration: Option<CephCalibration>,
+    pub bridge_command: String,
+    pub onnx_model_path: String,
+    pub download_rx: Option<Receiver<Result<PathBuf, String>>>,
+    pub trace_rx: Option<Receiver<Result<Vec<PredictedLandmark>, String>>>,
+    pub show_lines: bool,
+    pub zoom: f32,
+    pub pan: Vec2,
+    pub status: Option<String>,
+    pub show_xi_warning: bool,
+}
+
+pub fn default_cepha29_model_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("OrthoCraft")
+        .join("models")
+        .join(CEPHA29_INT8_FILENAME)
+}
+
+impl Default for CephUiState {
+    fn default() -> Self {
+        let default_model = default_cepha29_model_path();
+        let onnx_model_path = if default_model.exists() {
+            default_model.display().to_string()
+        } else {
+            String::new()
+        };
+        Self {
+            image_name: None,
+            image_path: None,
+            image_bytes: None,
+            image_size: [0, 0],
+            texture: None,
+            points: HashMap::new(),
+            confidences: HashMap::new(),
+            undo_stack: Vec::new(),
+            active_landmark: None,
+            dragging_landmark: None,
+            tool: CephTool::PlaceLandmark,
+            calibration_pts: Vec::new(),
+            ruler_known_mm: 10.0,
+            calibration: None,
+            bridge_command: String::new(),
+            onnx_model_path,
+            download_rx: None,
+            trace_rx: None,
+            show_lines: true,
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            status: None,
+            show_xi_warning: false,
+        }
+    }
+}
+
+struct LocalBridgeDetector<'a> {
+    command: &'a str,
+}
+
+impl LandmarkDetector for LocalBridgeDetector<'_> {
+    fn detect(
+        &self,
+        encoded_image: &[u8],
+        _image_width: usize,
+        _image_height: usize,
+    ) -> Result<Vec<PredictedLandmark>, DetectorError> {
+        let mut parts = self.command.split_whitespace();
+        let prog = parts.next().ok_or_else(|| {
+            DetectorError::NotConfigured("Ingresa un comando puente local (ej. python3 script.py)".into())
+        })?;
+        let args: Vec<&str> = parts.collect();
+
+        let mut child = Command::new(prog)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| DetectorError::ExecutionFailed(e.to_string()))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(encoded_image)
+                .map_err(|e| DetectorError::ExecutionFailed(e.to_string()))?;
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| DetectorError::ExecutionFailed(e.to_string()))?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr);
+            return Err(DetectorError::ExecutionFailed(err.trim().to_string()));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        parse_bridge_json(&stdout)
+    }
+}
+
+/// Minimal dependency-free parser for `{"CODE": [x, y], ...}` JSON lines/objects.
+fn parse_bridge_json(raw: &str) -> Result<Vec<PredictedLandmark>, DetectorError> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| DetectorError::InvalidOutput("Se esperaba objeto JSON { \"S\": [x, y], ... }".into()))?;
+
+    let mut out = Vec::new();
+    for entry in inner.split("],") {
+        let Some((key_part, val_part)) = entry.split_once(':') else {
+            continue;
+        };
+        let code = key_part.trim().trim_matches('"');
+        let Some(id) = landmark_from_code(code) else {
+            continue;
+        };
+        let coords: Vec<f64> = val_part
+            .trim()
+            .trim_matches(|c| c == '[' || c == ']' || c == ' ')
+            .split(',')
+            .filter_map(|n| n.trim().parse::<f64>().ok())
+            .collect();
+        if coords.len() >= 2 {
+            let conf = coords.get(2).copied().unwrap_or(0.9) as f32;
+            out.push(PredictedLandmark {
+                id,
+                x_px: coords[0],
+                y_px: coords[1],
+                confidence: conf,
+            });
+        }
+    }
+    if out.is_empty() {
+        return Err(DetectorError::InvalidOutput("No se encontraron puntos válidos en la salida".into()));
+    }
+    Ok(out)
+}
+
+impl CephUiState {
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    fn push_undo(&mut self) {
+        const MAX_UNDO: usize = 60;
+        if self.undo_stack.len() >= MAX_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(CephUndoSnapshot {
+            points: self.points.clone(),
+            confidences: self.confidences.clone(),
+            calibration: self.calibration,
+            calibration_pts: self.calibration_pts.clone(),
+        });
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(snap) = self.undo_stack.pop() {
+            self.points = snap.points;
+            self.confidences = snap.confidences;
+            self.calibration = snap.calibration;
+            self.calibration_pts = snap.calibration_pts;
+            self.dragging_landmark = None;
+            self.status = Some("Deshecho (Cefalometría 2D)".into());
+        }
+    }
+
+    pub fn load_image_from_path(&mut self, ctx: &egui::Context, path: &Path) {
+        let Ok(raw_bytes) = std::fs::read(path) else {
+            self.status = Some("No se pudo leer el archivo de imagen.".into());
+            return;
+        };
+        match image::load_from_memory(&raw_bytes) {
+            Ok(dyn_img) => {
+                let rgba = dyn_img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                let tex = ctx.load_texture("ceph_radiograph", color_img, TextureOptions::LINEAR);
+                self.texture = Some(tex);
+                self.image_bytes = Some(raw_bytes);
+                self.image_size = size;
+                self.image_path = Some(path.display().to_string());
+                self.image_name = path.file_name().and_then(|n| n.to_str()).map(str::to_string);
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+                self.status = Some(format!(
+                    "Telerradiografía cargada en memoria ({}×{} px)",
+                    size[0], size[1]
+                ));
+            }
+            Err(err) => {
+                self.status = Some(format!("Error al cargar imagen: {err}"));
+            }
+        }
+    }
+
+    pub fn poll_background_tasks(&mut self) {
+        if let Some(ref rx) = self.download_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.download_rx = None;
+            match res {
+                Ok(path) => {
+                    self.onnx_model_path = path.display().to_string();
+                    self.status = Some("Modelo CEPHA29 descargado y listo para auto-trazar.".into());
+                }
+                Err(err) => {
+                    self.status = Some(format!("Error al descargar modelo: {err}"));
+                }
+            }
+        }
+
+        if let Some(ref rx) = self.trace_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.trace_rx = None;
+            match res {
+                Ok(preds) => {
+                    self.push_undo();
+                    let count = preds.len();
+                    for p in preds {
+                        self.points.insert(p.id, [p.x_px, p.y_px]);
+                        self.confidences.insert(p.id, p.confidence);
+                    }
+                    self.status = Some(format!(
+                        "Auto-trazado CEPHA29: {count} puntos detectados. Revisa ★ PT y ★ Xi."
+                    ));
+                }
+                Err(err) => {
+                    self.status = Some(err);
+                }
+            }
+        }
+    }
+
+    pub fn start_cepha29_download(&mut self, ctx: &egui::Context) {
+        if self.download_rx.is_some() {
+            return;
+        }
+        let dest = default_cepha29_model_path();
+        let (tx, rx) = mpsc::channel();
+        self.download_rx = Some(rx);
+        self.status = Some("Descargando modelo CEPHA29 desde Hugging Face…".into());
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res = (|| -> Result<PathBuf, String> {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let mut resp = ureq::get(CEPHA29_INT8_URL)
+                    .call()
+                    .map_err(|e| e.to_string())?;
+                let mut reader = resp.body_mut().as_reader();
+                let part = dest.with_extension("onnx.part");
+                let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
+                std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+                std::fs::rename(&part, &dest).map_err(|e| e.to_string())?;
+                Ok(dest)
+            })();
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn run_auto_trace(&mut self, ctx: &egui::Context) {
+        if self.trace_rx.is_some() {
+            return;
+        }
+        let Some(ref bytes) = self.image_bytes else {
+            self.status = Some("Carga primero una telerradiografía PNG/JPG.".into());
+            return;
+        };
+
+        let model_path = PathBuf::from(self.onnx_model_path.trim());
+        if !self.onnx_model_path.trim().is_empty() && model_path.exists() {
+            let bytes = bytes.clone();
+            let (w, h) = (self.image_size[0], self.image_size[1]);
+            let (tx, rx) = mpsc::channel();
+            self.trace_rx = Some(rx);
+            self.status = Some("Ejecutando auto-trazado CEPHA29 en memoria…".into());
+            let ctx = ctx.clone();
+
+            std::thread::spawn(move || {
+                let res = Cepha29OnnxDetector::from_file(&model_path)
+                    .and_then(|det| det.detect(&bytes, w, h))
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(res);
+                ctx.request_repaint();
+            });
+        } else if !self.bridge_command.trim().is_empty() {
+            let detector = LocalBridgeDetector {
+                command: &self.bridge_command,
+            };
+            match detector.detect(bytes, self.image_size[0], self.image_size[1]) {
+                Ok(preds) => {
+                    let count = preds.len();
+                    for p in preds {
+                        self.points.insert(p.id, [p.x_px, p.y_px]);
+                        self.confidences.insert(p.id, p.confidence);
+                    }
+                    self.status = Some(format!("Auto-trazado: {count} puntos detectados. Revisa ★ PT y ★ Xi."));
+                }
+                Err(err) => {
+                    self.status = Some(err.to_string());
+                }
+            }
+        } else {
+            self.status = Some(
+                "Descarga el modelo CEPHA29 o selecciona un archivo .onnx local.".into(),
+            );
+        }
+    }
+
+    pub fn report(&self) -> CephReport {
+        evaluate_cephalometry(&self.points, self.calibration)
+    }
+}
+
+pub fn draw_ceph_side_panel(ui: &mut Ui, ceph: &mut CephUiState) {
+    ceph.poll_background_tasks();
+    let report = ceph.report();
+
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Cefalometría 2D").strong().size(14.0));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui.small_button("Abrir Rx…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Seleccionar telerradiografía (PNG / JPG)")
+                    .add_filter("Imágenes", &["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"])
+                    .pick_file()
+            {
+                ceph.load_image_from_path(ui.ctx(), &path);
+            }
+        });
+    });
+
+    ui.separator();
+
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        // 1. Calibration card
+        card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Calibración px/mm").strong().size(12.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cal_active = ceph.tool == CephTool::CalibrateRuler;
+                    if ui.selectable_label(cal_active, "Regla 2 pts").clicked() {
+                        ceph.tool = if cal_active {
+                            CephTool::PlaceLandmark
+                        } else {
+                            ceph.calibration_pts.clear();
+                            CephTool::CalibrateRuler
+                        };
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Longitud regla (mm):").size(11.5));
+                ui.add(
+                    egui::DragValue::new(&mut ceph.ruler_known_mm)
+                        .speed(0.5)
+                        .range(1.0..=100.0)
+                        .suffix(" mm"),
+                );
+            });
+            match ceph.calibration {
+                Some(cal) => ui.label(
+                    RichText::new(format!("Escala: {:.2} px/mm", cal.pixels_per_mm))
+                        .size(11.5)
+                        .color(ACCENT_EMERALD),
+                ),
+                None => ui.label(
+                    RichText::new("Sin calibrar: solo ángulos (marca 2 puntos en la regla)")
+                        .size(11.0)
+                        .color(ACCENT_AMBER),
+                ),
+            };
+        });
+
+        ui.add_space(8.0);
+
+        // 2. Auto-tracing (CEPHA29 ONNX / Local)
+        card_frame(ui, |ui| {
+            let model_ready = !ceph.onnx_model_path.trim().is_empty()
+                && Path::new(ceph.onnx_model_path.trim()).exists();
+            let downloading = ceph.download_rx.is_some();
+            let tracing = ceph.trace_rx.is_some();
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Auto-trazado (ONNX)").strong().size(12.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if model_ready {
+                        let btn_label = if tracing { "Trazando…" } else { "Auto-trazar" };
+                        if ui
+                            .add_enabled(ceph.image_bytes.is_some() && !tracing, egui::Button::new(btn_label))
+                            .clicked()
+                        {
+                            ceph.run_auto_trace(ui.ctx());
+                        }
+                    }
+                });
+            });
+
+            if !model_ready {
+                ui.label(
+                    RichText::new(
+                        "Para usar auto-trazado local, descarga el modelo CEPHA29 (~28 MB) una sola vez o selecciona un .onnx:",
+                    )
+                    .size(11.5)
+                    .color(ACCENT_AMBER),
+                );
+                ui.horizontal(|ui| {
+                    let dl_label = if downloading {
+                        "Descargando…"
+                    } else {
+                        "Descargar modelo CEPHA29"
+                    };
+                    if ui
+                        .add_enabled(!downloading, egui::Button::new(dl_label))
+                        .clicked()
+                    {
+                        ceph.start_cepha29_download(ui.ctx());
+                    }
+                    if ui.button("Seleccionar .onnx…").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("ONNX", &["onnx"])
+                            .pick_file()
+                    {
+                        ceph.onnx_model_path = path.display().to_string();
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("✓ Modelo CEPHA29 listo (local)")
+                            .size(11.5)
+                            .color(ACCENT_EMERALD),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Cambiar…").clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("ONNX", &["onnx"])
+                                .pick_file()
+                        {
+                            ceph.onnx_model_path = path.display().to_string();
+                        }
+                    });
+                });
+            }
+
+            ui.label(RichText::new(CEPHA29_ATTRIBUTION).size(10.0).color(TEXT_MUTED));
+            if let Some(ref msg) = ceph.status {
+                ui.label(RichText::new(msg).size(11.0).color(ACCENT_TEAL));
+            }
+        });
+
+        ui.add_space(8.0);
+
+        // 3. Landmarks selector (PT & Xi highlighted)
+        card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Puntos anatómicos").strong().size(12.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(&mut ceph.show_lines, "Planos");
+                    if !ceph.points.is_empty() && ui.small_button("Limpiar").clicked() {
+                        ceph.push_undo();
+                        ceph.points.clear();
+                        ceph.confidences.clear();
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Prioritarios:").size(11.0).color(TEXT_MUTED));
+                if ui
+                    .selectable_label(ceph.active_landmark == Some(LandmarkId::PT), "★ PT")
+                    .clicked()
+                {
+                    ceph.active_landmark = if ceph.active_landmark == Some(LandmarkId::PT) {
+                        None
+                    } else {
+                        Some(LandmarkId::PT)
+                    };
+                    ceph.tool = CephTool::PlaceLandmark;
+                }
+                if ui
+                    .selectable_label(ceph.active_landmark == Some(LandmarkId::Xi), "★ Xi")
+                    .clicked()
+                {
+                    ceph.active_landmark = if ceph.active_landmark == Some(LandmarkId::Xi) {
+                        None
+                    } else {
+                        Some(LandmarkId::Xi)
+                    };
+                    ceph.tool = CephTool::PlaceLandmark;
+                }
+                if ceph.active_landmark.is_some() && ui.small_button("Soltar").clicked() {
+                    ceph.active_landmark = None;
+                }
+            });
+            ui.add_space(4.0);
+            egui::ComboBox::from_id_salt("ceph_landmark_select")
+                .selected_text(match ceph.active_landmark {
+                    Some(id) => {
+                        let info = id.info();
+                        if info.priority_manual {
+                            format!("★ {} — {}", info.code, info.name)
+                        } else {
+                            format!("{} — {}", info.code, info.name)
+                        }
+                    }
+                    None => "Seleccionar punto… (ninguno activo)".to_string(),
+                })
+                .width(290.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(ceph.active_landmark.is_none(), "Ninguno (solo navegar)")
+                        .clicked()
+                    {
+                        ceph.active_landmark = None;
+                    }
+                    for info in ALL_LANDMARKS {
+                        let placed = ceph.points.contains_key(&info.id);
+                        let prefix = if info.priority_manual { "★ " } else { "" };
+                        let check = if placed { " ✓" } else { "" };
+                        let label = format!("{prefix}{} — {}{check}", info.code, info.name);
+                        if ui
+                            .selectable_label(ceph.active_landmark == Some(info.id), label)
+                            .clicked()
+                        {
+                            ceph.active_landmark = Some(info.id);
+                            ceph.tool = CephTool::PlaceLandmark;
+                        }
+                    }
+                });
+            ui.label(
+                RichText::new(format!(
+                    "Marcados: {}/{} (★ PT y Xi prioritarios manuales)",
+                    ceph.points.len(),
+                    ALL_LANDMARKS.len()
+                ))
+                .size(11.0)
+                .color(TEXT_MUTED),
+            );
+        });
+
+        ui.add_space(8.0);
+
+        // 3. Clinical panels (Steiner, Ricketts, Palatal/Soft, Björk)
+        for panel in [
+            CephPanel::Steiner,
+            CephPanel::Ricketts,
+            CephPanel::PalatalAndSoftTissue,
+            CephPanel::BjorkJarabak,
+        ] {
+            card_frame(ui, |ui| {
+                ui.label(RichText::new(panel.title()).strong().size(12.5));
+                ui.add_space(4.0);
+                for m in report.by_panel(panel) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(m.name).size(11.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if let Some(norm) = m.norm {
+                                ui.label(RichText::new(norm.label).size(10.5).color(TEXT_MUTED));
+                            }
+                            let (txt, color) = match m.value {
+                                Some(v) => {
+                                    let c = match m.is_within_norm() {
+                                        Some(true) => ACCENT_EMERALD,
+                                        Some(false) => ACCENT_ROSE,
+                                        None => ACCENT_TEAL,
+                                    };
+                                    (format!("{v:.1}{}", m.unit), c)
+                                }
+                                None => ("—".to_string(), TEXT_MUTED),
+                            };
+                            ui.label(RichText::new(txt).strong().size(11.5).color(color));
+                        });
+                    });
+                }
+            });
+            ui.add_space(6.0);
+        }
+
+        // 4. Export Markdown / PDF
+        card_frame(ui, |ui| {
+            ui.label(RichText::new("Exportar informe").strong().size(12.5));
+            if ceph.show_xi_warning {
+                ui.label(
+                    RichText::new("Falta marcar Xi (necesario para Altura facial inf. y Arco mandibular). Pulsa de nuevo para exportar igual.")
+                        .size(11.0)
+                        .color(ACCENT_AMBER),
+                );
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Exportar Markdown…").clicked() {
+                    if !ceph.points.contains_key(&LandmarkId::Xi) && !ceph.show_xi_warning {
+                        ceph.show_xi_warning = true;
+                        ceph.active_landmark = Some(LandmarkId::Xi);
+                    } else {
+                        ceph.show_xi_warning = false;
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name("informe_cefalometrico.md")
+                            .add_filter("Markdown", &["md"])
+                            .save_file()
+                        {
+                            let md = export_markdown(&report, ceph.calibration);
+                            let _ = std::fs::write(&path, md);
+                            ceph.status = Some("Informe Markdown exportado.".into());
+                        }
+                    }
+                }
+                if ui.button("Exportar PDF…").clicked() {
+                    if !ceph.points.contains_key(&LandmarkId::Xi) && !ceph.show_xi_warning {
+                        ceph.show_xi_warning = true;
+                        ceph.active_landmark = Some(LandmarkId::Xi);
+                    } else {
+                        ceph.show_xi_warning = false;
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_file_name("informe_cefalometrico.pdf")
+                            .add_filter("PDF", &["pdf"])
+                            .save_file()
+                        {
+                            let pdf = export_pdf_bytes(&report, ceph.calibration);
+                            let _ = std::fs::write(&path, pdf);
+                            ceph.status = Some("Informe PDF exportado.".into());
+                        }
+                    }
+                }
+            });
+        });
+    });
+}
+
+pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
+    let rect = ui.available_rect_before_wrap();
+    let response = ui.allocate_rect(rect, Sense::click_and_drag());
+
+    // Handle dropped PNG/JPG radiograph
+    let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
+    for file in dropped {
+        let path = file.path();
+        let is_img = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"));
+        if is_img {
+            ceph.load_image_from_path(ui.ctx(), path);
+        }
+    }
+
+    let Some(tex_id) = ceph.texture.as_ref().map(|t| t.id()) else {
+        egui::Area::new(egui::Id::unique("ceph_empty"))
+            .fixed_pos(rect.center() - Vec2::new(190.0, 80.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(20, 23, 29, 230))
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_width(350.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("Sin telerradiografía cargada")
+                                    .strong()
+                                    .size(15.5)
+                                    .color(Color32::WHITE),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(
+                                    "Arrastra una imagen PNG/JPG aquí o pulsa 'Abrir Rx…' en el panel derecho. Procesamiento 100% en memoria.",
+                                )
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+            });
+        return;
+    };
+
+    let img_w = ceph.image_size[0].max(1) as f32;
+    let img_h = ceph.image_size[1].max(1) as f32;
+    let fit_scale = (rect.width() / img_w).min(rect.height() / img_h) * 0.94 * ceph.zoom;
+    let draw_size = Vec2::new(img_w * fit_scale, img_h * fit_scale);
+    let img_rect = Rect::from_center_size(rect.center() + ceph.pan, draw_size);
+
+    // Hit-test existing landmarks in screen space (12 px radius)
+    fn find_landmark_near(
+        points: &HashMap<LandmarkId, [f64; 2]>,
+        img_min: Pos2,
+        fit_scale: f32,
+        screen_pos: Pos2,
+    ) -> Option<LandmarkId> {
+        points
+            .iter()
+            .filter_map(|(&id, pt)| {
+                let sp = Pos2::new(
+                    img_min.x + (pt[0] as f32) * fit_scale,
+                    img_min.y + (pt[1] as f32) * fit_scale,
+                );
+                let d = sp.distance(screen_pos);
+                (d <= 12.0).then_some((id, d))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id)
+    }
+
+    // Organic trackpad & mouse navigation:
+    // - Pinch-to-zoom (trackpad) or Cmd/Ctrl + scroll -> zoom anchored at cursor
+    // - Two-finger scroll (all directions) -> smooth pan
+    // - Dragging on a landmark (incl. macOS 3-finger drag) -> moves ONLY that landmark
+    // - Dragging elsewhere -> pans the radiograph
+    let (pinch_zoom, scroll_delta, cmd_or_ctrl, pointer_pos, primary_down, primary_pressed) = ui.input(|i| {
+        (
+            i.zoom_delta(),
+            i.smooth_scroll_delta,
+            i.modifiers.command || i.modifiers.ctrl,
+            i.pointer.hover_pos(),
+            i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
+        )
+    });
+
+    if response.hovered() {
+        let mut zoom_factor = 1.0f32;
+        if (pinch_zoom - 1.0).abs() > 1e-4 {
+            zoom_factor *= pinch_zoom;
+        }
+        if cmd_or_ctrl && scroll_delta.y.abs() > 0.0 {
+            zoom_factor *= (scroll_delta.y * 0.003).exp();
+        } else if !cmd_or_ctrl && scroll_delta.length_sq() > 0.0 {
+            ceph.pan += scroll_delta;
+        }
+
+        if (zoom_factor - 1.0).abs() > 1e-4 {
+            let old_zoom = ceph.zoom;
+            let new_zoom = (old_zoom * zoom_factor).clamp(0.2, 12.0);
+            let ratio = new_zoom / old_zoom;
+            if let Some(cursor) = pointer_pos {
+                let rel = cursor - (rect.center() + ceph.pan);
+                ceph.pan -= rel * (ratio - 1.0);
+            }
+            ceph.zoom = new_zoom;
+        }
+    }
+
+    // Start dragging a landmark if primary press (or 3-finger drag) begins on it (when not calibrating ruler)
+    if primary_pressed
+        && ceph.tool != CephTool::CalibrateRuler
+        && response.hovered()
+        && let Some(pos) = pointer_pos
+        && let Some(hit_id) = find_landmark_near(&ceph.points, img_rect.min, fit_scale, pos)
+    {
+        ceph.push_undo();
+        ceph.dragging_landmark = Some(hit_id);
+        ceph.active_landmark = Some(hit_id);
+        ceph.tool = CephTool::PlaceLandmark;
+    }
+
+    if !primary_down {
+        ceph.dragging_landmark = None;
+    }
+
+    // Recompute img_rect in case zoom/pan changed above
+    let fit_scale = (rect.width() / img_w).min(rect.height() / img_h) * 0.94 * ceph.zoom;
+    let draw_size = Vec2::new(img_w * fit_scale, img_h * fit_scale);
+    let img_rect = Rect::from_center_size(rect.center() + ceph.pan, draw_size);
+
+    if let Some(drag_id) = ceph.dragging_landmark {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        if let Some(pos) = pointer_pos {
+            let px_x = ((pos.x - img_rect.min.x) / fit_scale) as f64;
+            let px_y = ((pos.y - img_rect.min.y) / fit_scale) as f64;
+            ceph.points.insert(drag_id, [px_x, px_y]);
+            ceph.confidences.insert(drag_id, 1.0);
+            ceph.status = Some(format!(
+                "Moviendo {} ({px_x:.0}, {px_y:.0} px)",
+                drag_id.info().code
+            ));
+        }
+    } else {
+        if response.hovered()
+            && let Some(pos) = pointer_pos
+            && find_landmark_near(&ceph.points, img_rect.min, fit_scale, pos).is_some()
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+
+        if response.dragged_by(egui::PointerButton::Primary)
+            || response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle)
+        {
+            ceph.pan += response.drag_delta();
+        }
+    }
+
+    // Re-evaluate img_rect after possible pan
+    let img_rect = Rect::from_center_size(rect.center() + ceph.pan, draw_size);
+    let to_screen = |pt: [f64; 2]| -> Pos2 {
+        Pos2::new(
+            img_rect.min.x + (pt[0] as f32) * fit_scale,
+            img_rect.min.y + (pt[1] as f32) * fit_scale,
+        )
+    };
+
+    let painter = ui.painter_at(rect);
+    painter.image(
+        tex_id,
+        img_rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
+    );
+
+    // Clean click (not a drag) places active landmark (if one is selected) or ruler point
+    if response.clicked_by(egui::PointerButton::Primary)
+        && let Some(pos) = response.interact_pointer_pos()
+        && img_rect.contains(pos)
+    {
+        let px_x = ((pos.x - img_rect.min.x) / fit_scale) as f64;
+        let px_y = ((pos.y - img_rect.min.y) / fit_scale) as f64;
+
+        match ceph.tool {
+            CephTool::CalibrateRuler => {
+                ceph.push_undo();
+                ceph.calibration_pts.push([px_x, px_y]);
+                if ceph.calibration_pts.len() == 2 {
+                    ceph.calibration = CephCalibration::from_ruler(
+                        ceph.calibration_pts[0],
+                        ceph.calibration_pts[1],
+                        ceph.ruler_known_mm,
+                    );
+                    ceph.tool = CephTool::PlaceLandmark;
+                    if let Some(cal) = ceph.calibration {
+                        ceph.status = Some(format!("Escala calibrada: {:.2} px/mm", cal.pixels_per_mm));
+                    }
+                } else {
+                    ceph.status = Some("Marca el segundo punto de la regla.".into());
+                }
+            }
+            CephTool::PlaceLandmark => {
+                if let Some(hit_id) = find_landmark_near(&ceph.points, img_rect.min, fit_scale, pos) {
+                    ceph.active_landmark = Some(hit_id);
+                    ceph.status = Some(format!("Punto {} seleccionado", hit_id.info().code));
+                } else if let Some(active_id) = ceph.active_landmark {
+                    ceph.push_undo();
+                    ceph.points.insert(active_id, [px_x, px_y]);
+                    ceph.confidences.insert(active_id, 1.0);
+                    ceph.show_xi_warning = false;
+                    ceph.status = Some(format!(
+                        "Punto {} marcado ({px_x:.0}, {px_y:.0} px)",
+                        active_id.info().code
+                    ));
+                }
+            }
+        }
+    }
+
+    // Draw calibration ruler points/line if active
+    if !ceph.calibration_pts.is_empty() {
+        for &pt in &ceph.calibration_pts {
+            let sp = to_screen(pt);
+            painter.circle_filled(sp, 4.5, ACCENT_EMERALD);
+            painter.circle_stroke(sp, 6.0, Stroke::new(1.2, Color32::WHITE));
+        }
+        if ceph.calibration_pts.len() == 2 {
+            painter.line_segment(
+                [to_screen(ceph.calibration_pts[0]), to_screen(ceph.calibration_pts[1])],
+                Stroke::new(2.0, ACCENT_EMERALD),
+            );
+        }
+    }
+
+    let to_screen = |pt: [f64; 2]| -> Pos2 {
+        Pos2::new(
+            img_rect.min.x + (pt[0] as f32) * fit_scale,
+            img_rect.min.y + (pt[1] as f32) * fit_scale,
+        )
+    };
+
+    // Draw reference lines
+    if ceph.show_lines {
+        let segs: &[(&[LandmarkId], Color32)] = &[
+            (&[LandmarkId::S, LandmarkId::N], Color32::from_rgb(69, 214, 203)),
+            (&[LandmarkId::N, LandmarkId::A], Color32::from_rgb(255, 123, 114)),
+            (&[LandmarkId::N, LandmarkId::B], Color32::from_rgb(138, 211, 95)),
+            (&[LandmarkId::Go, LandmarkId::Gn], Color32::from_rgb(198, 155, 255)),
+            (&[LandmarkId::Or, LandmarkId::Po], Color32::from_rgb(159, 224, 255)),
+            (&[LandmarkId::N, LandmarkId::Ba], Color32::from_rgb(148, 163, 184)),
+            (&[LandmarkId::PT, LandmarkId::Gn], ACCENT_AMBER),
+            (&[LandmarkId::ANS, LandmarkId::Xi], ACCENT_TEAL),
+            (&[LandmarkId::Xi, LandmarkId::Pm], ACCENT_TEAL),
+        ];
+        for (pair, color) in segs {
+            if let (Some(a), Some(b)) = (ceph.points.get(&pair[0]), ceph.points.get(&pair[1])) {
+                painter.line_segment([to_screen(*a), to_screen(*b)], Stroke::new(1.6, *color));
+            }
+        }
+    }
+
+    // Draw landmarks
+    for (id, pt) in &ceph.points {
+        let p = to_screen(*pt);
+        let low_conf = ceph.confidences.get(id).is_some_and(|&c| c < 0.5);
+        let color = if ceph.active_landmark == Some(*id) || low_conf {
+            ACCENT_AMBER
+        } else if id.info().priority_manual {
+            ACCENT_ROSE
+        } else {
+            ACCENT_TEAL
+        };
+        painter.circle_filled(p, 4.0, color);
+        painter.circle_stroke(p, 5.0, Stroke::new(1.0, Color32::WHITE));
+        painter.text(
+            p + Vec2::new(7.0, -7.0),
+            egui::Align2::LEFT_BOTTOM,
+            id.info().code,
+            FontId::proportional(11.0),
+            Color32::WHITE,
+        );
+    }
+}
+
+fn card_frame(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    egui::Frame::NONE
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, add_contents);
+}

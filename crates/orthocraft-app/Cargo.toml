@@ -1,0 +1,31 @@
+[package]
+name = "orthocraft-app"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+default-run = "orthocraft"
+
+[[bin]]
+name = "orthocraft"
+path = "src/main.rs"
+
+[package.metadata.bundle]
+name = "OrthoCraft"
+identifier = "org.orthocraft.desktop"
+icon = ["../../assets/icons/icon.icns", "../../assets/icons/icon.ico", "../../assets/icons/icon-512.png"]
+short_description = "Local-first digital orthodontics desktop application"
+
+[dependencies]
+orthocraft-core = { path = "../orthocraft-core", features = ["onnx"] }
+orthocraft-ortho = { path = "../orthocraft-ortho" }
+orthocraft-ceph = { path = "../orthocraft-ceph" }
+orthocraft-vault = { path = "../orthocraft-vault" }
+orthocraft-render = { path = "../orthocraft-render" }
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+glam.workspace = true
+rfd.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+dirs = "7.0.0"
+ureq = "3.6.0"

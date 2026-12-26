@@ -1,0 +1,32 @@
+//! `orthocraft-core` — Pure geometric core for OrthoCraft.
+//!
+//! Uses double-precision (`f64` / `glam::DVec3`) for all geometric operations,
+//! bounding volumes, and ray-mesh intersections to ensure clinical accuracy on
+//! intraoral scans without floating-point precision loss.
+
+pub mod bvh;
+pub mod demo;
+pub mod mesh;
+#[cfg(feature = "onnx")]
+pub mod onnx_seg;
+pub mod registration;
+pub mod segmentation;
+pub mod simulator;
+pub mod stl;
+
+pub use bvh::{MeshBvh, Ray, RaycastHit};
+pub use mesh::{Aabb, ArchKind, MeshError, TriangleMesh};
+#[cfg(feature = "onnx")]
+pub use onnx_seg::segment_mesh_onnx;
+pub use registration::{
+    IcpConfig, IcpResult, compute_vertex_distances_mm, distance_to_heatmap_rgb,
+    kabsch_rigid_transform, trimmed_icp,
+};
+pub use segmentation::{
+    ArchAnalysisOverlay, LABEL_GINGIVA, LOWER_FDI_14, MeshSegmentation, SampledFaceFeatures,
+    UPPER_FDI_14, compute_tooth_widths_mm, fdi_to_color, heuristic_arch_segmentation,
+    paint_segmentation_brush, propagate_and_smooth_labels, sample_mesh_for_segmentation,
+    smooth_triangle_labels,
+};
+pub use simulator::{AlignmentSimulation, ArchForm, ToothAlignmentPlan};
+pub use stl::{load_stl_from_bytes, load_stl_from_path};

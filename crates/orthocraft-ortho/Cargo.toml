@@ -1,0 +1,7 @@
+[package]
+name = "orthocraft-ortho"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]

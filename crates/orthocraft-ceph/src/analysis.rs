@@ -1,0 +1,329 @@
+use std::collections::HashMap;
+
+use crate::CephCalibration;
+use crate::landmarks::LandmarkId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CephPanel {
+    Steiner,
+    Ricketts,
+    PalatalAndSoftTissue,
+    BjorkJarabak,
+}
+
+impl CephPanel {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Steiner => "Steiner",
+            Self::Ricketts => "Ricketts",
+            Self::PalatalAndSoftTissue => "Plano Palatino y Tejido Blando",
+            Self::BjorkJarabak => "Björk–Jarabak (referencia)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CephNorm {
+    pub mean: f64,
+    pub sd: f64,
+    pub label: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct CephMetric {
+    pub panel: CephPanel,
+    pub name: &'static str,
+    pub value: Option<f64>,
+    pub unit: &'static str,
+    pub norm: Option<CephNorm>,
+    pub requires_calibration: bool,
+}
+
+impl CephMetric {
+    pub fn is_within_norm(&self) -> Option<bool> {
+        let val = self.value?;
+        let norm = self.norm?;
+        Some((val - norm.mean).abs() <= norm.sd)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CephReport {
+    pub metrics: Vec<CephMetric>,
+}
+
+impl CephReport {
+    pub fn by_panel(&self, panel: CephPanel) -> impl Iterator<Item = &CephMetric> {
+        self.metrics.iter().filter(move |m| m.panel == panel)
+    }
+}
+
+/// Evaluates Steiner, Ricketts, Palatal/Soft-Tissue, and Björk-Jarabak measurements.
+/// Uses Wang et al. (2023) Chilean-Latin norms (`CL`) where available, and classical norms otherwise.
+pub fn evaluate_cephalometry(
+    points: &HashMap<LandmarkId, [f64; 2]>,
+    calibration: Option<CephCalibration>,
+) -> CephReport {
+    let pt = |id: LandmarkId| points.get(&id).copied();
+    let face_dir = face_direction(points);
+
+    let to_mm = |px: Option<f64>| -> Option<f64> {
+        let px_val = px?;
+        let cal = calibration?;
+        Some(cal.px_to_mm(px_val))
+    };
+
+    let sna = match (pt(LandmarkId::S), pt(LandmarkId::N), pt(LandmarkId::A)) {
+        (Some(s), Some(n), Some(a)) => angle_at(s, n, a),
+        _ => None,
+    };
+    let snb = match (pt(LandmarkId::S), pt(LandmarkId::N), pt(LandmarkId::B)) {
+        (Some(s), Some(n), Some(b)) => angle_at(s, n, b),
+        _ => None,
+    };
+    let anb = sna.zip(snb).map(|(a, b)| a - b);
+
+    let sn_gogn = match (pt(LandmarkId::S), pt(LandmarkId::N), pt(LandmarkId::Go), pt(LandmarkId::Gn)) {
+        (Some(s), Some(n), Some(go), Some(gn)) => Some(acute_line_angle(s, n, go, gn)),
+        _ => None,
+    };
+    let u1_na_ang = match (pt(LandmarkId::U1Root), pt(LandmarkId::U1Tip), pt(LandmarkId::N), pt(LandmarkId::A)) {
+        (Some(r), Some(t), Some(n), Some(a)) => Some(acute_line_angle(r, t, n, a)),
+        _ => None,
+    };
+    let u1_na_mm = to_mm(match (pt(LandmarkId::U1Tip), pt(LandmarkId::N), pt(LandmarkId::A)) {
+        (Some(t), Some(n), Some(a)) => signed_to_line(t, n, a, face_dir),
+        _ => None,
+    });
+    let l1_nb_ang = match (pt(LandmarkId::L1Root), pt(LandmarkId::L1Tip), pt(LandmarkId::N), pt(LandmarkId::B)) {
+        (Some(r), Some(t), Some(n), Some(b)) => Some(acute_line_angle(r, t, n, b)),
+        _ => None,
+    };
+    let l1_nb_mm = to_mm(match (pt(LandmarkId::L1Tip), pt(LandmarkId::N), pt(LandmarkId::B)) {
+        (Some(t), Some(n), Some(b)) => signed_to_line(t, n, b, face_dir),
+        _ => None,
+    });
+    let interincisal = match (
+        pt(LandmarkId::U1Root),
+        pt(LandmarkId::U1Tip),
+        pt(LandmarkId::L1Root),
+        pt(LandmarkId::L1Tip),
+    ) {
+        (Some(ur), Some(ut), Some(lr), Some(lt)) => Some(180.0 - acute_line_angle(ur, ut, lr, lt)),
+        _ => None,
+    };
+    let pg_nb_mm = to_mm(match (pt(LandmarkId::Pog), pt(LandmarkId::N), pt(LandmarkId::B)) {
+        (Some(pog), Some(n), Some(b)) => signed_to_line(pog, n, b, face_dir),
+        _ => None,
+    });
+
+    // Ricketts
+    let conv_mm = to_mm(match (pt(LandmarkId::A), pt(LandmarkId::N), pt(LandmarkId::Pog)) {
+        (Some(a), Some(n), Some(pog)) => signed_to_line(a, n, pog, face_dir),
+        _ => None,
+    });
+    let r_mp = match (pt(LandmarkId::Po), pt(LandmarkId::Or), pt(LandmarkId::Go), pt(LandmarkId::Me)) {
+        (Some(po), Some(or), Some(go), Some(me)) => Some(acute_line_angle(po, or, go, me)),
+        _ => None,
+    };
+    let l1_apo_ang = match (pt(LandmarkId::L1Root), pt(LandmarkId::L1Tip), pt(LandmarkId::A), pt(LandmarkId::Pog)) {
+        (Some(r), Some(t), Some(a), Some(pog)) => Some(acute_line_angle(r, t, a, pog)),
+        _ => None,
+    };
+    let l1_apo_mm = to_mm(match (pt(LandmarkId::L1Tip), pt(LandmarkId::A), pt(LandmarkId::Pog)) {
+        (Some(t), Some(a), Some(pog)) => signed_to_line(t, a, pog, face_dir),
+        _ => None,
+    });
+    let u1_fh = match (pt(LandmarkId::Po), pt(LandmarkId::Or), pt(LandmarkId::U1Root), pt(LandmarkId::U1Tip)) {
+        (Some(po), Some(or), Some(r), Some(t)) => Some(180.0 - acute_line_angle(po, or, r, t)),
+        _ => None,
+    };
+    let facial_axis = match (pt(LandmarkId::N), pt(LandmarkId::Ba), pt(LandmarkId::PT), pt(LandmarkId::Gn)) {
+        (Some(n), Some(ba), Some(p_t), Some(gn)) => Some(acute_line_angle(n, ba, p_t, gn)),
+        _ => None,
+    };
+    let lfh = match (pt(LandmarkId::ANS), pt(LandmarkId::Xi), pt(LandmarkId::Pm)) {
+        (Some(ans), Some(xi), Some(pm)) => Some(acute_line_angle(ans, xi, xi, pm)),
+        _ => None,
+    };
+    let mand_arc = match (pt(LandmarkId::Pm), pt(LandmarkId::Xi), pt(LandmarkId::Co)) {
+        (Some(pm), Some(xi), Some(co)) => Some(acute_line_angle(pm, xi, xi, co)),
+        _ => None,
+    };
+
+    // Palatal & Soft Tissue
+    let u1_pp = match (pt(LandmarkId::PNS), pt(LandmarkId::ANS), pt(LandmarkId::U1Root), pt(LandmarkId::U1Tip)) {
+        (Some(pns), Some(ans), Some(r), Some(t)) => Some(180.0 - acute_line_angle(pns, ans, r, t)),
+        _ => None,
+    };
+    let pp_gogn = match (pt(LandmarkId::PNS), pt(LandmarkId::ANS), pt(LandmarkId::Go), pt(LandmarkId::Gn)) {
+        (Some(pns), Some(ans), Some(go), Some(gn)) => Some(acute_line_angle(pns, ans, go, gn)),
+        _ => None,
+    };
+    let ul_e = to_mm(match (pt(LandmarkId::UL), pt(LandmarkId::Prn), pt(LandmarkId::PogSoft)) {
+        (Some(ul), Some(prn), Some(pogs)) => signed_to_line(ul, prn, pogs, face_dir),
+        _ => None,
+    });
+    let ll_e = to_mm(match (pt(LandmarkId::LL), pt(LandmarkId::Prn), pt(LandmarkId::PogSoft)) {
+        (Some(ll), Some(prn), Some(pogs)) => signed_to_line(ll, prn, pogs, face_dir),
+        _ => None,
+    });
+    let nla = match (pt(LandmarkId::Prn), pt(LandmarkId::Sn), pt(LandmarkId::UL)) {
+        (Some(prn), Some(sn), Some(ul)) => angle_at(prn, sn, ul),
+        _ => None,
+    };
+
+    // Björk-Jarabak
+    let saddle = match (pt(LandmarkId::N), pt(LandmarkId::S), pt(LandmarkId::Ar)) {
+        (Some(n), Some(s), Some(ar)) => angle_at(n, s, ar),
+        _ => None,
+    };
+    let artic = match (pt(LandmarkId::S), pt(LandmarkId::Ar), pt(LandmarkId::Go)) {
+        (Some(s), Some(ar), Some(go)) => angle_at(s, ar, go),
+        _ => None,
+    };
+    let gonial = match (pt(LandmarkId::Ar), pt(LandmarkId::Go), pt(LandmarkId::Me)) {
+        (Some(ar), Some(go), Some(me)) => angle_at(ar, go, me),
+        _ => None,
+    };
+    let bjork_sum = match (saddle, artic, gonial) {
+        (Some(a), Some(b), Some(c)) => Some(a + b + c),
+        _ => None,
+    };
+
+    let metrics = vec![
+        // Steiner
+        metric_deg(CephPanel::Steiner, "SNA", sna, Some(CephNorm { mean: 81.6, sd: 3.6, label: "81,6 ± 3,6° CL" })),
+        metric_deg(CephPanel::Steiner, "SNB", snb, Some(CephNorm { mean: 79.0, sd: 3.4, label: "79,0 ± 3,4° CL" })),
+        metric_deg(CephPanel::Steiner, "ANB", anb, Some(CephNorm { mean: 2.7, sd: 1.9, label: "2,7 ± 1,9° CL" })),
+        metric_deg(CephPanel::Steiner, "SN–GoGn", sn_gogn, Some(CephNorm { mean: 32.3, sd: 4.4, label: "32,3 ± 4,4° CL" })),
+        metric_deg(CephPanel::Steiner, "U1–NA (°)", u1_na_ang, Some(CephNorm { mean: 22.0, sd: 2.0, label: "22 ± 2°" })),
+        metric_mm(CephPanel::Steiner, "U1–NA (mm)", u1_na_mm, Some(CephNorm { mean: 4.0, sd: 2.0, label: "4 ± 2 mm" })),
+        metric_deg(CephPanel::Steiner, "L1–NB (°)", l1_nb_ang, Some(CephNorm { mean: 25.0, sd: 2.0, label: "25 ± 2°" })),
+        metric_mm(CephPanel::Steiner, "L1–NB (mm)", l1_nb_mm, Some(CephNorm { mean: 4.0, sd: 2.0, label: "4 ± 2 mm" })),
+        metric_deg(CephPanel::Steiner, "Interincisal", interincisal, Some(CephNorm { mean: 131.0, sd: 6.0, label: "131 ± 6°" })),
+        metric_mm(CephPanel::Steiner, "Pg–NB (mm)", pg_nb_mm, Some(CephNorm { mean: 4.0, sd: 3.0, label: "4 mm (1–4)" })),
+        // Ricketts
+        metric_mm(CephPanel::Ricketts, "Convexidad A–N-Pog", conv_mm, Some(CephNorm { mean: 2.0, sd: 2.0, label: "2 ± 2 mm (9 a.)" })),
+        metric_deg(CephPanel::Ricketts, "Plano mandibular FH–GoMe", r_mp, Some(CephNorm { mean: 26.0, sd: 4.0, label: "26 ± 4° (9 a.)" })),
+        metric_deg(CephPanel::Ricketts, "L1–A-Pog (°)", l1_apo_ang, Some(CephNorm { mean: 22.0, sd: 4.0, label: "22 ± 4°" })),
+        metric_mm(CephPanel::Ricketts, "L1–A-Pog (mm)", l1_apo_mm, Some(CephNorm { mean: 3.8, sd: 1.8, label: "3,8 ± 1,8 mm CL" })),
+        metric_deg(CephPanel::Ricketts, "U1–FH", u1_fh, Some(CephNorm { mean: 111.0, sd: 6.0, label: "111 ± 6°" })),
+        metric_deg(CephPanel::Ricketts, "Interincisal", interincisal, Some(CephNorm { mean: 130.0, sd: 10.0, label: "130 ± 10°" })),
+        metric_deg(CephPanel::Ricketts, "Eje facial (N–Ba / PT–Gn)", facial_axis, Some(CephNorm { mean: 90.7, sd: 3.8, label: "90,7 ± 3,8° CL" })),
+        metric_deg(CephPanel::Ricketts, "Altura facial inf. (ANS–Xi–Pm)", lfh, Some(CephNorm { mean: 47.0, sd: 4.0, label: "47 ± 4°" })),
+        metric_deg(CephPanel::Ricketts, "Arco mandibular (Pm–Xi–Co)", mand_arc, Some(CephNorm { mean: 26.0, sd: 4.0, label: "26 ± 4°" })),
+        // Palatal & Soft Tissue
+        metric_deg(CephPanel::PalatalAndSoftTissue, "U1–PP (ANS–PNS)", u1_pp, Some(CephNorm { mean: 112.9, sd: 4.4, label: "112,9 ± 4,4° CL" })),
+        metric_deg(CephPanel::PalatalAndSoftTissue, "PP–GoGn (ángulo basal)", pp_gogn, None),
+        metric_mm(CephPanel::PalatalAndSoftTissue, "Labio sup. – Línea E", ul_e, Some(CephNorm { mean: -4.0, sd: 2.0, label: "-4 ± 2 mm" })),
+        metric_mm(CephPanel::PalatalAndSoftTissue, "Labio inf. – Línea E", ll_e, Some(CephNorm { mean: -2.0, sd: 2.0, label: "-2 ± 2 mm" })),
+        metric_deg(CephPanel::PalatalAndSoftTissue, "Ángulo nasolabial", nla, None),
+        // Björk-Jarabak
+        metric_deg(CephPanel::BjorkJarabak, "Silla (N–S–Ar)", saddle, Some(CephNorm { mean: 123.0, sd: 5.0, label: "123 ± 5°" })),
+        metric_deg(CephPanel::BjorkJarabak, "Articular (S–Ar–Go)", artic, Some(CephNorm { mean: 143.0, sd: 6.0, label: "143 ± 6°" })),
+        metric_deg(CephPanel::BjorkJarabak, "Gonial (Ar–Go–Me)", gonial, Some(CephNorm { mean: 128.0, sd: 7.0, label: "128 ± 7°" })),
+        metric_deg(CephPanel::BjorkJarabak, "Suma posterior (Björk)", bjork_sum, Some(CephNorm { mean: 396.0, sd: 6.0, label: "396 ± 6°" })),
+    ];
+
+    CephReport { metrics }
+}
+
+fn metric_deg(panel: CephPanel, name: &'static str, value: Option<f64>, norm: Option<CephNorm>) -> CephMetric {
+    CephMetric {
+        panel,
+        name,
+        value,
+        unit: "°",
+        norm,
+        requires_calibration: false,
+    }
+}
+
+fn metric_mm(panel: CephPanel, name: &'static str, value: Option<f64>, norm: Option<CephNorm>) -> CephMetric {
+    CephMetric {
+        panel,
+        name,
+        value,
+        unit: " mm",
+        norm,
+        requires_calibration: true,
+    }
+}
+
+fn angle_at(a: [f64; 2], v: [f64; 2], c: [f64; 2]) -> Option<f64> {
+    let v1 = [a[0] - v[0], a[1] - v[1]];
+    let v2 = [c[0] - v[0], c[1] - v[1]];
+    let d = (v1[0] * v1[0] + v1[1] * v1[1]).sqrt() * (v2[0] * v2[0] + v2[1] * v2[1]).sqrt();
+    if d <= 1e-9 {
+        return None;
+    }
+    let cos_theta = ((v1[0] * v2[0] + v1[1] * v2[1]) / d).clamp(-1.0, 1.0);
+    Some(cos_theta.acos().to_degrees())
+}
+
+fn line_angle_deg(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees()
+}
+
+fn acute_line_angle(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> f64 {
+    let mut diff = (line_angle_deg(a, b) - line_angle_deg(c, d)).abs() % 180.0;
+    if diff > 90.0 {
+        diff = 180.0 - diff;
+    }
+    diff
+}
+
+fn face_direction(points: &HashMap<LandmarkId, [f64; 2]>) -> f64 {
+    if let (Some(prn), Some(n)) = (points.get(&LandmarkId::Prn), points.get(&LandmarkId::N)) {
+        return if prn[0] < n[0] { -1.0 } else { 1.0 };
+    }
+    if let (Some(u1), Some(go)) = (points.get(&LandmarkId::U1Tip), points.get(&LandmarkId::Go)) {
+        return if u1[0] < go[0] { -1.0 } else { 1.0 };
+    }
+    1.0
+}
+
+fn signed_to_line(p: [f64; 2], a: [f64; 2], b: [f64; 2], face_dir: f64) -> Option<f64> {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 1e-9 {
+        return None;
+    }
+    Some(-face_dir * (dx * (p[1] - a[1]) - dy * (p[0] - a[0])) / len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_steiner_and_ricketts_metrics() {
+        let mut pts = HashMap::new();
+        pts.insert(LandmarkId::S, [100.0, 100.0]);
+        pts.insert(LandmarkId::N, [200.0, 100.0]);
+        pts.insert(LandmarkId::A, [200.0, 160.0]);
+        pts.insert(LandmarkId::B, [195.0, 210.0]);
+        pts.insert(LandmarkId::Ba, [60.0, 140.0]);
+        pts.insert(LandmarkId::PT, [110.0, 120.0]);
+        pts.insert(LandmarkId::Gn, [190.0, 230.0]);
+
+        let cal = CephCalibration {
+            pixels_per_mm: 5.0,
+            reference_mm: 10.0,
+        };
+        let report = evaluate_cephalometry(&pts, Some(cal));
+
+        let sna = report.metrics.iter().find(|m| m.name == "SNA").and_then(|m| m.value);
+        assert!(sna.is_some());
+        assert!((sna.unwrap() - 90.0).abs() < 1e-6);
+
+        let facial_axis = report
+            .metrics
+            .iter()
+            .find(|m| m.name == "Eje facial (N–Ba / PT–Gn)")
+            .and_then(|m| m.value);
+        assert!(facial_axis.is_some());
+    }
+}
