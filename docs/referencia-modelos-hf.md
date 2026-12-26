@@ -65,3 +65,77 @@ Pagado (Plus US$9,99 / Premium US$14,99 / Elite US$19,99 al mes): timelapse,
 landmarks extra, exportar coordenadas y movimientos a Excel, logo propio en el
 PDF, comparación entre etapas, visores PA/frontal/lateral con guías (Premium+),
 oclusograma y orden automático de fotos por IA (Elite).
+
+---
+
+## Anexo 2026-12-26 — Barrido exhaustivo de Hugging Face (vía Juanito)
+
+Segundo barrido, esta vez exhaustivo vía la API pública del Hub (~100 términos,
+937 repos únicos revisados). Solo se lista lo **verificado vía API** (id exacto,
+licencia de la tarjeta/tags y archivos reales del repo). Nota de contexto:
+OrthoCraft **no tiene módulo de radiografía panorámica/periapical** (su 2D es
+solo cefalometría lateral); los hallazgos panorámicos serían módulo nuevo.
+
+### Candidatos nuevos o recién verificados
+
+| # | Modelo | Tarea → módulo | Formato | Licencia | Tamaño | Descargas |
+|---|--------|---------------|---------|----------|--------|-----------|
+| 1 | `Xenova/modnet` | Matting de retrato sin trimap → roadmap de fondo/alineación facial en Fotografía clínica | ONNX nativo (fp32 25,9 MB; quantizado 6,6 MB) | Apache-2.0 ✅ | 6,6–25,9 MB | 148.994 |
+| 2 | `litert-community/MediaPipe-FaceLandmarker` | 468 landmarks faciales 3D + blendshapes → alineación facial / análisis de sonrisa (Fotografía). Complemento de YuNet (solo bbox + 5 pts) | `.task` MediaPipe (3,8 MB) — **no es ONNX suelto**: exige runtime MediaPipe/LiteRT, integración cara en Rust | Apache-2.0 ✅ | 3,8 MB | 35.043 |
+| 3 | `ZhengPeng7/BiRefNet-matting` / `BiRefNet_HR-matting` | Matting de alta calidad (bordes/pelo) → Fotografía | Solo safetensors (885 / 445 MB) — exportable a ONNX (existen exports comunitarios) | MIT ✅ (tarjeta) | 445–885 MB | 51.410 / 45.963 |
+| 4 | `MuhammadNabeelSh/cephalometry-landmarks` (mismo repo de CEPHA29) | **Nuevas variantes en el repo**: `landmarks-md19.int8.onnx`, `landmarks-md29.int8.onnx`, `landmarks-md29b.int8.onnx` → alternativas de landmarks cefalométricos listas para A/B contra CEPHA29 sin tocar inferencia | ONNX int8 nativo, 29,7 MB c/u (cepha29 fp32: 114 MB) | CC-BY-4.0 ✅ | 29,7 MB | — |
+| 5 | `Waheed007/dental-teeth-yolo26s-seg` | Segmentación de instancias dentales **con numeración FDI 11–48** en panorámica (mAP50 0,94 en su test) → módulo nuevo Panorámica | ONNX nativo (fp32 41,9 MB; fp16 21,1 MB), entrada `[1,3,512,1024]` | ⚠️ **AGPL-3.0** (Ultralytics): no embeber sin revisión legal; referencia/evaluación interna sí | 21–42 MB | 175 |
+| 6 | `vimassaru/teeth-seg-upernet-convnext-tiny` | Segmentación semántica por clase FDI en panorámica (mIoU 0,787) → módulo nuevo Panorámica | Safetensors (transformers), repo ~242 MB; sin ONNX (exportable) | MIT ✅ (tarjeta mínima auto-generada; dataset no documentado ⚠️) | no indicado | 23 |
+| 7 | `liodon-ai/dental-panoramic-detector` | Detección YOLO11n en panorámica: caries, lesión periapical, impactado (mAP50 0,62; 9.928 imágenes DENTEX+OralXrays) → módulo nuevo Panorámica (screening) | ONNX nativo `best.onnx` 10,6 MB | ⚠️ **CC-BY-NC-4.0** — compatible con PolyForm NC actual; cierra uso comercial futuro | 10,6 MB | 456 |
+| 8 | `kenantabak/yolo26s-dental-xray-pathology-detection-tr` | Detección panorámica 4 clases: caries, obturación, incluido, implante (mAP50 79,8%) → módulo nuevo Panorámica | ONNX nativo `best.onnx` 38,1 MB | CC-BY-4.0 ✅ en tarjeta, ⚠️ pero pesos Ultralytics (framework AGPL) — ambigüedad típica | 38,1 MB | 244 |
+| 9 | `jonathandinu/face-parsing` | Parsing facial Segformer (piel, ojos, labios, boca, pelo…) → análisis de sonrisa/labios (Fotografía) | ONNX nativo (fp32 340 MB; quantizado 89,4 MB) | ⚠️ **Solo investigación/educación no comercial** (heredado de CelebAMask-HQ). El port `Xenova/face-parsing` (mismos ONNX) no declara licencia | 89–340 MB | 278.323 |
+| 10 | `diarizeapp/ben2-matting-onnx` | BEN2, remoción de fondo → Fotografía | ONNX fp16, 211,6 MB | Apache-2.0 según tarjeta; re-verificar licencia upstream de BEN2 antes de integrar ⚠️ | 211,6 MB | 118 |
+| 11 | `Bhess7/orthodontic-classifier` | ResNet18 que clasifica **fotos dentales** en 8 condiciones ortodóncicas (crossbite, crowding, deepbite, open bite, overbite, spacing, underbite, sin tratamiento); accuracy declarada 72,7% → Fotografía / triage. **Limítrofe**: dataset «custom» sin documentar | Solo `.pth` (44,8 MB); export trivial a ONNX (ResNet18) | MIT ✅ | 44,8 MB | 20 |
+| 12 | `ZQL9711/RMBG-2-Matting` | RMBG-2.0 (BiRefNet de BRIA) → Fotografía | ONNX varios (fp16 513 MB, int8 366 MB…) | ⚠️ «other» = licencia BRIA RMBG-2.0: solo no comercial, acuerdo para comercial. Repo de 5,4 GB | 366–1.024 MB | 200 |
+| 13 | `facebook/sapiens2-matting-1b` | Matting Sapiens 1B → Fotografía | Solo safetensors, 6,2 GB/archivo | ⚠️ «other» (investigación Meta, no comercial). **Descartable en la práctica** por tamaño en app desktop local | ~12,3 GB repo | 8.429 |
+
+**Verificados del barrido anterior (sin cambios):** `VBoussot/DentalSegmentator-KonfAI`
+(CC-BY-4.0, safetensors 123 MB, sin ONNX — sigue siendo EL candidato CBCT);
+`cwlachap/hrnet-cephalometric-landmark-detection` (MIT, solo `.pth` 347 MB, sin ONNX);
+`Tournesol-Saturday/railNet-tooth-segmentation-in-CBCT-image` (Apache-2.0, `.pth`;
+repo inflado con CBCT de ejemplo de ~717 MB c/u); `kartikbathla/ptv3-dental-landmark-detector`
+(CC-BY-NC-4.0, único de landmarks 3D en malla/puntos); `lamm-mit/Cephalo-*`
+(Apache-2.0, VLM alpha/beta, sin coordenadas precisas).
+
+**Descartados tras verificar:** pilotos ToothFairy sin tarjeta útil, U-Nets panorámicos
+sin licencia declarada, segmentadores AGPL solo `.pt` sin métricas, decenas de
+fine-tunes LLM «dental» (QA clínico, fuera de alcance) y clasificadores ViT sobre
+datasets «teeth» sin procedencia.
+
+### Categorías sin nada usable (huecos confirmados)
+
+- **Segmentación de mallas STL / escaneos intraorales más allá de MeshSegNet: cero.**
+  No existe en HF un segundo modelo publicado de segmentación de coronas en malla.
+- **Landmarks 3D en malla / cefalometría 3D (Q3DC):** solo kartikbathla PTv3 (NC).
+- **Cefalometría frontal/PA:** cero modelos. Solo lateral.
+- **Cefalometría lateral más allá de HRNet:** nada nuevo con ONNX; solo CEPHA29
+  (+ variantes md19/md29/md29b) y cwlachap (sin ONNX).
+- **CBCT:** solo los 3 conocidos; nada independiente para canal mandibular/senos
+  (DentalSegmentator ya incluye el canal).
+- **Simulador de resultados / setup / alineadores por etapas:** cero. Seguirá
+  siendo geometría programada.
+- **Segmentación de dientes en foto intraoral:** casi vacío (un Keras sin tarjeta
+  seria y el clasificador #11). No hay segmentador publicable.
+
+### Top 3 a evaluar primero
+
+1. **`Xenova/modnet`** — ítem explícito del roadmap (fondo en fotografía) con ONNX
+   listo de 6,6 MB, Apache-2.0 y 149k descargas: integración casi gratis en el
+   runtime ONNX existente.
+2. **Variantes `md19`/`md29`/`md29b` de `MuhammadNabeelSh/cephalometry-landmarks`** —
+   mismo pipeline y licencia que CEPHA29 ya integrado; A/B de una tarde.
+3. **`VBoussot/DentalSegmentator-KonfAI`** — único candidato CBCT serio
+   (CC-BY-4.0); trabajo previo: exportar de safetensors/KonfAI a ONNX.
+
+### Nota de licencias
+
+Cuidado con la «trampa Ultralytics»: varios YOLO dentales declaran CC-BY/MIT en
+la tarjeta pero el framework es AGPL-3.0. Y con los matting «famosos» (RMBG-2.0,
+Sapiens, face-parsing/CelebAMask): licencias de investigación/no comerciales —
+calzan con el PolyForm NC actual, pero deben registrarse en NOTICE/SOURCES como
+NC-only **antes** de cualquier integración, igual que se hizo con CEPHA29.
