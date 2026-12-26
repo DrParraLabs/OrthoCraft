@@ -634,8 +634,7 @@ impl AppState {
             if let Some(arch) = self.arch_mut(moving_kind)
                 && arch.using_vertex_colors
             {
-                remove_mesh(&wgpu_state, arch.gpu_handle);
-                arch.gpu_handle = upload_mesh(&wgpu_state, &arch.mesh);
+                update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, None);
                 arch.using_vertex_colors = false;
             }
             return;
@@ -662,8 +661,7 @@ impl AppState {
         self.last_vertex_distances = Some(distances);
 
         if let Some(arch) = self.arch_mut(moving_kind) {
-            remove_mesh(&wgpu_state, arch.gpu_handle);
-            arch.gpu_handle = upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
+            update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
             arch.using_vertex_colors = true;
         }
     }
@@ -694,14 +692,11 @@ impl AppState {
                     && !arch.using_vertex_colors
                 {
                     let colors = seg.vertex_colors();
-                    remove_mesh(&wgpu_state, arch.gpu_handle);
-                    arch.gpu_handle =
-                        upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
+                    update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
                     arch.using_vertex_colors = true;
                 }
             } else if arch.using_vertex_colors {
-                remove_mesh(&wgpu_state, arch.gpu_handle);
-                arch.gpu_handle = upload_mesh(&wgpu_state, &arch.mesh);
+                update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, None);
                 arch.using_vertex_colors = false;
             }
         }
@@ -718,8 +713,7 @@ impl AppState {
         let seg = heuristic_arch_segmentation(&arch.mesh, kind);
         let count = seg.tooth_widths_mm.len();
         let colors = seg.vertex_colors();
-        remove_mesh(&wgpu_state, arch.gpu_handle);
-        arch.gpu_handle = upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
+        update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
         arch.using_vertex_colors = true;
         arch.segmentation = Some(seg);
         arch.seg_source = Some(SegmentationSource::GeometricFallback);
@@ -803,9 +797,12 @@ impl AppState {
                     {
                         if should_color {
                             let colors = seg.vertex_colors();
-                            remove_mesh(&wgpu_state, arch.gpu_handle);
-                            arch.gpu_handle =
-                                upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
+                            update_mesh_vertices(
+                                &wgpu_state,
+                                arch.gpu_handle,
+                                &arch.mesh,
+                                Some(&colors),
+                            );
                             arch.using_vertex_colors = true;
                         }
                         if let Some(pid) = active_pid {
@@ -906,8 +903,7 @@ impl AppState {
             );
         }
         let colors = seg.vertex_colors();
-        remove_mesh(&wgpu_state, arch.gpu_handle);
-        arch.gpu_handle = upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
+        update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
         arch.using_vertex_colors = true;
     }
 

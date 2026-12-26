@@ -337,20 +337,24 @@ fn rotate_rgba_bilinear(src: &RgbaImage, angle_deg: f32) -> RgbaImage {
 }
 
 fn apply_photo_edits(src: &DynamicImage, edit: &PhotoEditRecord) -> RgbaImage {
-    let mut img = src.clone();
-    match edit.rotate_90_steps % 4 {
-        1 => img = img.rotate90(),
-        2 => img = img.rotate180(),
-        3 => img = img.rotate270(),
-        _ => {}
-    }
-    if edit.flip_horizontal {
-        img = img.fliph();
-    }
-    if edit.flip_vertical {
-        img = img.flipv();
-    }
-    let mut rgba = img.to_rgba8();
+    let mut rgba = if edit.rotate_90_steps % 4 == 0 && !edit.flip_horizontal && !edit.flip_vertical {
+        src.to_rgba8()
+    } else {
+        let mut img = src.clone();
+        match edit.rotate_90_steps % 4 {
+            1 => img = img.rotate90(),
+            2 => img = img.rotate180(),
+            3 => img = img.rotate270(),
+            _ => {}
+        }
+        if edit.flip_horizontal {
+            img = img.fliph();
+        }
+        if edit.flip_vertical {
+            img = img.flipv();
+        }
+        img.to_rgba8()
+    };
 
     if edit.fine_angle_deg.abs() > 0.05 {
         rgba = rotate_rgba_bilinear(&rgba, edit.fine_angle_deg);

@@ -149,21 +149,49 @@ pub fn trimmed_icp(
     })
 }
 
-/// Computes the Euclidean distance (in mm) from each vertex of `source_mesh` to `target_mesh`.
+/// Computes the Euclidean distance (in mm) from each vertex of `source_mesh` to `target_mesh`
+/// in parallel across available CPU cores.
 pub fn compute_vertex_distances_mm(
     source_mesh: &TriangleMesh,
     target_mesh: &TriangleMesh,
     target_bvh: &MeshBvh,
 ) -> Vec<f32> {
-    source_mesh
-        .positions
-        .iter()
-        .map(|&p| {
-            target_bvh
-                .closest_point(target_mesh, p)
-                .map_or(0.0, |(_, d)| d as f32)
-        })
-        .collect()
+    let n = source_mesh.positions.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .clamp(1, 8);
+    if threads == 1 || n < 4096 {
+        return source_mesh
+            .positions
+            .iter()
+            .map(|&p| {
+                target_bvh
+                    .closest_point(target_mesh, p)
+                    .map_or(0.0, |(_, d)| d as f32)
+            })
+            .collect();
+    }
+
+    let chunk_size = n.div_ceil(threads);
+    let mut out = vec![0.0_f32; n];
+    std::thread::scope(|s| {
+        for (chunk_idx, out_chunk) in out.chunks_mut(chunk_size).enumerate() {
+            let start = chunk_idx * chunk_size;
+            let pos_chunk = &source_mesh.positions[start..start + out_chunk.len()];
+            s.spawn(move || {
+                for (dst, &p) in out_chunk.iter_mut().zip(pos_chunk.iter()) {
+                    *dst = target_bvh
+                        .closest_point(target_mesh, p)
+                        .map_or(0.0, |(_, d)| d as f32);
+                }
+            });
+        }
+    });
+    out
 }
 
 /// Maps a surface distance in mm to a clinical heatmap RGB color:

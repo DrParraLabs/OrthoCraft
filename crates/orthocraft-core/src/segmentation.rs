@@ -369,29 +369,63 @@ pub fn smooth_triangle_labels(mesh: &TriangleMesh, labels: &mut [u8], iterations
         return;
     }
 
-    // Build vertex -> incident triangles adjacency
-    let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); mesh.vertex_count()];
-    for t in 0..mesh.triangle_count() {
-        vert_tris[mesh.indices[t * 3] as usize].push(t);
-        vert_tris[mesh.indices[t * 3 + 1] as usize].push(t);
-        vert_tris[mesh.indices[t * 3 + 2] as usize].push(t);
+    let v_count = mesh.vertex_count();
+    let t_count = mesh.triangle_count();
+
+    // Flat CSR (Compressed Sparse Row) vertex -> incident triangles adjacency:
+    // 2 contiguous allocations instead of ~366,000 separate Vec heap allocations.
+    let mut deg = vec![0u32; v_count + 1];
+    for &vi in &mesh.indices {
+        deg[vi as usize + 1] += 1;
+    }
+    for i in 1..=v_count {
+        deg[i] += deg[i - 1];
+    }
+    let mut cursor = deg[..v_count].to_vec();
+    let mut adj = vec![0u32; t_count * 3];
+    for t in 0..t_count {
+        for k in 0..3 {
+            let vi = mesh.indices[t * 3 + k] as usize;
+            let pos = cursor[vi] as usize;
+            adj[pos] = t as u32;
+            cursor[vi] += 1;
+        }
     }
 
     let mut next = labels.to_vec();
-    let mut counts: HashMap<u8, usize> = HashMap::new();
+    // FDI labels are u8 in 0..=48; stack-allocated histogram avoids ~26M HashMap lookups
+    let mut counts = [0u16; 64];
+    let mut touched = [0u8; 64];
 
     for _ in 0..iterations {
-        for t in 0..mesh.triangle_count() {
-            counts.clear();
+        for t in 0..t_count {
+            let mut touched_len = 0usize;
             for k in 0..3 {
                 let vi = mesh.indices[t * 3 + k] as usize;
-                for &nt in &vert_tris[vi] {
-                    *counts.entry(labels[nt]).or_insert(0) += 1;
+                let start = deg[vi] as usize;
+                let end = deg[vi + 1] as usize;
+                for &nt in &adj[start..end] {
+                    let lbl = labels[nt as usize];
+                    let idx = (lbl as usize).min(63);
+                    if counts[idx] == 0 {
+                        touched[touched_len] = idx as u8;
+                        touched_len += 1;
+                    }
+                    counts[idx] = counts[idx].saturating_add(1);
                 }
             }
-            if let Some((&best_lbl, _)) = counts.iter().max_by_key(|(_, c)| *c) {
-                next[t] = best_lbl;
+            let mut best_lbl = labels[t];
+            let mut best_c = 0u16;
+            for &idx_u8 in &touched[..touched_len] {
+                let idx = idx_u8 as usize;
+                let c = counts[idx];
+                if c > best_c {
+                    best_c = c;
+                    best_lbl = idx_u8;
+                }
+                counts[idx] = 0;
             }
+            next[t] = best_lbl;
         }
         labels.copy_from_slice(&next);
     }
