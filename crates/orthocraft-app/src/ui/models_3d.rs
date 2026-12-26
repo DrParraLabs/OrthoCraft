@@ -1021,16 +1021,30 @@ impl OrthoCraftApp {
                     &mut self.state.sim_show_ideal_curve,
                     "Mostrar curva de arco ideal",
                 );
+                ui.checkbox(
+                    &mut self.state.sim_show_vertical_axes,
+                    "Mostrar ejes verticales por diente",
+                );
 
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
-                        "Coronas alineadas: {} · Máx. traslación: {:.1} mm · Máx. rotación: {:.0}°",
+                        "Coronas rígidas: {} · Σ M–D: {:.1} mm · Expansión arco: +{:.1} mm",
                         sim.plans.len(),
-                        sim.max_displacement_mm(),
-                        sim.max_rotation_deg()
+                        sim.required_arch_length_mm,
+                        sim.arch_expansion_mm
                     ))
                     .size(11.0)
+                    .color(ACCENT_EMERALD),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Máx. traslación: {:.1} mm · Rotación axial: {:.0}° · Eje vertical: {:.0}°",
+                        sim.max_displacement_mm(),
+                        sim.max_rotation_deg(),
+                        sim.max_upright_deg()
+                    ))
+                    .size(10.5)
                     .color(TEXT_MUTED),
                 );
             });

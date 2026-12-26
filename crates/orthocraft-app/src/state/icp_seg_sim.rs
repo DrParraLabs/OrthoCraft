@@ -461,12 +461,18 @@ impl AppState {
         }
 
         let form = self.sim_arch_form;
+        let mut md_overrides = std::collections::HashMap::new();
+        for &(a, fdi, p_a, p_b) in &self.manual_crowns {
+            if a == kind {
+                md_overrides.insert(fdi, (p_a, p_b));
+            }
+        }
         let sim = {
             let Some(arch) = self.arch(kind) else { return };
             let Some(ref seg) = arch.segmentation else {
                 return;
             };
-            AlignmentSimulation::build(&arch.mesh, seg, kind, form)
+            AlignmentSimulation::build_with_md_overrides(&arch.mesh, seg, kind, form, &md_overrides)
         };
 
         match sim {
@@ -474,6 +480,7 @@ impl AppState {
                 let n = s.plans.len();
                 let max_d = s.max_displacement_mm();
                 let max_r = s.max_rotation_deg();
+                let exp_mm = s.arch_expansion_mm;
                 match kind {
                     ArchKind::Upper => self.sim_upper = Some(s),
                     ArchKind::Lower => self.sim_lower = Some(s),
@@ -482,7 +489,7 @@ impl AppState {
                 self.sim_playing = false;
                 self.apply_simulation_progress(kind, 0.0);
                 self.status_message = Some(format!(
-                    "Simulación lista ({n} coronas · máx. {max_d:.1} mm / {max_r:.0}°). Desliza Antes ↔ Después."
+                    "Simulación rígida lista ({n} coronas · expansión +{exp_mm:.1} mm · máx. {max_d:.1} mm / {max_r:.0}°)."
                 ));
             }
             None => {

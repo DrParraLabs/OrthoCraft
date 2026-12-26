@@ -470,14 +470,31 @@ impl OrthoCraftApp {
             }
         }
 
-        // Draw ideal arch curve when Simulator is active
-        if self.state.sim_show_ideal_curve {
+        // Draw ideal arch curve & per-tooth vertical axes when Simulator is active
+        {
             let kind = self.state.sim_arch;
             let visible = self.state.arch(kind).is_some_and(|a| a.visible);
             if visible && let Some(sim) = self.state.active_simulation(kind) {
-                for seg in sim.ideal_arch_curve.windows(2) {
-                    if let (Some(a), Some(b)) = (project(seg[0]), project(seg[1])) {
-                        painter.line_segment([a, b], Stroke::new(2.2, ACCENT_EMERALD));
+                if self.state.sim_show_ideal_curve {
+                    for seg in sim.ideal_arch_curve.windows(2) {
+                        if let (Some(a), Some(b)) = (project(seg[0]), project(seg[1])) {
+                            painter.line_segment([a, b], Stroke::new(2.2, ACCENT_EMERALD));
+                        }
+                    }
+                }
+                if self.state.sim_show_vertical_axes {
+                    let t = (self.state.sim_progress as f64).clamp(0.0, 1.0);
+                    let smooth_t = t * t * (3.0 - 2.0 * t);
+                    for plan in &sim.plans {
+                        let rot = glam::DQuat::IDENTITY.slerp(plan.target_rotation, smooth_t);
+                        let center = plan.pivot + plan.target_translation * smooth_t;
+                        let axis = (rot * plan.vertical_axis).normalize_or_zero();
+                        let p_ging = center - axis * 3.8;
+                        let p_occ = center + axis * 4.2;
+                        if let (Some(a), Some(b)) = (project(p_ging), project(p_occ)) {
+                            painter.line_segment([a, b], Stroke::new(2.0, ACCENT_TEAL));
+                            painter.circle_filled(b, 2.8, ACCENT_TEAL);
+                        }
                     }
                 }
             }

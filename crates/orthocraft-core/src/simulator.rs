@@ -1,14 +1,14 @@
 //! Chairside orthodontic outcome simulator (headless, f64).
 //!
-//! Computes smooth rigid target poses (translation + derotation + occlusal leveling)
-//! per segmented FDI crown along an ideal dental arch curve, and interpolates
-//! cleanly from `0.0` (Before) to `1.0` (After) for real-time patient visualization.
+//! Computes rigid 3D target poses (incompressible mesiodistal placement + vertical axis
+//! uprighting + axial derotation + occlusal leveling) per segmented FDI crown along an
+//! automatically expanded ideal dental arch curve, with soft gingival margin skinning.
 
 use std::collections::HashMap;
 
-use glam::{DQuat, DVec3};
+use glam::{DMat3, DQuat, DVec3};
 
-use crate::mesh::{ArchKind, TriangleMesh};
+use crate::mesh::{Aabb, ArchKind, TriangleMesh};
 use crate::segmentation::{LABEL_GINGIVA, MeshSegmentation};
 
 /// Ideal dental arch form presets.
@@ -32,21 +32,31 @@ impl ArchForm {
     fn exponent(self) -> f64 {
         match self {
             Self::Ovoid => 2.0,
-            Self::Square => 2.8,
+            Self::Square => 2.75,
             Self::Tapered => 1.55,
         }
     }
 }
 
-/// Target alignment movement for a single FDI crown.
+/// Target rigid alignment movement for a single FDI crown.
 #[derive(Debug, Clone)]
 pub struct ToothAlignmentPlan {
     pub fdi: u8,
+    /// Contact-height mesiodistal center of the crown.
     pub pivot: DVec3,
+    /// Detected unit vertical (gingival -> occlusal/incisal) long axis of this crown.
+    pub vertical_axis: DVec3,
+    /// Detected unit mesiodistal axis perpendicular to `vertical_axis`.
+    pub mesiodistal_axis: DVec3,
+    /// Incompressible mesiodistal width (mm) preserved throughout the simulation.
+    pub width_mm: f64,
     pub target_translation: DVec3,
     pub target_rotation: DQuat,
     pub displacement_mm: f64,
+    /// Axial derotation around the crown's vertical axis (degrees).
     pub rotation_deg: f64,
+    /// Vertical axis tip/torque uprighting correction toward the occlusal plane normal (degrees).
+    pub upright_deg: f64,
 }
 
 /// Complete chairside alignment simulation for one arch.
@@ -58,36 +68,92 @@ pub struct AlignmentSimulation {
     pub original_normals: Vec<DVec3>,
     pub plans: Vec<ToothAlignmentPlan>,
     pub ideal_arch_curve: Vec<DVec3>,
+    /// Total arch perimeter expansion (mm) applied automatically to accommodate crowding without compressing crowns.
+    pub arch_expansion_mm: f64,
+    /// Sum of incompressible mesiodistal crown widths + contact clearances (mm).
+    pub required_arch_length_mm: f64,
+    /// Soft skinning weights `(vertex_idx, plan_idx, weight)` for gingival margin vertices near moving crowns.
+    gingiva_skinning: Vec<(usize, usize, f64)>,
 }
 
 impl AlignmentSimulation {
-    /// Builds an automatic alignment simulation from a segmented arch mesh.
+    /// Builds an automatic rigid alignment simulation from a segmented arch mesh.
     pub fn build(
         mesh: &TriangleMesh,
         seg: &MeshSegmentation,
         kind: ArchKind,
         arch_form: ArchForm,
     ) -> Option<Self> {
-        let sz = mesh.aabb.size();
-        let y_up = sz.y < sz.z && sz.y < sz.x;
+        Self::build_with_md_overrides(mesh, seg, kind, arch_form, &HashMap::new())
+    }
 
-        let mut grouped: HashMap<u8, Vec<DVec3>> = HashMap::new();
-        for (&pos, &lbl) in mesh.positions.iter().zip(seg.vertex_labels.iter()) {
-            if lbl != LABEL_GINGIVA {
-                grouped.entry(lbl).or_default().push(pos);
+    /// Builds an automatic rigid alignment simulation, optionally honoring clinician-measured
+    /// mesiodistal endpoints (`fdi -> (p_a, p_b)`) as exact incompressible crown widths & axes.
+    pub fn build_with_md_overrides(
+        mesh: &TriangleMesh,
+        seg: &MeshSegmentation,
+        kind: ArchKind,
+        arch_form: ArchForm,
+        md_overrides: &HashMap<u8, (DVec3, DVec3)>,
+    ) -> Option<Self> {
+        // 1. Group crown vertex indices by FDI label & identify gingival margin vertices per tooth
+        let mut tooth_vidxs: HashMap<u8, Vec<usize>> = HashMap::new();
+        let mut gingiva_sum = DVec3::ZERO;
+        let mut gingiva_count = 0usize;
+
+        for (vi, &lbl) in seg.vertex_labels.iter().enumerate() {
+            if lbl == LABEL_GINGIVA {
+                gingiva_sum += mesh.positions[vi];
+                gingiva_count += 1;
+            } else {
+                tooth_vidxs.entry(lbl).or_default().push(vi);
             }
         }
 
-        let ordered_fdi: &[u8] = match kind {
-            ArchKind::Upper => &[16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26],
-            ArchKind::Lower => &[46, 45, 44, 43, 42, 41, 31, 32, 33, 34, 35, 36],
+        // Vertices of each tooth that share a triangle with gingiva -> exact gingival margin!
+        let mut margin_vidxs: HashMap<u8, Vec<usize>> = HashMap::new();
+        for tri in mesh.indices.as_chunks::<3>().0 {
+            let l0 = seg.vertex_labels[tri[0] as usize];
+            let l1 = seg.vertex_labels[tri[1] as usize];
+            let l2 = seg.vertex_labels[tri[2] as usize];
+            let has_ging = l0 == LABEL_GINGIVA || l1 == LABEL_GINGIVA || l2 == LABEL_GINGIVA;
+            if has_ging {
+                for (&vi, &lbl) in tri.iter().zip([l0, l1, l2].iter()) {
+                    if lbl != LABEL_GINGIVA {
+                        margin_vidxs.entry(lbl).or_default().push(vi as usize);
+                    }
+                }
+            }
+        }
+        for list in margin_vidxs.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+
+        let (right_mid_to_dist, left_mid_to_dist): (&[u8], &[u8]) = match kind {
+            ArchKind::Upper => (&[11, 12, 13, 14, 15, 16], &[21, 22, 23, 24, 25, 26]),
+            ArchKind::Lower => (&[41, 42, 43, 44, 45, 46], &[31, 32, 33, 34, 35, 36]),
         };
+        let ordered_fdi: Vec<u8> = right_mid_to_dist
+            .iter()
+            .rev()
+            .copied()
+            .chain(left_mid_to_dist.iter().copied())
+            .collect();
 
         let mut centroids: HashMap<u8, DVec3> = HashMap::new();
-        for (&fdi, pts) in &grouped {
-            if pts.len() >= 4 {
-                let mean = pts.iter().copied().sum::<DVec3>() / (pts.len() as f64);
-                centroids.insert(fdi, mean);
+        let mut tooth_aabbs: HashMap<u8, Aabb> = HashMap::new();
+        for (&fdi, vis) in &tooth_vidxs {
+            if vis.len() >= 4 {
+                let mut sum = DVec3::ZERO;
+                let mut bb = Aabb::EMPTY;
+                for &vi in vis {
+                    let p = mesh.positions[vi];
+                    sum += p;
+                    bb.expand_point(p);
+                }
+                centroids.insert(fdi, sum / (vis.len() as f64));
+                tooth_aabbs.insert(fdi, bb);
             }
         }
 
@@ -100,162 +166,474 @@ impl AlignmentSimulation {
             return None;
         }
 
-        // Convert 3D point <-> (x = transverse, ap = anterior-posterior, v = vertical occlusal)
-        let to_local = |p: DVec3| -> (f64, f64, f64) {
-            if y_up {
-                (p.x, p.z, p.y)
-            } else {
-                (p.x, p.y, p.z)
+        // 2. Compute scan-invariant anatomical arch frame: (e_lr, e_ap, n_occ)
+        let crown_pts: Vec<DVec3> = present.iter().map(|f| centroids[f]).collect();
+        let arch_center = crown_pts.iter().copied().sum::<DVec3>() / (crown_pts.len() as f64);
+
+        // Occlusal plane normal = smallest-variance eigenvector of crown centroids
+        let mut n_occ = fit_plane_normal(&crown_pts, arch_center);
+        // Orient n_occ toward occlusal/crowns (away from gingiva, or along average crown normals)
+        if gingiva_count > 0 {
+            let gingiva_center = gingiva_sum / (gingiva_count as f64);
+            if (arch_center - gingiva_center).dot(n_occ) < 0.0 {
+                n_occ = -n_occ;
             }
+        } else {
+            let avg_n: DVec3 = present
+                .iter()
+                .flat_map(|f| tooth_vidxs[f].iter().map(|&vi| mesh.normals[vi]))
+                .sum();
+            if avg_n.dot(n_occ) < 0.0 {
+                n_occ = -n_occ;
+            }
+        }
+
+        // Anteroposterior axis (e_ap): posterior molars -> anterior incisors, projected onto occlusal plane
+        let anterior_fdis = match kind {
+            ArchKind::Upper => [11u8, 21, 12, 22],
+            ArchKind::Lower => [41u8, 31, 42, 32],
         };
-        let from_local = |x: f64, ap: f64, v: f64| -> DVec3 {
-            if y_up {
-                DVec3::new(x, v, ap)
+        let posterior_fdis = match kind {
+            ArchKind::Upper => [16u8, 26, 15, 25, 14, 24],
+            ArchKind::Lower => [46u8, 36, 45, 35, 44, 34],
+        };
+        let ant_center = mean_of_present(&centroids, &anterior_fdis).unwrap_or(arch_center);
+        let post_center = mean_of_present(&centroids, &posterior_fdis).unwrap_or(arch_center);
+
+        let mut ap_vec = ant_center - post_center;
+        ap_vec -= n_occ * ap_vec.dot(n_occ);
+        let e_ap = if ap_vec.length_squared() > 1e-6 {
+            ap_vec.normalize()
+        } else {
+            // Fallback orthogonal to n_occ
+            let ref_v = if n_occ.x.abs() < 0.9 {
+                DVec3::X
             } else {
-                DVec3::new(x, ap, v)
-            }
+                DVec3::Y
+            };
+            n_occ.cross(ref_v).normalize()
         };
 
-        // Fit ideal symmetric arch parameters from present crown centroids
-        let mut xs: Vec<f64> = Vec::new();
-        let mut aps: Vec<f64> = Vec::new();
-        let mut vs: Vec<f64> = Vec::new();
+        // Left-Right axis oriented from right quadrant (16..11 / 46..41) -> left quadrant (21..26 / 31..36)
+        let mut e_lr = n_occ.cross(e_ap).normalize();
+        let right_mean = mean_of_present(&centroids, right_mid_to_dist);
+        let left_mean = mean_of_present(&centroids, left_mid_to_dist);
+        if let (Some(rm), Some(lm)) = (right_mean, left_mean)
+            && (lm - rm).dot(e_lr) < 0.0
+        {
+            e_lr = -e_lr;
+        }
+
+        let to_arch = |p: DVec3| -> (f64, f64, f64) {
+            let d = p - arch_center;
+            (d.dot(e_lr), d.dot(e_ap), d.dot(n_occ))
+        };
+        let from_arch = |lr: f64, ap: f64, occ: f64| -> DVec3 {
+            arch_center + e_lr * lr + e_ap * ap + n_occ * occ
+        };
+
+        // Median occlusal level (in arch frame)
+        let mut occ_vals: Vec<f64> = present.iter().map(|f| to_arch(centroids[f]).2).collect();
+        occ_vals.sort_by(|a, b| a.total_cmp(b));
+        let occlusal_level = occ_vals[occ_vals.len() / 2];
+
+        // 3. Per-tooth local 3D frame: vertical long axis + incompressible mesiodistal width
+        struct ToothLocal {
+            fdi: u8,
+            pivot: DVec3,
+            e_vert: DVec3,
+            e_md: DVec3,
+            width_mm: f64,
+        }
+
+        let width_fallback: HashMap<u8, f64> = seg.tooth_widths_mm.iter().copied().collect();
+        let mut locals: HashMap<u8, ToothLocal> = HashMap::with_capacity(present.len());
+
+        for (idx, &fdi) in present.iter().enumerate() {
+            let vis = &tooth_vidxs[&fdi];
+            let centroid = centroids[&fdi];
+
+            // 3a. Vertical long axis (gingival margin -> occlusal/incisal 20% peak)
+            let mut h_pairs: Vec<(f64, DVec3)> = vis
+                .iter()
+                .map(|&vi| {
+                    let p = mesh.positions[vi];
+                    ((p - arch_center).dot(n_occ), p)
+                })
+                .collect();
+            h_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let top_n = (h_pairs.len() / 5).max(1);
+            let occ_peak: DVec3 = h_pairs[h_pairs.len() - top_n..]
+                .iter()
+                .map(|(_, p)| *p)
+                .sum::<DVec3>()
+                / (top_n as f64);
+
+            let ging_base: DVec3 = if let Some(mvis) = margin_vidxs.get(&fdi)
+                && mvis.len() >= 3
+            {
+                mvis.iter().map(|&vi| mesh.positions[vi]).sum::<DVec3>() / (mvis.len() as f64)
+            } else {
+                h_pairs[..top_n].iter().map(|(_, p)| *p).sum::<DVec3>() / (top_n as f64)
+            };
+
+            let raw_vert = (occ_peak - ging_base).normalize_or_zero();
+            let e_vert = if raw_vert.length_squared() > 0.5 && raw_vert.dot(n_occ) > 0.35 {
+                raw_vert
+            } else {
+                n_occ
+            };
+
+            // Tangent hint along arch progression (right molar -> midline -> left molar)
+            let prev_c = if idx > 0 {
+                centroids[&present[idx - 1]]
+            } else {
+                centroid
+            };
+            let next_c = if idx + 1 < present.len() {
+                centroids[&present[idx + 1]]
+            } else {
+                centroid
+            };
+            let mut tan_hint = next_c - prev_c;
+            tan_hint -= e_vert * tan_hint.dot(e_vert);
+            let tan_hint = if tan_hint.length_squared() > 1e-6 {
+                tan_hint.normalize()
+            } else {
+                e_lr
+            };
+
+            // 3b. Mesiodistal axis & exact incompressible width
+            let (e_md, width_mm, pivot) = if let Some(&(pa, pb)) = md_overrides.get(&fdi) {
+                let mut md = pb - pa;
+                let w = md.length().clamp(4.0, 14.0);
+                md -= e_vert * md.dot(e_vert);
+                let mut md_dir = if md.length_squared() > 1e-6 {
+                    md.normalize()
+                } else {
+                    tan_hint
+                };
+                if md_dir.dot(tan_hint) < 0.0 {
+                    md_dir = -md_dir;
+                }
+                (md_dir, w, 0.5 * (pa + pb))
+            } else {
+                // 2D PCA in the plane perpendicular to e_vert
+                let u_loc = tan_hint;
+                let v_loc = e_vert.cross(u_loc).normalize();
+                let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
+                for &vi in vis {
+                    let d = mesh.positions[vi] - centroid;
+                    let x = d.dot(u_loc);
+                    let y = d.dot(v_loc);
+                    sxx += x * x;
+                    sxy += x * y;
+                    syy += y * y;
+                }
+                let trace = sxx + syy;
+                let det_term = ((sxx - syy).powi(2) + 4.0 * sxy * sxy).sqrt();
+                let lam1 = 0.5 * (trace + det_term);
+                let lam2 = (0.5 * (trace - det_term)).max(1e-9);
+                let ratio = lam1 / lam2;
+
+                // Use PCA mesiodistal axis when crown is clearly elongated (incisors/canines/molars);
+                // for nearly round premolars (ratio < 1.35), blend gently with arch tangent hint.
+                let mut md_dir = if ratio >= 1.35 {
+                    let ang = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+                    (u_loc * ang.cos() + v_loc * ang.sin()).normalize()
+                } else {
+                    tan_hint
+                };
+                if md_dir.dot(tan_hint) < 0.0 {
+                    md_dir = -md_dir;
+                }
+
+                // Robust 2%-98% mesiodistal span along md_dir (strictly incompressible width!)
+                let mut projs: Vec<f64> = vis
+                    .iter()
+                    .map(|&vi| (mesh.positions[vi] - centroid).dot(md_dir))
+                    .collect();
+                projs.sort_by(|a, b| a.total_cmp(b));
+                let p_lo = projs[projs.len() * 2 / 100];
+                let p_hi = projs[(projs.len() * 98 / 100).min(projs.len() - 1)];
+                let measured_w = (p_hi - p_lo).clamp(4.2, 13.5);
+                let w = width_fallback
+                    .get(&fdi)
+                    .copied()
+                    .filter(|&fw| (fw - measured_w).abs() < 2.5)
+                    .unwrap_or(measured_w);
+
+                // Shift pivot to true mesiodistal midpoint
+                let md_center_offset = 0.5 * (p_lo + p_hi);
+                let true_pivot = centroid + md_dir * md_center_offset;
+                (md_dir, w, true_pivot)
+            };
+
+            locals.insert(
+                fdi,
+                ToothLocal {
+                    fdi,
+                    pivot,
+                    e_vert,
+                    e_md,
+                    width_mm,
+                },
+            );
+        }
+
+        // 4. Fit base arch dimensions & compute exact incompressible arc length per side from midline
+        let mut lr_min = f64::INFINITY;
+        let mut lr_max = f64::NEG_INFINITY;
+        let mut ap_min = f64::INFINITY;
+        let mut ap_max = f64::NEG_INFINITY;
         for &fdi in &present {
-            let (x, ap, v) = to_local(centroids[&fdi]);
-            xs.push(x);
-            aps.push(ap);
-            vs.push(v);
+            let (lr, ap, _) = to_arch(locals[&fdi].pivot);
+            lr_min = lr_min.min(lr);
+            lr_max = lr_max.max(lr);
+            ap_min = ap_min.min(ap);
+            ap_max = ap_max.max(ap);
         }
-        vs.sort_by(|a, b| a.total_cmp(b));
-        let occlusal_v = vs[vs.len() / 2]; // Median vertical plane
 
-        let x_min = xs.iter().copied().fold(f64::INFINITY, f64::min);
-        let x_max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let ap_min = aps.iter().copied().fold(f64::INFINITY, f64::min);
-        let ap_max = aps.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-
-        let x_mid = (x_min + x_max) * 0.5;
-        let half_width = ((x_max - x_min) * 0.5).max(16.0);
-        let arch_depth = (ap_max - ap_min).max(18.0);
+        // Midline LR anchored between central incisors if both present, else arch horizontal center
+        let lr_mid = match (
+            locals.get(&right_mid_to_dist[0]),
+            locals.get(&left_mid_to_dist[0]),
+        ) {
+            (Some(r1), Some(l1)) => 0.5 * (to_arch(r1.pivot).0 + to_arch(l1.pivot).0),
+            _ => 0.5 * (lr_min + lr_max),
+        };
+        let base_half_w = ((lr_max - lr_min) * 0.5).max(16.0);
+        let base_depth = (ap_max - ap_min).max(18.0);
         let exp = arch_form.exponent();
+        let contact_gap = 0.05; // 0.05 mm clearance prevents mesh interpenetration
 
-        // Ideal arch curve: ap(u) = ap_max - arch_depth * |u|^exp for u in [-1, 1]
-        let arch_point = |u: f64| -> (f64, f64) {
-            let x = x_mid + u * half_width;
-            let ap = ap_max - arch_depth * u.abs().powf(exp);
-            (x, ap)
+        // Build cumulative arc-length offsets from midline (s = 0) outward on each quadrant
+        // using EXACT incompressible mesiodistal widths (never scaled down!).
+        let right_present: Vec<u8> = right_mid_to_dist
+            .iter()
+            .copied()
+            .filter(|f| locals.contains_key(f))
+            .collect();
+        let left_present: Vec<u8> = left_mid_to_dist
+            .iter()
+            .copied()
+            .filter(|f| locals.contains_key(f))
+            .collect();
+
+        let mut target_s_from_mid: HashMap<u8, f64> = HashMap::new();
+        let mut cursor_r = 0.0;
+        for &fdi in &right_present {
+            let w = locals[&fdi].width_mm;
+            target_s_from_mid.insert(fdi, -(cursor_r + 0.5 * w));
+            cursor_r += w + contact_gap;
+        }
+        let mut cursor_l = 0.0;
+        for &fdi in &left_present {
+            let w = locals[&fdi].width_mm;
+            target_s_from_mid.insert(fdi, cursor_l + 0.5 * w);
+            cursor_l += w + contact_gap;
+        }
+        let req_half_len = cursor_r.max(cursor_l).max(10.0);
+        let required_arch_length_mm = cursor_r + cursor_l;
+
+        // Helper: measure half-arch length for a given (half_w, depth)
+        let eval_half_arch_len = |hw: f64, depth: f64| -> f64 {
+            let n = 80usize;
+            let mut len = 0.0;
+            let mut prev = (0.0f64, depth);
+            for i in 1..=n {
+                let u = (i as f64) / (n as f64);
+                let pt = (u * hw, depth * (1.0 - u.powf(exp)));
+                len += ((pt.0 - prev.0).powi(2) + (pt.1 - prev.1).powi(2)).sqrt();
+                prev = pt;
+            }
+            len
         };
 
-        // Dense polyline for curve visualization and arc-length parameterization
-        let samples = 120usize;
-        let mut curve_2d = Vec::with_capacity(samples + 1);
-        let mut cum_len = vec![0.0f64; samples + 1];
-        for i in 0..=samples {
-            let u = -1.0 + 2.0 * (i as f64) / (samples as f64);
-            let pt = arch_point(u);
-            curve_2d.push(pt);
-            if i > 0 {
-                let prev = curve_2d[i - 1];
-                let d = ((pt.0 - prev.0).powi(2) + (pt.1 - prev.1).powi(2)).sqrt();
-                cum_len[i] = cum_len[i - 1] + d;
+        let initial_half_len = eval_half_arch_len(base_half_w, base_depth);
+        // Binary search minimal expansion (transverse + gentle anterior proinclination)
+        // so that half_arch_len >= req_half_len — NEVER compressing the arch!
+        let (final_hw, final_depth) = if initial_half_len >= req_half_len {
+            (base_half_w, base_depth)
+        } else {
+            let mut lo = 0.0f64;
+            let mut hi = 1.0f64;
+            while eval_half_arch_len(
+                base_half_w * (1.0 + 0.45 * hi),
+                base_depth * (1.0 + 0.35 * hi),
+            ) < req_half_len
+                && hi < 4.0
+            {
+                hi *= 1.5;
             }
+            for _ in 0..28 {
+                let mid = 0.5 * (lo + hi);
+                let hw = base_half_w * (1.0 + 0.45 * mid);
+                let dp = base_depth * (1.0 + 0.35 * mid);
+                if eval_half_arch_len(hw, dp) < req_half_len {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            (
+                base_half_w * (1.0 + 0.45 * hi),
+                base_depth * (1.0 + 0.35 * hi),
+            )
+        };
+        let final_half_len = eval_half_arch_len(final_hw, final_depth);
+        let arch_expansion_mm = ((final_half_len - initial_half_len) * 2.0).max(0.0);
+
+        // Build dense signed arc-length curve centered at u = 0 (midline, s = 0)
+        // Anchor posterior heel at ap_min so expansion opens anteriorly & transversely naturally
+        let half_samples = 80usize;
+        let total_samples = half_samples * 2;
+        let mut curve_2d = Vec::with_capacity(total_samples + 1);
+        let mut signed_s = vec![0.0f64; total_samples + 1];
+
+        for i in 0..=total_samples {
+            let u = -1.0 + 2.0 * (i as f64) / (total_samples as f64);
+            let lr = lr_mid + u * final_hw;
+            let ap = ap_min + final_depth * (1.0 - u.abs().powf(exp));
+            curve_2d.push((lr, ap));
         }
-        let total_arc_len = cum_len[samples].max(1.0);
+        // Accumulate arc-length from center index (half_samples) outward to + and -
+        for i in (half_samples + 1)..=total_samples {
+            let p0 = curve_2d[i - 1];
+            let p1 = curve_2d[i];
+            let d = ((p1.0 - p0.0).powi(2) + (p1.1 - p0.1).powi(2)).sqrt();
+            signed_s[i] = signed_s[i - 1] + d;
+        }
+        for i in (0..half_samples).rev() {
+            let p0 = curve_2d[i + 1];
+            let p1 = curve_2d[i];
+            let d = ((p1.0 - p0.0).powi(2) + (p1.1 - p0.1).powi(2)).sqrt();
+            signed_s[i] = signed_s[i + 1] - d;
+        }
 
         let ideal_arch_curve: Vec<DVec3> = curve_2d
             .iter()
-            .map(|&(x, ap)| from_local(x, ap, occlusal_v))
+            .map(|&(lr, ap)| from_arch(lr, ap, occlusal_level))
             .collect();
 
-        // Helper: sample ideal curve & unit tangent at arc-length `s`
-        let sample_at_s = |s: f64| -> ((f64, f64), (f64, f64)) {
-            let s = s.clamp(0.0, total_arc_len);
-            let idx = cum_len.partition_point(|&l| l < s).clamp(1, samples);
-            let l0 = cum_len[idx - 1];
-            let l1 = cum_len[idx];
-            let frac = if (l1 - l0) > 1e-9 {
-                (s - l0) / (l1 - l0)
+        // Sample point & unit tangent (in right->left direction) at signed arc length `s`
+        let sample_signed_s = |s: f64| -> ((f64, f64), (f64, f64)) {
+            let s = s.clamp(signed_s[0], signed_s[total_samples]);
+            let idx = signed_s
+                .partition_point(|&val| val < s)
+                .clamp(1, total_samples);
+            let s0 = signed_s[idx - 1];
+            let s1 = signed_s[idx];
+            let frac = if (s1 - s0) > 1e-9 {
+                (s - s0) / (s1 - s0)
             } else {
                 0.0
             };
             let p0 = curve_2d[idx - 1];
             let p1 = curve_2d[idx];
-            let px = p0.0 + (p1.0 - p0.0) * frac;
-            let pap = p0.1 + (p1.1 - p0.1) * frac;
-            let dx = p1.0 - p0.0;
+            let lr = p0.0 + (p1.0 - p0.0) * frac;
+            let ap = p0.1 + (p1.1 - p0.1) * frac;
+            let dlr = p1.0 - p0.0;
             let dap = p1.1 - p0.1;
-            let len = (dx * dx + dap * dap).sqrt().max(1e-9);
-            ((px, pap), (dx / len, dap / len))
+            let len = (dlr * dlr + dap * dap).sqrt().max(1e-9);
+            ((lr, ap), (dlr / len, dap / len))
         };
 
-        // Compute target arc-length positions proportional to tooth widths
-        let width_map: HashMap<u8, f64> = seg.tooth_widths_mm.iter().copied().collect();
-        let widths: Vec<f64> = present
-            .iter()
-            .map(|f| width_map.get(f).copied().unwrap_or(7.5).clamp(4.5, 12.5))
-            .collect();
-        let total_w: f64 = widths.iter().sum::<f64>().max(1.0);
-
-        // Fit inside 92% of the ideal arch length centered at midline
-        let usable_len = total_arc_len * 0.92;
-        let start_s = (total_arc_len - usable_len) * 0.5;
-        let mut cursor_w = 0.0;
-
+        // 5. Compute rigid 3D target pose (uprighting + axial derotation + exact curve placement)
         let mut plans = Vec::with_capacity(present.len());
-        let up_vec = if y_up { DVec3::Y } else { DVec3::Z };
 
-        for (i, &fdi) in present.iter().enumerate() {
-            let w = widths[i];
-            let frac_center = (cursor_w + w * 0.5) / total_w;
-            cursor_w += w;
+        for &fdi in &present {
+            let loc = &locals[&fdi];
+            let s = target_s_from_mid[&fdi];
+            let ((tlr, tap), (tan_lr, tan_ap)) = sample_signed_s(s);
 
-            let target_s = start_s + frac_center * usable_len;
-            let ((tx, tap), (tan_x, tan_ap)) = sample_at_s(target_s);
+            let target_pos = from_arch(tlr, tap, occlusal_level);
+            let (_, _, cur_occ) = to_arch(loc.pivot);
+            // Smooth occlusal leveling (75% toward median occlusal plane) while keeping exact (lr, ap)
+            let leveled_occ = cur_occ + (occlusal_level - cur_occ) * 0.75;
+            let target_pivot = from_arch(tlr, tap, leveled_occ);
+            let target_translation = target_pivot - loc.pivot;
+            let _ = target_pos;
 
-            let pivot = centroids[&fdi];
-            let (cx, cap, cv) = to_local(pivot);
+            // Step A: Vertical axis uprighting (e_vert -> n_occ), clamped gently to max 20 deg
+            let dot_v = loc.e_vert.dot(n_occ).clamp(-1.0, 1.0);
+            let raw_up_ang = dot_v.acos();
+            let clamped_up_ang = raw_up_ang.min(20.0_f64.to_radians());
+            let q_upright = if raw_up_ang > 1e-4 {
+                let axis = loc.e_vert.cross(n_occ).normalize_or_zero();
+                if axis.length_squared() > 0.5 {
+                    DQuat::from_axis_angle(axis, clamped_up_ang)
+                } else {
+                    DQuat::IDENTITY
+                }
+            } else {
+                DQuat::IDENTITY
+            };
 
-            // Clamped realistic translation (keeps crowns attached to alveolar ridge)
-            let dx = (tx - cx).clamp(-4.5, 4.5);
-            let dap = (tap - cap).clamp(-4.5, 4.5);
-            let dv = ((occlusal_v - cv) * 0.65).clamp(-2.0, 2.0);
-            let target_translation = from_local(dx, dap, dv);
+            // Step B: Axial derotation around n_occ to align mesiodistal axis with curve tangent
+            let md_after_up = q_upright * loc.e_md;
+            let mut md_proj = md_after_up - n_occ * md_after_up.dot(n_occ);
+            let t_md = (e_lr * tan_lr + e_ap * tan_ap).normalize();
 
-            // Estimate current crown mesiodistal axis in the horizontal plane via 2D PCA
-            let pts = &grouped[&fdi];
-            let mut sxx = 0.0;
-            let mut sxy = 0.0;
-            let mut syy = 0.0;
-            for &p in pts {
-                let (px, pap, _) = to_local(p);
-                let ox = px - cx;
-                let oap = pap - cap;
-                sxx += ox * ox;
-                sxy += ox * oap;
-                syy += oap * oap;
-            }
-            let cur_angle = 0.5 * (2.0 * sxy).atan2(sxx - syy);
-            let tgt_angle = tan_ap.atan2(tan_x);
+            let (q_axial, axial_deg) = if md_proj.length_squared() > 1e-6 {
+                md_proj = md_proj.normalize();
+                let sin_a = md_proj.cross(t_md).dot(n_occ);
+                let cos_a = md_proj.dot(t_md);
+                let raw_ang = sin_a.atan2(cos_a);
+                let clamped_ang = raw_ang.clamp(-45.0_f64.to_radians(), 45.0_f64.to_radians());
+                (
+                    DQuat::from_axis_angle(n_occ, clamped_ang),
+                    clamped_ang.to_degrees().abs(),
+                )
+            } else {
+                (DQuat::IDENTITY, 0.0)
+            };
 
-            // Shortest angular delta modulo PI (mesiodistal axis is symmetric 180 deg)
-            let mut delta_ang = (tgt_angle - cur_angle) % std::f64::consts::PI;
-            if delta_ang > std::f64::consts::FRAC_PI_2 {
-                delta_ang -= std::f64::consts::PI;
-            } else if delta_ang < -std::f64::consts::FRAC_PI_2 {
-                delta_ang += std::f64::consts::PI;
-            }
-            let clamped_ang = delta_ang.clamp(-30.0_f64.to_radians(), 30.0_f64.to_radians());
-            let rot_sign = if y_up { -1.0 } else { 1.0 };
-            let target_rotation = DQuat::from_axis_angle(up_vec, rot_sign * clamped_ang);
+            let target_rotation = (q_axial * q_upright).normalize();
 
             plans.push(ToothAlignmentPlan {
-                fdi,
-                pivot,
+                fdi: loc.fdi,
+                pivot: loc.pivot,
+                vertical_axis: loc.e_vert,
+                mesiodistal_axis: loc.e_md,
+                width_mm: loc.width_mm,
                 target_translation,
                 target_rotation,
                 displacement_mm: target_translation.length(),
-                rotation_deg: clamped_ang.to_degrees().abs(),
+                rotation_deg: axial_deg,
+                upright_deg: clamped_up_ang.to_degrees(),
             });
+        }
+
+        // 6. Precompute soft gingival margin skinning (<= 3.0 mm from any crown AABB)
+        let mut gingiva_skinning = Vec::new();
+        let skin_radius = 3.0f64;
+        let plan_aabbs: Vec<Aabb> = plans.iter().map(|p| tooth_aabbs[&p.fdi]).collect();
+
+        for (vi, &lbl) in seg.vertex_labels.iter().enumerate() {
+            if lbl != LABEL_GINGIVA {
+                continue;
+            }
+            let p = mesh.positions[vi];
+            let mut best_pi: Option<usize> = None;
+            let mut best_d2 = skin_radius * skin_radius;
+            for (pi, bb) in plan_aabbs.iter().enumerate() {
+                let d2 = point_to_aabb_dist_sq(p, bb);
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_pi = Some(pi);
+                }
+            }
+            if let Some(pi) = best_pi {
+                let d = best_d2.sqrt();
+                let u = (1.0 - d / skin_radius).clamp(0.0, 1.0);
+                // Smooth cubic falloff so gingival margin follows teeth cleanly
+                let w = u * u * (3.0 - 2.0 * u) * 0.85;
+                if w > 0.01 {
+                    gingiva_skinning.push((vi, pi, w));
+                }
+            }
         }
 
         Some(Self {
@@ -265,13 +643,15 @@ impl AlignmentSimulation {
             original_normals: mesh.normals.clone(),
             plans,
             ideal_arch_curve,
+            arch_expansion_mm,
+            required_arch_length_mm,
+            gingiva_skinning,
         })
     }
 
-    /// Applies interpolated tooth alignment at `progress` in `[0.0, 1.0]` directly onto `mesh`.
+    /// Applies interpolated rigid tooth alignment at `progress` in `[0.0, 1.0]` directly onto `mesh`.
     pub fn apply_at_progress(&self, mesh: &mut TriangleMesh, vertex_labels: &[u8], progress: f64) {
         let t = progress.clamp(0.0, 1.0);
-        // Smoothstep easing for natural clinical presentation
         let smooth_t = t * t * (3.0 - 2.0 * t);
 
         if mesh.positions.len() != self.original_positions.len()
@@ -280,29 +660,41 @@ impl AlignmentSimulation {
             return;
         }
 
-        let mut plan_lookup: HashMap<u8, (DVec3, DVec3, DQuat)> = HashMap::new();
+        let mut plan_lookup: HashMap<u8, (DVec3, DVec3, DQuat)> =
+            HashMap::with_capacity(self.plans.len());
+        let mut plan_xforms: Vec<(DVec3, DVec3, DQuat)> = Vec::with_capacity(self.plans.len());
         for p in &self.plans {
             let trans = p.target_translation * smooth_t;
             let rot = DQuat::IDENTITY.slerp(p.target_rotation, smooth_t);
             plan_lookup.insert(p.fdi, (p.pivot, trans, rot));
+            plan_xforms.push((p.pivot, trans, rot));
         }
 
-        let mut aabb = crate::mesh::Aabb::EMPTY;
+        // First pass: rigid transform on all crown vertices; restore base gingiva
         for i in 0..mesh.positions.len() {
             let orig_p = self.original_positions[i];
             let orig_n = self.original_normals[i];
             let lbl = vertex_labels[i];
             if let Some(&(pivot, trans, rot)) = plan_lookup.get(&lbl) {
-                let p = pivot + rot * (orig_p - pivot) + trans;
-                let n = (rot * orig_n).normalize_or_zero();
-                mesh.positions[i] = p;
-                mesh.normals[i] = n;
-                aabb.expand_point(p);
+                mesh.positions[i] = pivot + rot * (orig_p - pivot) + trans;
+                mesh.normals[i] = (rot * orig_n).normalize_or_zero();
             } else {
                 mesh.positions[i] = orig_p;
                 mesh.normals[i] = orig_n;
-                aabb.expand_point(orig_p);
             }
+        }
+
+        // Second pass: soft gingival margin skinning so gingiva moves organically without tearing
+        for &(vi, pi, weight) in &self.gingiva_skinning {
+            let (pivot, trans, rot) = plan_xforms[pi];
+            let orig_p = self.original_positions[vi];
+            let moved_p = pivot + rot * (orig_p - pivot) + trans;
+            mesh.positions[vi] = orig_p.lerp(moved_p, weight);
+        }
+
+        let mut aabb = Aabb::EMPTY;
+        for &p in &mesh.positions {
+            aabb.expand_point(p);
         }
         mesh.aabb = aabb;
     }
@@ -320,6 +712,105 @@ impl AlignmentSimulation {
             .map(|p| p.rotation_deg)
             .fold(0.0, f64::max)
     }
+
+    pub fn max_upright_deg(&self) -> f64 {
+        self.plans.iter().map(|p| p.upright_deg).fold(0.0, f64::max)
+    }
+}
+
+fn mean_of_present(centroids: &HashMap<u8, DVec3>, fdis: &[u8]) -> Option<DVec3> {
+    let mut sum = DVec3::ZERO;
+    let mut n = 0usize;
+    for f in fdis {
+        if let Some(&c) = centroids.get(f) {
+            sum += c;
+            n += 1;
+        }
+    }
+    if n > 0 { Some(sum / (n as f64)) } else { None }
+}
+
+#[inline]
+fn point_to_aabb_dist_sq(p: DVec3, bb: &Aabb) -> f64 {
+    let clamped = p.clamp(bb.min, bb.max);
+    p.distance_squared(clamped)
+}
+
+/// Computes the best-fit plane normal (smallest-variance eigenvector of 3×3 covariance matrix)
+/// via symmetric Jacobi iterations.
+fn fit_plane_normal(pts: &[DVec3], center: DVec3) -> DVec3 {
+    let mut c = [[0.0f64; 3]; 3];
+    for &p in pts {
+        let d = p - center;
+        let v = [d.x, d.y, d.z];
+        for i in 0..3 {
+            for j in 0..3 {
+                c[i][j] += v[i] * v[j];
+            }
+        }
+    }
+
+    let mut a = c;
+    let mut v = DMat3::IDENTITY.to_cols_array_2d();
+
+    for _ in 0..24 {
+        // Find largest off-diagonal element
+        let (mut p, mut q) = (0, 1);
+        let mut max_off = a[0][1].abs();
+        if a[0][2].abs() > max_off {
+            max_off = a[0][2].abs();
+            p = 0;
+            q = 2;
+        }
+        if a[1][2].abs() > max_off {
+            max_off = a[1][2].abs();
+            p = 1;
+            q = 2;
+        }
+        if max_off < 1e-12 {
+            break;
+        }
+
+        let phi = 0.5 * (2.0 * a[p][q]).atan2(a[q][q] - a[p][p]);
+        let cos = phi.cos();
+        let sin = phi.sin();
+
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        a[p][p] = cos * cos * app - 2.0 * sin * cos * apq + sin * sin * aqq;
+        a[q][q] = sin * sin * app + 2.0 * sin * cos * apq + cos * cos * aqq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+
+        for r in 0..3 {
+            if r != p && r != q {
+                let arp = a[r][p];
+                let arq = a[r][q];
+                a[r][p] = cos * arp - sin * arq;
+                a[p][r] = a[r][p];
+                a[r][q] = sin * arp + cos * arq;
+                a[q][r] = a[r][q];
+            }
+        }
+
+        for row in 0..3 {
+            let vp = v[p][row];
+            let vq = v[q][row];
+            v[p][row] = cos * vp - sin * vq;
+            v[q][row] = sin * vp + cos * vq;
+        }
+    }
+
+    // Smallest eigenvalue index -> plane normal
+    let mut min_i = 0;
+    if a[1][1] < a[min_i][min_i] {
+        min_i = 1;
+    }
+    if a[2][2] < a[min_i][min_i] {
+        min_i = 2;
+    }
+    DVec3::from_array(v[min_i]).normalize_or_zero()
 }
 
 #[cfg(test)]
@@ -335,11 +826,111 @@ mod tests {
         let sim = AlignmentSimulation::build(&upper, &seg, ArchKind::Upper, ArchForm::Ovoid)
             .expect("valid simulation");
         assert!(sim.plans.len() >= 10);
-        assert!(sim.max_displacement_mm() <= 7.0);
 
         let orig_first = upper.positions[0];
         sim.apply_at_progress(&mut upper, &seg.vertex_labels, 1.0);
         sim.apply_at_progress(&mut upper, &seg.vertex_labels, 0.0);
         assert!((upper.positions[0] - orig_first).length() < 1e-9);
+    }
+
+    #[test]
+    fn simulator_preserves_exact_mesiodistal_width_and_never_compresses_arch() {
+        let mut upper = generate_demo_arch(ArchKind::Upper);
+        let seg = heuristic_arch_segmentation(&upper, ArchKind::Upper);
+        let sim = AlignmentSimulation::build(&upper, &seg, ArchKind::Upper, ArchForm::Ovoid)
+            .expect("valid simulation");
+
+        // Record original pairwise distances between two extremal vertices of each crown
+        let mut crown_pairs: Vec<(u8, usize, usize, f64)> = Vec::new();
+        for plan in &sim.plans {
+            let vis: Vec<usize> = seg
+                .vertex_labels
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &l)| (l == plan.fdi).then_some(i))
+                .collect();
+            let first = vis[0];
+            let last = vis[vis.len() - 1];
+            let d0 = upper.positions[first].distance(upper.positions[last]);
+            crown_pairs.push((plan.fdi, first, last, d0));
+        }
+
+        // Apply full alignment (t = 1.0)
+        sim.apply_at_progress(&mut upper, &seg.vertex_labels, 1.0);
+
+        // Every single crown MUST be 100% rigid (exact same internal / mesiodistal distance)
+        for (fdi, a, b, d0) in crown_pairs {
+            let d1 = upper.positions[a].distance(upper.positions[b]);
+            assert!(
+                (d1 - d0).abs() < 1e-6,
+                "crown {fdi} compressed/deformed: before={d0:.4}, after={d1:.4}"
+            );
+        }
+
+        // Check adjacent crowns do NOT overlap along the arch (center-to-center >= ~90% of half-width sum,
+        // accounting for slight chord vs arc curvature at canines)
+        for w in sim.plans.windows(2) {
+            let c0 = w[0].pivot + w[0].target_translation;
+            let c1 = w[1].pivot + w[1].target_translation;
+            let dist = c0.distance(c1);
+            let min_expected = 0.5 * (w[0].width_mm + w[1].width_mm) * 0.90;
+            assert!(
+                dist >= min_expected,
+                "crowns {} & {} compressed together: dist={dist:.2} mm < min={min_expected:.2} mm",
+                w[0].fdi,
+                w[1].fdi
+            );
+        }
+    }
+
+    #[test]
+    fn simulator_is_invariant_to_180_deg_scan_rotation() {
+        let mut upper = generate_demo_arch(ArchKind::Upper);
+        let seg = heuristic_arch_segmentation(&upper, ArchKind::Upper);
+        // Rotate entire already-segmented scan 180 degrees around Z so anterior points in opposite direction
+        let rot180 = DQuat::from_rotation_z(std::f64::consts::PI);
+        for p in &mut upper.positions {
+            *p = rot180 * *p;
+        }
+        for n in &mut upper.normals {
+            *n = rot180 * *n;
+        }
+        let sim = AlignmentSimulation::build(&upper, &seg, ArchKind::Upper, ArchForm::Ovoid)
+            .expect("valid simulation even when rotated 180 deg");
+        assert!(sim.plans.len() >= 10);
+        // Should NOT produce huge bogus displacements from inverted parabola
+        assert!(
+            sim.max_displacement_mm() < 12.0,
+            "unexpected huge displacement on 180-deg rotated scan: {:.2} mm",
+            sim.max_displacement_mm()
+        );
+    }
+
+    #[test]
+    fn simulator_uprights_tilted_tooth_vertical_axis() {
+        let mut upper = generate_demo_arch(ArchKind::Upper);
+        let seg = heuristic_arch_segmentation(&upper, ArchKind::Upper);
+        // Tilt central incisor (FDI 11) by 16 degrees around X axis
+        let vis11: Vec<usize> = seg
+            .vertex_labels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &l)| (l == 11).then_some(i))
+            .collect();
+        let center11 =
+            vis11.iter().map(|&i| upper.positions[i]).sum::<DVec3>() / (vis11.len() as f64);
+        let tilt = DQuat::from_rotation_x(16.0_f64.to_radians());
+        for &i in &vis11 {
+            upper.positions[i] = center11 + tilt * (upper.positions[i] - center11);
+        }
+
+        let sim = AlignmentSimulation::build(&upper, &seg, ArchKind::Upper, ArchForm::Ovoid)
+            .expect("valid simulation");
+        let plan11 = sim.plans.iter().find(|p| p.fdi == 11).expect("plan for 11");
+        assert!(
+            plan11.upright_deg >= 5.0 && plan11.upright_deg <= 20.5,
+            "expected vertical uprighting correction for tilted FDI 11, got {:.2} deg",
+            plan11.upright_deg
+        );
     }
 }
