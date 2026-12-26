@@ -25,6 +25,7 @@ const ENC_TEXT_PREFIX: &str = "OCENC1:";
 const KEYCHAIN_SERVICE: &str = "org.orthocraft.vault";
 const KEYCHAIN_ACCOUNT: &str = "master-key-v1";
 const HEADER_FILENAME: &str = "vault.header.json";
+const KEYCHAIN_OPTIN_MARKER: &str = "vault.keychain.enabled";
 const RECOVERY_ALPHABET: &[u8; 32] = b"ABCDEFGHJKMNPQRSTVWXYZ2345678901";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +89,51 @@ impl VaultCrypto {
             target: "orthocraft_vault::crypto",
             "Legacy unencrypted vault data detected ({context}); it will be re-encrypted on save."
         );
+    }
+
+    /// Returns true if the user previously opted into automatic OS Keychain unlock for this vault.
+    pub fn is_keychain_opted_in(vault_root: &Path) -> bool {
+        vault_root.join(KEYCHAIN_OPTIN_MARKER).exists()
+    }
+
+    /// Explicitly saves this vault's Master Key into the OS Keychain (macOS Keychain / Windows
+    /// Credential Manager / Linux Secret Service) and enables automatic unlock on next open.
+    pub fn save_to_keychain(&self, vault_root: &Path) -> Result<(), String> {
+        store_key_in_keychain(&self.master_key)?;
+        let _ = std::fs::write(vault_root.join(KEYCHAIN_OPTIN_MARKER), b"1");
+        Ok(())
+    }
+
+    /// Initializes a new encrypted vault WITHOUT touching the OS Keychain automatically, or
+    /// unlocks an existing vault via OS Keychain ONLY if the user previously opted in.
+    /// Otherwise returns `VaultError::RecoveryKeyRequired` so the UI can ask cleanly.
+    pub fn init_or_unlock_opt_in(vault_root: &Path) -> Result<(Self, Option<String>), VaultError> {
+        std::fs::create_dir_all(vault_root)?;
+        let header_path = vault_root.join(HEADER_FILENAME);
+        if header_path.exists() {
+            if Self::is_keychain_opted_in(vault_root) {
+                Self::init_or_unlock(vault_root)
+            } else {
+                Err(VaultError::RecoveryKeyRequired)
+            }
+        } else {
+            let (crypto, rk) = Self::create_header_only(vault_root)?;
+            Ok((crypto, Some(rk)))
+        }
+    }
+
+    /// Unlocks an existing vault with the Recovery Key and only stores the Master Key in the
+    /// OS Keychain if `save_in_keychain` is true.
+    pub fn unlock_with_recovery_key_opt_in(
+        vault_root: &Path,
+        recovery_key: &str,
+        save_in_keychain: bool,
+    ) -> Result<Self, VaultError> {
+        let crypto = Self::unwrap_header_only(vault_root, recovery_key)?;
+        if save_in_keychain {
+            let _ = crypto.save_to_keychain(vault_root);
+        }
+        Ok(crypto)
     }
 
     /// Initializes a new encrypted vault or unlocks an existing one via the OS Keychain.

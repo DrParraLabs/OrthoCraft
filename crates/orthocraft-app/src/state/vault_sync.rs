@@ -29,7 +29,8 @@ impl AppState {
         }
         let root = Self::vault_root_dir();
         let db_path = root.join("vault.db");
-        match VaultCrypto::init_or_unlock(&root) {
+        self.vault_saved_in_keychain = VaultCrypto::is_keychain_opted_in(&root);
+        match VaultCrypto::init_or_unlock_opt_in(&root) {
             Ok((crypto, recovery_key_opt)) => {
                 match PatientVault::open_encrypted_file(&db_path, crypto) {
                     Ok(v) => {
@@ -48,7 +49,7 @@ impl AppState {
             Err(VaultError::RecoveryKeyRequired) => {
                 self.vault_needs_recovery_key = true;
                 self.status_message = Some(
-                    "Ingresa tu Clave de Recuperación para desbloquear el vault cifrado.".into(),
+                    "Ingresa tu Clave de Recuperación para desbloquear la vault cifrada.".into(),
                 );
             }
             Err(e) => {
@@ -60,14 +61,20 @@ impl AppState {
     pub fn unlock_vault_with_recovery_key(&mut self) {
         let root = Self::vault_root_dir();
         let db_path = root.join("vault.db");
-        match VaultCrypto::unlock_with_recovery_key(&root, &self.vault_recovery_input) {
+        let save_kc = self.vault_remember_in_keychain;
+        match VaultCrypto::unlock_with_recovery_key_opt_in(
+            &root,
+            &self.vault_recovery_input,
+            save_kc,
+        ) {
             Ok(crypto) => match PatientVault::open_encrypted_file(&db_path, crypto) {
                 Ok(v) => {
                     self.vault = Some(v);
                     self.vault_needs_recovery_key = false;
+                    self.vault_saved_in_keychain = VaultCrypto::is_keychain_opted_in(&root);
                     self.vault_recovery_input.clear();
                     self.refresh_patients_list();
-                    self.status_message = Some("Vault cifrado desbloqueado correctamente.".into());
+                    self.status_message = Some("Vault cifrada desbloqueada correctamente.".into());
                 }
                 Err(e) => {
                     self.status_message = Some(format!("Error abriendo vault: {e}"));
@@ -76,6 +83,51 @@ impl AppState {
             Err(_) => {
                 self.status_message =
                     Some("Clave de Recuperación incorrecta. Verifica los caracteres.".into());
+            }
+        }
+    }
+
+    pub fn try_unlock_vault_with_keychain(&mut self) {
+        let root = Self::vault_root_dir();
+        let db_path = root.join("vault.db");
+        match VaultCrypto::init_or_unlock(&root) {
+            Ok((crypto, _)) => match PatientVault::open_encrypted_file(&db_path, crypto) {
+                Ok(v) => {
+                    self.vault = Some(v);
+                    self.vault_needs_recovery_key = false;
+                    self.vault_saved_in_keychain = true;
+                    let _ = std::fs::write(root.join("vault.keychain.enabled"), b"1");
+                    self.refresh_patients_list();
+                    self.status_message =
+                        Some("Vault desbloqueada con el Keychain del sistema.".into());
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Error abriendo vault: {e}"));
+                }
+            },
+            Err(_) => {
+                self.status_message = Some(
+                    "No se encontró la clave en el Keychain. Ingresa tu Clave de Recuperación."
+                        .into(),
+                );
+            }
+        }
+    }
+
+    pub fn save_active_vault_key_to_keychain(&mut self) {
+        let root = Self::vault_root_dir();
+        if let Some(ref vault) = self.vault
+            && let Some(c) = vault.crypto()
+        {
+            match c.save_to_keychain(&root) {
+                Ok(()) => {
+                    self.vault_saved_in_keychain = true;
+                    self.status_message =
+                        Some("Clave guardada en el Keychain para desbloqueo automático.".into());
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("No se pudo guardar en Keychain: {e}"));
+                }
             }
         }
     }

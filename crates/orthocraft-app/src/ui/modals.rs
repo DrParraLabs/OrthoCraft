@@ -111,14 +111,28 @@ impl OrthoCraftApp {
                                 ui.ctx().copy_text(rk.clone());
                                 self.state.status_message = Some("Clave de Recuperación copiada al portapapeles.".into());
                             }
+                            if !self.state.vault_saved_in_keychain
+                                && ui
+                                    .small_button("Guardar en Keychain")
+                                    .on_hover_text(
+                                        "Opcional: guarda la clave en el Keychain del sistema para desbloqueo automático",
+                                    )
+                                    .clicked()
+                            {
+                                self.state.save_active_vault_key_to_keychain();
+                            }
                             if ui.small_button("Ya la guardé").clicked() {
                                 self.state.vault_recovery_key_created = None;
                             }
                         });
                         ui.label(
-                            RichText::new("En este Mac se desbloquea automáticamente vía Keychain. Usa esta clave si abres tu vault en otro equipo.")
+                            RichText::new(if self.state.vault_saved_in_keychain {
+                                "✓ Guardada en el Keychain de este equipo. Usa la Clave de Recuperación si abres tu vault en otro computador."
+                            } else {
+                                "¿Quieres guardar la clave en el Keychain para no ingresarla cada vez? Si prefieres, puedes desbloquear siempre con tu Clave de Recuperación."
+                            })
                                 .size(10.5)
-                                .color(TEXT_MUTED),
+                                .color(if self.state.vault_saved_in_keychain { ACCENT_EMERALD } else { TEXT_MUTED }),
                         );
                     });
                 }
@@ -130,12 +144,23 @@ impl OrthoCraftApp {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.state.vault_recovery_input)
                                     .hint_text("OC-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX")
-                                    .desired_width(320.0),
+                                    .desired_width(300.0),
                             );
                             if ui.button("Desbloquear Vault").clicked() {
                                 self.state.unlock_vault_with_recovery_key();
                             }
+                            if ui
+                                .small_button("Usar Keychain")
+                                .on_hover_text("Desbloquea usando la clave ya guardada en el Keychain del sistema")
+                                .clicked()
+                            {
+                                self.state.try_unlock_vault_with_keychain();
+                            }
                         });
+                        ui.checkbox(
+                            &mut self.state.vault_remember_in_keychain,
+                            "Guardar clave en el Keychain del sistema para desbloqueo automático",
+                        );
                     });
                     return;
                 }
