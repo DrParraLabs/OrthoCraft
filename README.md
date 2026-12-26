@@ -17,6 +17,13 @@
 
 ---
 
+## Preview Status (`v0.1.0`)
+
+- **Platforms**: Actively tested on **macOS (Apple Silicon `arm64`, Metal)**. **Windows** and **Linux** are built and verified continuously in GitHub Actions CI (`fmt`, `clippy -D warnings`, `cargo test --workspace`), with native OS keychain backends configured per platform (`macOS Keychain`, `Windows Credential Manager`, `Linux Secret Service`) and Recovery Key fallback when no keyring daemon is available.
+- **ONNX Runtime**: Optional local AI inference (`CEPHA29`, `iMeshSegNet`, `YuNet`, `CLIP`) currently uses `ort 2.0.0-rc.15` (release candidate) and will migrate to `ort 2.0` stable upon release.
+
+---
+
 ## Core Principles
 
 - **100% Local & Privacy-First (Zero-Knowledge Encrypted Vault)**: Runs entirely on your machine with no cloud uploads and no telemetry. In **Quick Analysis** (no active patient), everything stays in memory with zero patient files written to disk. When a case is created or selected for a patient, OrthoCraft encrypts all patient records, STLs, radiographs, photos, and segmentation caches at rest using **XChaCha20-Poly1305** (AEAD) + **Argon2id** Recovery Key wrapping + native OS Keychain (**macOS Keychain**, **Windows Credential Manager**, **Linux Secret Service**), decrypting directly into RAM with zero plaintext temp files. No patient data ever leaves this machine.
