@@ -398,17 +398,19 @@ pub fn draw_ceph_side_panel(ui: &mut Ui, ceph: &mut CephUiState) {
     let report = ceph.report();
 
     egui::ScrollArea::vertical().show(ui, |ui| {
-        // 1. Radiografía & Calibración
-        let (cal_badge, cal_color) = match ceph.calibration {
-            Some(cal) => (format!("{:.1} px/mm", cal.pixels_per_mm), ACCENT_EMERALD),
-            None => ("Sin calibrar".to_string(), ACCENT_AMBER),
+        // 1. Telerradiografía Lateral (auto-collapsed when loaded)
+        let rx_loaded = ceph.texture.is_some();
+        let (rx_badge, rx_color) = if rx_loaded {
+            ("Cargada", ACCENT_EMERALD)
+        } else {
+            ("Vacía", TEXT_MUTED)
         };
         inspector_section(
             ui,
             "ceph_sec_image_cal",
-            "Radiografía & Calibración",
-            Some((&cal_badge, cal_color)),
-            true,
+            "Telerradiografía Lateral",
+            Some((rx_badge, rx_color)),
+            !rx_loaded,
             |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Abrir Rx…").clicked()
@@ -422,6 +424,29 @@ pub fn draw_ceph_side_panel(ui: &mut Ui, ceph: &mut CephUiState) {
                     {
                         ceph.load_image_from_path(ui.ctx(), &path);
                     }
+                });
+            },
+        );
+
+        // 2. Auto-trazado IA, Calibración & Puntos anatómicos
+        let pts_badge = match ceph.calibration {
+            Some(cal) => format!(
+                "{}/{} · {:.1} px/mm",
+                ceph.points.len(),
+                ALL_LANDMARKS.len(),
+                cal.pixels_per_mm
+            ),
+            None => format!("{}/{} · Sin cal.", ceph.points.len(), ALL_LANDMARKS.len()),
+        };
+        inspector_section(
+            ui,
+            "ceph_sec_points",
+            "Auto-trazado IA & Calibración",
+            Some((&pts_badge, ACCENT_TEAL)),
+            true,
+            |ui| {
+                // Ruler 2-pt calibration (mm)
+                ui.horizontal(|ui| {
                     let cal_active = ceph.tool == CephTool::CalibrateRuler;
                     if ui.selectable_label(cal_active, "Regla 2 pts").clicked() {
                         ceph.tool = if cal_active {
@@ -431,9 +456,7 @@ pub fn draw_ceph_side_panel(ui: &mut Ui, ceph: &mut CephUiState) {
                             CephTool::CalibrateRuler
                         };
                     }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Longitud regla:").size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new("Longitud:").size(11.0).color(TEXT_MUTED));
                     ui.add(
                         egui::DragValue::new(&mut ceph.ruler_known_mm)
                             .speed(0.5)
@@ -448,18 +471,7 @@ pub fn draw_ceph_side_panel(ui: &mut Ui, ceph: &mut CephUiState) {
                             .color(ACCENT_AMBER),
                     );
                 }
-            },
-        );
-
-        // 2. Auto-trazado IA & Puntos anatómicos
-        let pts_badge = format!("{}/{}", ceph.points.len(), ALL_LANDMARKS.len());
-        inspector_section(
-            ui,
-            "ceph_sec_points",
-            "Auto-trazado IA & Puntos",
-            Some((&pts_badge, ACCENT_TEAL)),
-            true,
-            |ui| {
+                ui.separator();
                 let model_ready = !ceph.onnx_model_path.trim().is_empty()
                     && Path::new(ceph.onnx_model_path.trim()).exists();
                 let downloading = ceph.download_rx.is_some();

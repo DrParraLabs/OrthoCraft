@@ -20,7 +20,7 @@ use crate::ceph_ui::{CephUiState, draw_ceph_side_panel, draw_ceph_workspace};
 use crate::photos_ui::read_image_bytes_supporting_heic;
 use crate::theme::{
     ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED,
-    inspector_section,
+    inspector_section, set_inspector_section_open,
 };
 
 pub const PANO_DETECTOR_URL: &str =
@@ -417,7 +417,7 @@ fn draw_panoramic_side_panel(ui: &mut Ui, state: &mut RadiographsUiState) {
             if loaded { "Cargada" } else { "Vacía" },
             if loaded { ACCENT_EMERALD } else { TEXT_MUTED },
         )),
-        true,
+        !loaded,
         |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Cargar Panorámica…").clicked()
@@ -671,6 +671,7 @@ fn draw_overview_grid_workspace(
     );
     if pano_click {
         if rx_state.panoramic.is_loaded() {
+            set_inspector_section_open(ui.ctx(), "rx_sec_pano_img", false);
             rx_state.sub_view = RadiographSubView::Panoramic;
         } else if let Some(path) = pick_rx_file("Seleccionar Radiografía Panorámica") {
             match rx_state
@@ -679,6 +680,7 @@ fn draw_overview_grid_workspace(
             {
                 Ok(()) => {
                     rx_state.pano_detections.clear();
+                    set_inspector_section_open(ui.ctx(), "rx_sec_pano_img", false);
                     rx_state.sub_view = RadiographSubView::Panoramic;
                 }
                 Err(e) => rx_state.status = Some(e),
@@ -703,9 +705,11 @@ fn draw_overview_grid_workspace(
     );
     if lat_click {
         if ceph_state.texture.is_some() {
+            set_inspector_section_open(ui.ctx(), "ceph_sec_image_cal", false);
             rx_state.sub_view = RadiographSubView::LateralCeph;
         } else if let Some(path) = pick_rx_file("Seleccionar Telerradiografía Lateral") {
             ceph_state.load_image_from_path(ui.ctx(), &path);
+            set_inspector_section_open(ui.ctx(), "ceph_sec_image_cal", false);
             rx_state.sub_view = RadiographSubView::LateralCeph;
         }
     }
