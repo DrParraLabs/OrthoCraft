@@ -303,6 +303,10 @@ pub struct VisitSnapshot {
     pub ceph_pixels_per_mm: Option<f64>,
     pub ceph_landmarks: HashMap<String, [f64; 2]>,
     pub photos: HashMap<PhotoSlot, PhotoEditRecord>,
+    /// All imported session photos (portable relative paths to encrypted `.enc` blobs) so the
+    /// folder Mini-Visor (`⇄`) stays available after reopening the patient visit.
+    #[serde(default)]
+    pub photo_pool: Vec<String>,
 }
 
 /// Local SQLite patient & visit vault (with transparent XChaCha20-Poly1305 encryption at rest).

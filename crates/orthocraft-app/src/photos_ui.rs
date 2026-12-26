@@ -7,7 +7,9 @@ use eframe::egui::{
     TextureOptions, Ui, Vec2,
 };
 use image::{DynamicImage, Rgba, RgbaImage, imageops};
-use orthocraft_vault::{ALL_PHOTO_SLOTS, PhotoEditRecord, PhotoSlot};
+use orthocraft_vault::{
+    ALL_PHOTO_SLOTS, PhotoEditRecord, PhotoSlot, VaultCrypto, read_patient_media_bytes,
+};
 
 #[cfg(feature = "photo-ai")]
 use crate::photo_ai::{
@@ -47,6 +49,9 @@ pub struct PhotosUiState {
     pub folder_path: Option<PathBuf>,
     pub folder_thumbs: Vec<FolderThumb>,
     pub folder_thumbs_rx: Option<Receiver<Result<Vec<RawFolderThumb>, String>>>,
+    pub vault_crypto: Option<VaultCrypto>,
+    pub vault_patient_id: Option<i64>,
+    pub needs_vault_sync: bool,
     pub picker_modal_slot: Option<PhotoSlot>,
     pub picker_auto_prepare: bool,
     pub fullscreen_slot: Option<PhotoSlot>,
@@ -73,6 +78,9 @@ impl Default for PhotosUiState {
             folder_path: None,
             folder_thumbs: Vec::new(),
             folder_thumbs_rx: None,
+            vault_crypto: None,
+            vault_patient_id: None,
+            needs_vault_sync: false,
             picker_modal_slot: None,
             picker_auto_prepare: true,
             fullscreen_slot: None,
@@ -207,6 +215,64 @@ impl PhotosUiState {
         });
     }
 
+    /// Loads thumbnails for an explicit list of saved vault photo paths (decrypting `.enc` blobs
+    /// transparently into RAM) so the folder Mini-Visor works immediately when reopening a patient.
+    pub fn start_load_folder_gallery_from_paths(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+    ) {
+        if paths.is_empty() {
+            self.folder_thumbs.clear();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.folder_thumbs_rx = Some(rx);
+        let crypto = self.vault_crypto.clone();
+        let pid = self.vault_patient_id;
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let mut thumbs = Vec::with_capacity(paths.len());
+            for (idx, p) in paths.into_iter().enumerate() {
+                let bytes = if p.extension().and_then(|e| e.to_str()) == Some("enc") {
+                    match read_patient_media_bytes(&p, crypto.as_ref(), pid, "photos") {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    }
+                } else {
+                    match read_image_bytes_supporting_heic(&p) {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    }
+                };
+                let Ok(img) = image::load_from_memory(&bytes) else {
+                    continue;
+                };
+                let small = img
+                    .resize(240, 240, imageops::FilterType::Triangle)
+                    .to_rgba8();
+                let size = [small.width() as usize, small.height() as usize];
+                let filename = if p.extension().and_then(|e| e.to_str()) == Some("enc") {
+                    format!("Foto {:02}", idx + 1)
+                } else {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("foto")
+                        .to_string()
+                };
+                thumbs.push(RawFolderThumb {
+                    path: p,
+                    filename,
+                    rgba: small.into_raw(),
+                    size,
+                });
+            }
+            let _ = tx.send(Ok(thumbs));
+            ctx.request_repaint();
+        });
+    }
+
     pub fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         if self.folder_thumbs_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -217,6 +283,9 @@ impl PhotosUiState {
             self.folder_thumbs_rx = None;
             match res {
                 Ok(raws) => {
+                    let has_unencrypted = raws
+                        .iter()
+                        .any(|r| r.path.extension().and_then(|e| e.to_str()) != Some("enc"));
                     self.folder_thumbs.clear();
                     for (idx, r) in raws.into_iter().enumerate() {
                         let color_img = ColorImage::from_rgba_unmultiplied(r.size, &r.rgba);
@@ -231,6 +300,9 @@ impl PhotosUiState {
                             texture: tex,
                             size: r.size,
                         });
+                    }
+                    if has_unencrypted {
+                        self.needs_vault_sync = true;
                     }
                     self.status = Some(format!(
                         "{} fotos cargadas en el mini-visor. Pulsa '⇄' en cualquier vista para elegir/reemplazar.",
@@ -330,8 +402,9 @@ impl PhotosUiState {
                         let p = std::path::PathBuf::from(&edit.path);
                         self.load_photo_into_slot(ctx, slot, &p, Some(edit));
                     }
+                    self.needs_vault_sync = true;
                     self.status = Some(format!(
-                        "IA: {count}/8 vistas seleccionadas y recortadas desde {total} fotos."
+                        "IA: {count}/9 vistas seleccionadas y recortadas desde {total} fotos."
                     ));
                 }
                 Err(err) => {
@@ -363,7 +436,18 @@ impl PhotosUiState {
         path: &Path,
         edit_override: Option<PhotoEditRecord>,
     ) {
-        match read_image_bytes_supporting_heic(path) {
+        let bytes_res = if path.extension().and_then(|e| e.to_str()) == Some("enc") {
+            read_patient_media_bytes(
+                path,
+                self.vault_crypto.as_ref(),
+                self.vault_patient_id,
+                "photos",
+            )
+            .map_err(|e| format!("Error descifrando foto del vault: {e}"))
+        } else {
+            read_image_bytes_supporting_heic(path)
+        };
+        match bytes_res {
             Ok(bytes) => {
                 self.load_photo_from_bytes_into_slot(
                     ctx,

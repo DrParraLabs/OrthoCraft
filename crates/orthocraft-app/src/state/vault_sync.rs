@@ -154,7 +154,10 @@ impl AppState {
         let root = Self::vault_root_dir();
         let patient_dir = root.join("patients").join(format!("patient_{pid}"));
         let crypto = self.vault.as_ref().and_then(|v| v.crypto()).cloned();
-        let mut changed = false;
+        self.photos_ui.vault_crypto = crypto.clone();
+        self.photos_ui.vault_patient_id = Some(pid);
+        let mut changed = self.photos_ui.needs_vault_sync;
+        self.photos_ui.needs_vault_sync = false;
 
         // 1. Archive Upper & Lower STLs (encrypted when vault crypto is active)
         for arch_opt in [&mut self.upper, &mut self.lower] {
@@ -221,6 +224,28 @@ impl AppState {
                     }
                 } else if let Ok(dest) = store_patient_media(&root, pid, "photos", src) {
                     photo.edit.path = dest.display().to_string();
+                    changed = true;
+                }
+            }
+        }
+
+        // 4. Archive entire imported folder pool (deduplicated by SHA-256 with the 9 slots)
+        //    so the Mini-Visor (`⇄`) stays available after closing & reopening the patient!
+        for thumb in &mut self.photos_ui.folder_thumbs {
+            let src = thumb.path.as_path();
+            let needs_encrypt =
+                crypto.is_some() && src.extension().and_then(|e| e.to_str()) != Some("enc");
+            if src.exists() && (!src.starts_with(&patient_dir) || needs_encrypt) {
+                if let Some(ref c) = crypto {
+                    if let Ok(bytes) = read_image_bytes_supporting_heic(src)
+                        && let Ok(dest) =
+                            store_patient_media_bytes_encrypted(&root, c, pid, "photos", &bytes)
+                    {
+                        thumb.path = dest;
+                        changed = true;
+                    }
+                } else if let Ok(dest) = store_patient_media(&root, pid, "photos", src) {
+                    thumb.path = dest;
                     changed = true;
                 }
             }
@@ -353,6 +378,12 @@ impl AppState {
             ceph_pixels_per_mm: self.ceph_ui.calibration.map(|c| c.pixels_per_mm),
             ceph_landmarks,
             photos,
+            photo_pool: self
+                .photos_ui
+                .folder_thumbs
+                .iter()
+                .map(|t| to_vault_relative_path(&root, &t.path))
+                .collect(),
         }
     }
 
@@ -415,6 +446,8 @@ impl AppState {
             }
         }
 
+        self.photos_ui.vault_crypto = crypto.clone();
+        self.photos_ui.vault_patient_id = self.active_patient_id;
         self.photos_ui.photos.clear();
         for (slot, mut edit) in snap.photos {
             let resolved = resolve_vault_path(&root, &edit.path);
@@ -441,6 +474,14 @@ impl AppState {
                 }
             }
         }
+        let pool_paths: Vec<PathBuf> = snap
+            .photo_pool
+            .iter()
+            .map(|p| resolve_vault_path(&root, p))
+            .filter(|p| p.exists())
+            .collect();
+        self.photos_ui
+            .start_load_folder_gallery_from_paths(ctx, pool_paths);
         self.loaded_visit_id = self.active_visit_id;
         if let Some(pid) = self.active_patient_id
             && let Ok(json) = serde_json::to_string(&self.build_visit_snapshot())
