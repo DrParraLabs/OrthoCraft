@@ -12,7 +12,8 @@ use orthocraft_vault::{ALL_PHOTO_SLOTS, PhotoEditRecord, PhotoSlot};
 #[cfg(feature = "photo-ai")]
 use crate::photo_ai::{
     CLIP_VISION_URL, FolderImportResult, YUNET_URL, analyze_photo_folder,
-    default_clip_vision_model_path, default_yunet_model_path, download_file_atomic,
+    default_clip_vision_model_path, default_yunet_model_path, detect_extraoral_yunet_preset,
+    download_file_atomic,
 };
 use crate::theme::{
     ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED, inspector_section,
@@ -50,6 +51,10 @@ pub struct PhotosUiState {
     pub picker_auto_prepare: bool,
     pub fullscreen_slot: Option<PhotoSlot>,
     pub fullscreen_last_nav: Option<std::time::Instant>,
+    pub fs_crop_mode: bool,
+    pub fs_crop_draft: [f32; 4],
+    pub fs_crop_drag_mode: Option<u8>,
+    pub fs_uncropped_preview: Option<(PhotoSlot, TextureHandle, [usize; 2])>,
     #[cfg(feature = "photo-ai")]
     pub folder_import_rx: Option<Receiver<Result<FolderImportResult, String>>>,
     #[cfg(feature = "photo-ai")]
@@ -72,6 +77,10 @@ impl Default for PhotosUiState {
             picker_auto_prepare: true,
             fullscreen_slot: None,
             fullscreen_last_nav: None,
+            fs_crop_mode: false,
+            fs_crop_draft: [0.1, 0.1, 0.8, 0.8],
+            fs_crop_drag_mode: None,
+            fs_uncropped_preview: None,
             #[cfg(feature = "photo-ai")]
             folder_import_rx: None,
             #[cfg(feature = "photo-ai")]
@@ -415,6 +424,23 @@ impl PhotosUiState {
 
     pub fn prepare_slot_clinical(&mut self, ctx: &egui::Context, slot: PhotoSlot) {
         if let Some(photo) = self.photos.get_mut(&slot) {
+            #[cfg(feature = "photo-ai")]
+            if slot.is_extraoral()
+                && let Some((angle, crop)) = detect_extraoral_yunet_preset(&photo.original, slot)
+            {
+                photo.edit.rotate_90_steps = 0;
+                photo.edit.flip_horizontal = false;
+                photo.edit.flip_vertical = false;
+                photo.edit.fine_angle_deg = angle;
+                photo.edit.crop_rect = Some(crop);
+                self.refresh_slot_texture(ctx, slot);
+                self.status = Some(format!(
+                    "{} encuadrada con YuNet IA (carnet 3:4).",
+                    slot.label()
+                ));
+                return;
+            }
+
             let (rot90, flip_h, crop) = compute_clinical_preset(slot, &photo.original);
             photo.edit.rotate_90_steps = rot90;
             photo.edit.flip_horizontal = flip_h;
@@ -1416,8 +1442,8 @@ pub fn draw_photos_workspace(ui: &mut Ui, state: &mut PhotosUiState) {
                 painter.text(
                     del_rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "✕",
-                    egui::FontId::proportional(11.0),
+                    "×",
+                    egui::FontId::proportional(14.0),
                     if del_hovered {
                         Color32::WHITE
                     } else {
@@ -1466,19 +1492,63 @@ pub fn draw_photos_workspace(ui: &mut Ui, state: &mut PhotosUiState) {
     }
 }
 
+fn refresh_fs_uncropped_preview(ctx: &egui::Context, state: &mut PhotosUiState, slot: PhotoSlot) {
+    if let Some(photo) = state.photos.get(&slot) {
+        let mut no_crop = photo.edit.clone();
+        no_crop.crop_rect = None;
+        let rendered = apply_photo_edits(&photo.original, &no_crop);
+        let size = [rendered.width() as usize, rendered.height() as usize];
+        let color_img = ColorImage::from_rgba_unmultiplied(size, rendered.as_raw());
+        let tex = ctx.load_texture(
+            format!("clinical_photo_fs_uncropped_{slot:?}"),
+            color_img,
+            TextureOptions::LINEAR,
+        );
+        state.fs_uncropped_preview = Some((slot, tex, size));
+    }
+}
+
 fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, slot: PhotoSlot) {
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        state.fullscreen_slot = None;
+        if state.fs_crop_mode {
+            state.fs_crop_mode = false;
+            state.fs_crop_drag_mode = None;
+        } else {
+            state.fullscreen_slot = None;
+            state.fs_uncropped_preview = None;
+        }
         return;
     }
 
-    let Some(photo) = state.photos.get(&slot) else {
+    if !state.photos.contains_key(&slot) {
         state.fullscreen_slot = None;
+        state.fs_crop_mode = false;
+        state.fs_uncropped_preview = None;
         return;
+    }
+
+    // Ensure uncropped preview matches current slot when in crop mode
+    if state.fs_crop_mode
+        && state
+            .fs_uncropped_preview
+            .as_ref()
+            .is_none_or(|(s, _, _)| *s != slot)
+    {
+        refresh_fs_uncropped_preview(ctx, state, slot);
+    }
+
+    let (tex_id, iw, ih) = if state.fs_crop_mode
+        && let Some((_, ref tex, sz)) = state.fs_uncropped_preview
+    {
+        (tex.id(), sz[0].max(1) as f32, sz[1].max(1) as f32)
+    } else {
+        let photo = state.photos.get(&slot).unwrap();
+        (
+            photo.texture.id(),
+            photo.display_size[0].max(1) as f32,
+            photo.display_size[1].max(1) as f32,
+        )
     };
-    let tex_id = photo.texture.id();
-    let iw = photo.display_size[0].max(1) as f32;
-    let ih = photo.display_size[1].max(1) as f32;
 
     let screen = ctx.content_rect();
     let loaded_slots: Vec<PhotoSlot> = ALL_PHOTO_SLOTS
@@ -1486,7 +1556,7 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
         .filter(|s| state.photos.contains_key(s))
         .collect();
     let cur_idx = loaded_slots.iter().position(|&s| s == slot).unwrap_or(0);
-    let can_cycle = loaded_slots.len() > 1;
+    let can_cycle = loaded_slots.len() > 1 && !state.fs_crop_mode;
 
     let mut close = false;
     let mut step_dir: i32 = 0;
@@ -1500,12 +1570,15 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
             painter.rect_filled(
                 rect,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(10, 12, 16, 245),
+                Color32::from_rgba_unmultiplied(10, 12, 16, 246),
             );
 
-            let pad = 64.0;
-            let avail = rect.shrink2(Vec2::new(pad, pad));
-            let scale = (avail.width() / iw).min(avail.height() / ih);
+            // Leave clean room for top caption (44px) and bottom edit toolbar (68px)
+            let avail = Rect::from_min_max(
+                Pos2::new(rect.min.x + 68.0, rect.min.y + 44.0),
+                Pos2::new(rect.max.x - 68.0, rect.max.y - 74.0),
+            );
+            let scale = (avail.width() / iw).min(avail.height() / ih).max(0.05);
             let img_rect =
                 Rect::from_center_size(avail.center(), Vec2::new(iw * scale, ih * scale));
             painter.image(
@@ -1514,7 +1587,151 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
-            if state.show_alignment_grid {
+
+            // Interactive crop overlay when `fs_crop_mode` is active
+            if state.fs_crop_mode {
+                let [cx, cy, cw, ch] = state.fs_crop_draft;
+                let crop_screen = Rect::from_min_size(
+                    Pos2::new(
+                        img_rect.min.x + cx * img_rect.width(),
+                        img_rect.min.y + cy * img_rect.height(),
+                    ),
+                    Vec2::new(cw * img_rect.width(), ch * img_rect.height()),
+                );
+
+                // Darken outside crop region (4 bands around crop_screen)
+                let dim = Color32::from_rgba_unmultiplied(0, 0, 0, 155);
+                painter.rect_filled(
+                    Rect::from_min_max(img_rect.min, Pos2::new(img_rect.max.x, crop_screen.min.y)),
+                    CornerRadius::ZERO,
+                    dim,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(img_rect.min.x, crop_screen.max.y), img_rect.max),
+                    CornerRadius::ZERO,
+                    dim,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(img_rect.min.x, crop_screen.min.y),
+                        Pos2::new(crop_screen.min.x, crop_screen.max.y),
+                    ),
+                    CornerRadius::ZERO,
+                    dim,
+                );
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        Pos2::new(crop_screen.max.x, crop_screen.min.y),
+                        Pos2::new(img_rect.max.x, crop_screen.max.y),
+                    ),
+                    CornerRadius::ZERO,
+                    dim,
+                );
+
+                // Crop border + center cross + 4 corner handles
+                painter.rect_stroke(
+                    crop_screen,
+                    CornerRadius::ZERO,
+                    Stroke::new(2.0, ACCENT_TEAL),
+                    egui::StrokeKind::Inside,
+                );
+                let grid_col = Color32::from_rgba_unmultiplied(56, 189, 248, 120);
+                painter.line_segment(
+                    [
+                        Pos2::new(crop_screen.min.x, crop_screen.center().y),
+                        Pos2::new(crop_screen.max.x, crop_screen.center().y),
+                    ],
+                    Stroke::new(1.0, grid_col),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(crop_screen.center().x, crop_screen.min.y),
+                        Pos2::new(crop_screen.center().x, crop_screen.max.y),
+                    ],
+                    Stroke::new(1.0, grid_col),
+                );
+
+                let corners = [
+                    crop_screen.left_top(),
+                    crop_screen.right_top(),
+                    crop_screen.left_bottom(),
+                    crop_screen.right_bottom(),
+                ];
+                for c in corners {
+                    painter.circle_filled(c, 6.5, ACCENT_TEAL);
+                    painter.circle_stroke(c, 7.5, Stroke::new(1.5, Color32::WHITE));
+                }
+
+                // Handle pointer drag on corners or inside crop rect
+                let (ptr_pos, primary_pressed, primary_down) = ctx.input(|i| {
+                    (
+                        i.pointer.hover_pos(),
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_down(),
+                    )
+                });
+                if primary_pressed
+                    && let Some(pos) = ptr_pos
+                    && img_rect.contains(pos)
+                {
+                    let mut hit_corner = None;
+                    for (ci, c) in corners.iter().enumerate() {
+                        if pos.distance(*c) <= 16.0 {
+                            hit_corner = Some(ci as u8);
+                            break;
+                        }
+                    }
+                    if let Some(ci) = hit_corner {
+                        state.fs_crop_drag_mode = Some(ci);
+                    } else if crop_screen.contains(pos) {
+                        state.fs_crop_drag_mode = Some(4);
+                    }
+                }
+                if !primary_down {
+                    state.fs_crop_drag_mode = None;
+                }
+                if let Some(mode) = state.fs_crop_drag_mode
+                    && let Some(pos) = ptr_pos
+                {
+                    let nx = ((pos.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0);
+                    let ny = ((pos.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0);
+                    let [mut x0, mut y0, mut w0, mut h0] = state.fs_crop_draft;
+                    let mut x1 = x0 + w0;
+                    let mut y1 = y0 + h0;
+                    const MIN_SZ: f32 = 0.08;
+                    match mode {
+                        0 => {
+                            x0 = nx.min(x1 - MIN_SZ);
+                            y0 = ny.min(y1 - MIN_SZ);
+                        }
+                        1 => {
+                            x1 = nx.max(x0 + MIN_SZ);
+                            y0 = ny.min(y1 - MIN_SZ);
+                        }
+                        2 => {
+                            x0 = nx.min(x1 - MIN_SZ);
+                            y1 = ny.max(y0 + MIN_SZ);
+                        }
+                        3 => {
+                            x1 = nx.max(x0 + MIN_SZ);
+                            y1 = ny.max(y0 + MIN_SZ);
+                        }
+                        4 => {
+                            let delta = ctx.input(|i| i.pointer.delta());
+                            let dx = delta.x / img_rect.width();
+                            let dy = delta.y / img_rect.height();
+                            x0 = (x0 + dx).clamp(0.0, 1.0 - w0);
+                            y0 = (y0 + dy).clamp(0.0, 1.0 - h0);
+                            x1 = x0 + w0;
+                            y1 = y0 + h0;
+                        }
+                        _ => {}
+                    }
+                    w0 = (x1 - x0).clamp(MIN_SZ, 1.0);
+                    h0 = (y1 - y0).clamp(MIN_SZ, 1.0);
+                    state.fs_crop_draft = [x0, y0, w0, h0];
+                }
+            } else if state.show_alignment_grid {
                 let grid_col = Color32::from_rgba_unmultiplied(56, 189, 248, 100);
                 painter.line_segment(
                     [
@@ -1533,21 +1750,29 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
             }
 
             // Top bar caption + close button
-            painter.text(
-                Pos2::new(rect.center().x, rect.min.y + 24.0),
-                egui::Align2::CENTER_CENTER,
+            let caption = if state.fs_crop_mode {
+                format!(
+                    "{}  ·  Arrastra las esquinas o el centro para recortar",
+                    slot.label()
+                )
+            } else {
                 format!(
                     "{}  ({}/{})  ·  ←/→ o swipe · Esc para cerrar",
                     slot.label(),
                     cur_idx + 1,
                     loaded_slots.len().max(1)
-                ),
+                )
+            };
+            painter.text(
+                Pos2::new(rect.center().x, rect.min.y + 22.0),
+                egui::Align2::CENTER_CENTER,
+                caption,
                 egui::FontId::proportional(13.0),
                 Color32::WHITE,
             );
 
             let close_rect = Rect::from_min_size(
-                Pos2::new(rect.max.x - 46.0, rect.min.y + 12.0),
+                Pos2::new(rect.max.x - 46.0, rect.min.y + 10.0),
                 Vec2::new(32.0, 28.0),
             );
             let close_resp = ui.interact(
@@ -1567,8 +1792,8 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
             painter.text(
                 close_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "✕",
-                egui::FontId::proportional(14.0),
+                "×",
+                egui::FontId::proportional(18.0),
                 Color32::WHITE,
             );
 
@@ -1619,22 +1844,27 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
                 next_clicked = next_resp.clicked();
             }
 
-            // Trackpad horizontal swipe or mouse drag swipe (with 280ms debounce)
+            // Trackpad horizontal swipe or mouse drag swipe (disabled while cropping)
             let cooldown_ok = state
                 .fullscreen_last_nav
                 .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(280));
             let scroll_x = ctx.input(|i| i.smooth_scroll_delta.x);
-            let drag_x = if resp.dragged() {
+            let drag_x = if !state.fs_crop_mode && resp.dragged() {
                 resp.drag_delta().x
             } else {
                 0.0
             };
 
+            let toolbar_safe_zone = rect.max.y - 72.0;
             if close_resp.clicked() {
                 close = true;
-            } else if prev_clicked || ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+            } else if prev_clicked
+                || (!state.fs_crop_mode && ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)))
+            {
                 step_dir = -1;
-            } else if next_clicked || ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+            } else if next_clicked
+                || (!state.fs_crop_mode && ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)))
+            {
                 step_dir = 1;
             } else if can_cycle && cooldown_ok {
                 if scroll_x < -22.0 || drag_x < -28.0 {
@@ -1642,18 +1872,135 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
                 } else if scroll_x > 22.0 || drag_x > 28.0 {
                     step_dir = -1;
                 }
-            } else if resp.clicked()
+            } else if !state.fs_crop_mode
+                && resp.clicked()
                 && ui
                     .ctx()
                     .pointer_hover_pos()
-                    .is_none_or(|p| !img_rect.contains(p))
+                    .is_none_or(|p| !img_rect.contains(p) && p.y < toolbar_safe_zone)
             {
                 close = true;
             }
         });
 
+    // Bottom floating editing toolbar (Rotate by degrees, 90°, Mirror H/V, Interactive Crop, Grid)
+    let mut edited_photo = false;
+    let mut enter_crop = false;
+    let mut apply_crop = false;
+    let mut clear_crop = false;
+    egui::Area::new(egui::Id::unique("photo_fs_toolbar"))
+        .order(egui::Order::Tooltip)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .fixed_pos(Pos2::new(screen.center().x, screen.max.y - 14.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(20, 24, 32, 238))
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                        if let Some(photo) = state.photos.get_mut(&slot) {
+                            ui.label(RichText::new("Girar:").size(12.0).color(TEXT_MUTED));
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut photo.edit.fine_angle_deg, -45.0..=45.0)
+                                        .suffix("°")
+                                        .step_by(0.5),
+                                )
+                                .changed()
+                            {
+                                edited_photo = true;
+                            }
+                            if ui.button("↻ 90°").clicked() {
+                                photo.edit.rotate_90_steps = (photo.edit.rotate_90_steps + 1) % 4;
+                                edited_photo = true;
+                            }
+                            if ui
+                                .selectable_label(photo.edit.flip_horizontal, "↔")
+                                .on_hover_text("Espejo horizontal")
+                                .clicked()
+                            {
+                                photo.edit.flip_horizontal = !photo.edit.flip_horizontal;
+                                edited_photo = true;
+                            }
+                            if ui
+                                .selectable_label(photo.edit.flip_vertical, "↕")
+                                .on_hover_text("Espejo vertical")
+                                .clicked()
+                            {
+                                photo.edit.flip_vertical = !photo.edit.flip_vertical;
+                                edited_photo = true;
+                            }
+
+                            ui.separator();
+
+                            if state.fs_crop_mode {
+                                if ui
+                                    .button(
+                                        RichText::new("✓ Aplicar recorte").color(ACCENT_EMERALD),
+                                    )
+                                    .clicked()
+                                {
+                                    apply_crop = true;
+                                }
+                                if ui.button("Cancelar").clicked() {
+                                    state.fs_crop_mode = false;
+                                    state.fs_crop_drag_mode = None;
+                                }
+                            } else {
+                                if ui.button("✂ Recortar").clicked() {
+                                    enter_crop = true;
+                                }
+                                if photo.edit.crop_rect.is_some()
+                                    && ui.small_button("Sin recorte").clicked()
+                                {
+                                    clear_crop = true;
+                                }
+                            }
+
+                            ui.separator();
+                            ui.checkbox(&mut state.show_alignment_grid, "Grilla");
+                        }
+                    });
+                });
+        });
+
+    if enter_crop {
+        let initial = state
+            .photos
+            .get(&slot)
+            .and_then(|p| p.edit.crop_rect)
+            .unwrap_or([0.08, 0.08, 0.84, 0.84]);
+        state.fs_crop_draft = initial;
+        state.fs_crop_mode = true;
+        state.fs_crop_drag_mode = None;
+        refresh_fs_uncropped_preview(ctx, state, slot);
+    } else if apply_crop {
+        if let Some(photo) = state.photos.get_mut(&slot) {
+            photo.edit.crop_rect = Some(state.fs_crop_draft);
+        }
+        state.fs_crop_mode = false;
+        state.fs_crop_drag_mode = None;
+        state.refresh_slot_texture(ctx, slot);
+    } else if clear_crop {
+        if let Some(photo) = state.photos.get_mut(&slot) {
+            photo.edit.crop_rect = None;
+        }
+        state.refresh_slot_texture(ctx, slot);
+    } else if edited_photo {
+        state.refresh_slot_texture(ctx, slot);
+        if state.fs_crop_mode {
+            refresh_fs_uncropped_preview(ctx, state, slot);
+        }
+    }
+
     if close {
         state.fullscreen_slot = None;
+        state.fs_crop_mode = false;
+        state.fs_crop_drag_mode = None;
+        state.fs_uncropped_preview = None;
     } else if step_dir != 0 && can_cycle {
         let len = loaded_slots.len();
         let next_idx = if step_dir > 0 {
@@ -1664,6 +2011,9 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
         let ns = loaded_slots[next_idx];
         state.fullscreen_slot = Some(ns);
         state.selected_slot = ns;
+        state.fs_crop_mode = false;
+        state.fs_crop_drag_mode = None;
+        state.fs_uncropped_preview = None;
         state.fullscreen_last_nav = Some(std::time::Instant::now());
     }
 }

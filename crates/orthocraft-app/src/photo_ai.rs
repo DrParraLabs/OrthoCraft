@@ -107,6 +107,37 @@ impl DetectedFace {
     }
 }
 
+/// Runs YuNet on a single extraoral photo to compute exact `(fine_angle_deg, crop_rect)`
+/// for the 3:4 clinical carnet framing (returns `None` if YuNet is not installed or finds no face).
+pub fn detect_extraoral_yunet_preset(
+    img: &DynamicImage,
+    slot: PhotoSlot,
+) -> Option<(f32, [f32; 4])> {
+    let yunet_path = default_yunet_model_path();
+    if !yunet_path.exists() {
+        return None;
+    }
+    let env = shared_ort_env().ok()?;
+    let mut session = Session::builder(env)
+        .ok()?
+        .with_intra_threads(2)
+        .ok()?
+        .commit_from_file(&yunet_path)
+        .ok()?;
+    let face = detect_primary_face_yunet(&mut session, img).ok()??;
+    let (w, h) = img.dimensions();
+    let angle = if matches!(
+        slot,
+        PhotoSlot::ExtraoralProfile | PhotoSlot::ExtraoralProfile34
+    ) {
+        0.0
+    } else {
+        face.interpupillary_level_deg(w as f32, h as f32)
+    };
+    let crop = face.clinical_portrait_crop(w as f32, h as f32);
+    Some((angle, crop))
+}
+
 /// Runs `face_detection_yunet_2023mar.onnx` (`[1, 3, 640, 640]` BGR) and returns the primary face.
 pub fn detect_primary_face_yunet(
     session: &mut Session,
