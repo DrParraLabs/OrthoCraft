@@ -24,6 +24,8 @@ pub enum MeshError {
     Io(#[from] std::io::Error),
     #[error("Invalid or corrupted STL file: {0}")]
     InvalidStl(String),
+    #[error("Invalid or corrupted mesh format: {0}")]
+    InvalidFormat(String),
     #[error("Mesh contains no triangles")]
     EmptyMesh,
 }

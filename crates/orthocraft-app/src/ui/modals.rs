@@ -353,7 +353,7 @@ impl OrthoCraftApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(470.0, 430.0))
+            .fixed_size(Vec2::new(470.0, 510.0))
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
@@ -478,6 +478,41 @@ impl OrthoCraftApp {
                     });
                     ui.label(
                         RichText::new("Screening de caries, lesión periapical e impactados · liodon-ai (CC-BY-NC-4.0)")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+
+                ui.add_space(6.0);
+
+                // 5. Atlas 3D Raíces (University of Dundee CC-BY)
+                let tpl_dir = crate::state::AppState::default_templates_dir();
+                let tpl_count = orthocraft_core::count_installed_templates(&tpl_dir);
+                let tpl_ready = tpl_count == 14;
+                let tpl_dl = self.state.templates_dl_rx.is_some();
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("5. Atlas 3D Raíces — University of Dundee (CC BY)")
+                                .strong()
+                                .size(12.5),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if tpl_ready {
+                                ui.label(RichText::new("✓ Instalado").strong().color(ACCENT_EMERALD));
+                            } else if ui
+                                .add_enabled(
+                                    !tpl_dl,
+                                    egui::Button::new(if tpl_dl { "Descargando…" } else { "Descargar" }),
+                                )
+                                .clicked()
+                            {
+                                self.state.start_templates_download(ctx);
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new("14 moldes corona+raíz permanentes para ajuste ICP 3D y raíces translúcidas en el simulador")
                             .size(10.5)
                             .color(TEXT_MUTED),
                     );

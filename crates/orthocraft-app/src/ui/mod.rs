@@ -34,6 +34,7 @@ impl eframe::App for OrthoCraftApp {
         self.state.radiographs_ui.poll_background_tasks(&ctx);
         self.state.photos_ui.poll_background_tasks(&ctx);
         self.state.poll_background_segmentation(&ctx);
+        self.state.poll_templates_download(&ctx);
         self.state.sync_active_patient_media_and_autosave();
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);

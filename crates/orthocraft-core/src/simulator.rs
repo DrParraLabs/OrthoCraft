@@ -5,11 +5,13 @@
 //! automatically expanded ideal dental arch curve, with soft gingival margin skinning.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use glam::{DMat3, DQuat, DVec3};
 
 use crate::mesh::{Aabb, ArchKind, TriangleMesh};
 use crate::segmentation::{LABEL_GINGIVA, MeshSegmentation};
+use crate::tooth_templates::ToothTemplate;
 
 /// Ideal dental arch form presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,6 +89,15 @@ pub struct AlignmentSimulation {
     pub arch_expansion_mm: f64,
     /// Sum of incompressible mesiodistal crown widths + contact clearances (mm).
     pub required_arch_length_mm: f64,
+    /// Optional combined 3D anatomical root mesh fitted via Dundee CC-BY crown-to-template ICP.
+    pub roots_mesh: Option<TriangleMesh>,
+    /// Per-vertex FDI label for `roots_mesh` so every root animates rigidly attached to its crown.
+    pub roots_vertex_labels: Vec<u8>,
+    pub roots_original_positions: Vec<DVec3>,
+    pub roots_original_normals: Vec<DVec3>,
+    /// True if at least one tooth was fitted with a 3D crown+root template.
+    pub used_3d_templates: bool,
+    pub fitted_template_count: usize,
     /// Soft multi-tooth IDW skinning weights for gingival margin & interdental papilla vertices.
     gingiva_skinning: Vec<GingivaSkinEntry>,
 }
@@ -99,7 +110,7 @@ impl AlignmentSimulation {
         kind: ArchKind,
         arch_form: ArchForm,
     ) -> Option<Self> {
-        Self::build_with_md_overrides(mesh, seg, kind, arch_form, &HashMap::new())
+        Self::build_with_templates(mesh, seg, kind, arch_form, &HashMap::new(), None)
     }
 
     /// Builds an automatic rigid alignment simulation, optionally honoring clinician-measured
@@ -110,6 +121,21 @@ impl AlignmentSimulation {
         kind: ArchKind,
         arch_form: ArchForm,
         md_overrides: &HashMap<u8, (DVec3, DVec3)>,
+    ) -> Option<Self> {
+        Self::build_with_templates(mesh, seg, kind, arch_form, md_overrides, None)
+    }
+
+    /// Builds an automatic rigid alignment simulation, optionally fitting 3D permanent tooth
+    /// crown+root templates (University of Dundee CC-BY `.glb` atlas) from `templates_dir`
+    /// via crown-to-crown `trimmed_icp` to recover true 3D anatomical root axes and renderable
+    /// 3D root meshes.
+    pub fn build_with_templates(
+        mesh: &TriangleMesh,
+        seg: &MeshSegmentation,
+        kind: ArchKind,
+        arch_form: ArchForm,
+        md_overrides: &HashMap<u8, (DVec3, DVec3)>,
+        templates_dir: Option<&Path>,
     ) -> Option<Self> {
         // 1. Group crown vertex indices by FDI label & identify gingival margin vertices per tooth
         let mut tooth_vidxs: HashMap<u8, Vec<usize>> = HashMap::new();
@@ -248,6 +274,10 @@ impl AlignmentSimulation {
 
         let width_fallback: HashMap<u8, f64> = seg.tooth_widths_mm.iter().copied().collect();
         let mut locals: HashMap<u8, ToothLocal> = HashMap::with_capacity(present.len());
+        let mut roots_positions: Vec<DVec3> = Vec::new();
+        let mut roots_indices: Vec<u32> = Vec::new();
+        let mut roots_vertex_labels: Vec<u8> = Vec::new();
+        let mut fitted_template_count = 0usize;
 
         for (idx, &fdi) in present.iter().enumerate() {
             let vis = &tooth_vidxs[&fdi];
@@ -436,7 +466,7 @@ impl AlignmentSimulation {
             //   x_mid(y) = 0.5 * (x_min(y) + x_max(y))  =>  OLS line x = x0 + m * y
             // This ensures cutting the crown along the vertical line splits it symmetrically
             // from cervical margin all the way to the incisal edge.
-            let (e_vert, sym_shift_md) = refine_bilateral_symmetry_axis(
+            let (mut e_vert, sym_shift_md) = refine_bilateral_symmetry_axis(
                 &mesh.positions,
                 vis,
                 axis_center,
@@ -448,7 +478,7 @@ impl AlignmentSimulation {
 
             // Typical anatomical distance from mid-crown center to root apex (Wheeler's Dental Anatomy)
             let norm = andrews_norm_for_fdi(fdi);
-            let root_apex_est = axis_center - e_vert * norm.root_len_mm;
+            let mut root_apex_est = axis_center - e_vert * norm.root_len_mm;
 
             let mut tan_hint = next_c - prev_c;
             tan_hint -= e_vert * tan_hint.dot(e_vert);
@@ -529,6 +559,34 @@ impl AlignmentSimulation {
                 let shift_along_md = (axis_center - m_contact).dot(t_md);
                 (md_dir, w, m_contact + t_md * shift_along_md)
             };
+
+            // 3c. Optional 3D Crown+Root Template Matching (University of Dundee CC-BY atlas):
+            //     Registers the 3D permanent tooth template crown onto this segmented crown via
+            //     trimmed ICP to recover the true 3D anatomical long axis, root apex, and 3D root mesh.
+            if let Some(dir) = templates_dir
+                && let Some(tpl) = ToothTemplate::load_for_fdi(dir, fdi)
+            {
+                let pat_crown_pts: Vec<DVec3> = vis.iter().map(|&vi| mesh.positions[vi]).collect();
+                let fitted = tpl.fit_to_patient_crown(
+                    &pat_crown_pts,
+                    axis_center,
+                    e_md,
+                    outward,
+                    e_vert,
+                    width_mm,
+                );
+                if fitted.vertical_axis.dot(n_occ) > 0.55 {
+                    e_vert = fitted.vertical_axis;
+                    root_apex_est = fitted.root_apex;
+                }
+                let base_v = roots_positions.len() as u32;
+                roots_positions.extend_from_slice(&fitted.root_mesh.positions);
+                roots_vertex_labels.resize(roots_positions.len(), fdi);
+                for &idx_v in &fitted.root_mesh.indices {
+                    roots_indices.push(base_v + idx_v);
+                }
+                fitted_template_count += 1;
+            }
 
             locals.insert(
                 fdi,
@@ -863,6 +921,20 @@ impl AlignmentSimulation {
             }
         }
 
+        let roots_mesh = if !roots_positions.is_empty() && !roots_indices.is_empty() {
+            TriangleMesh::from_indexed("anatomical_roots", roots_positions, roots_indices).ok()
+        } else {
+            None
+        };
+        let roots_original_positions = roots_mesh
+            .as_ref()
+            .map(|m| m.positions.clone())
+            .unwrap_or_default();
+        let roots_original_normals = roots_mesh
+            .as_ref()
+            .map(|m| m.normals.clone())
+            .unwrap_or_default();
+
         Some(Self {
             arch: kind,
             arch_form,
@@ -872,6 +944,12 @@ impl AlignmentSimulation {
             ideal_arch_curve,
             arch_expansion_mm,
             required_arch_length_mm,
+            roots_mesh,
+            roots_vertex_labels,
+            roots_original_positions,
+            roots_original_normals,
+            used_3d_templates: fitted_template_count > 0,
+            fitted_template_count,
             gingiva_skinning,
         })
     }
@@ -932,6 +1010,46 @@ impl AlignmentSimulation {
             aabb.expand_point(p);
         }
         mesh.aabb = aabb;
+    }
+
+    /// Rigidly animates the fitted 3D anatomical roots mesh at `progress` in `[0.0, 1.0]`
+    /// so every root moves in lockstep with its segmented crown.
+    pub fn apply_roots_at_progress(&self, roots_mesh: &mut TriangleMesh, progress: f64) {
+        if roots_mesh.positions.len() != self.roots_original_positions.len()
+            || self.roots_vertex_labels.len() != roots_mesh.positions.len()
+        {
+            return;
+        }
+        let t = progress.clamp(0.0, 1.0);
+        let smooth_t = t * t * (3.0 - 2.0 * t);
+
+        let mut plan_lookup: [Option<(DVec3, DVec3, DQuat)>; 64] = [None; 64];
+        for p in &self.plans {
+            let trans = p.target_translation * smooth_t;
+            let rot = DQuat::IDENTITY.slerp(p.target_rotation, smooth_t);
+            if (p.fdi as usize) < 64 {
+                plan_lookup[p.fdi as usize] = Some((p.pivot, trans, rot));
+            }
+        }
+
+        for i in 0..roots_mesh.positions.len() {
+            let orig_p = self.roots_original_positions[i];
+            let orig_n = self.roots_original_normals[i];
+            let lbl = self.roots_vertex_labels[i] as usize;
+            if let Some((pivot, trans, rot)) = plan_lookup.get(lbl).copied().flatten() {
+                roots_mesh.positions[i] = pivot + rot * (orig_p - pivot) + trans;
+                roots_mesh.normals[i] = (rot * orig_n).normalize_or_zero();
+            } else {
+                roots_mesh.positions[i] = orig_p;
+                roots_mesh.normals[i] = orig_n;
+            }
+        }
+
+        let mut aabb = Aabb::EMPTY;
+        for &p in &roots_mesh.positions {
+            aabb.expand_point(p);
+        }
+        roots_mesh.aabb = aabb;
     }
 
     pub fn max_displacement_mm(&self) -> f64 {

@@ -11,5 +11,6 @@ onnx = ["dep:ort"]
 [dependencies]
 glam.workspace = true
 thiserror.workspace = true
+serde_json = "1"
 # Tracked RC dependency (see docs/revision-2026-12-26.md #4): migrate to ort 2.0 stable upon release
 ort = { version = "2.0.0-rc.15", optional = true }

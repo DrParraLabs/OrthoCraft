@@ -56,6 +56,8 @@ pub struct LoadedArch {
     pub seg_source: Option<SegmentationSource>,
     pub analysis_overlay: Option<ArchAnalysisOverlay>,
     pub original_mesh_before_base: Option<TriangleMesh>,
+    pub roots_mesh: Option<TriangleMesh>,
+    pub roots_gpu_handle: Option<MeshGpuHandle>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,10 +201,12 @@ pub struct AppState {
     pub sim_playing: bool,
     pub sim_show_ideal_curve: bool,
     pub sim_show_vertical_axes: bool,
+    pub sim_show_3d_roots: bool,
     pub sim_natural_color: bool,
     pub sim_stages: usize,
     pub sim_upper: Option<AlignmentSimulation>,
     pub sim_lower: Option<AlignmentSimulation>,
+    pub templates_dl_rx: Option<mpsc::Receiver<Result<usize, String>>>,
 
     // 3D-Printable Orthodontic Model Bases (Zócalos 3D)
     pub base_target_arch: ArchKind,
@@ -315,10 +319,12 @@ impl AppState {
             sim_playing: false,
             sim_show_ideal_curve: true,
             sim_show_vertical_axes: true,
+            sim_show_3d_roots: true,
             sim_natural_color: true,
             sim_stages: 12,
             sim_upper: None,
             sim_lower: None,
+            templates_dl_rx: None,
             base_target_arch: ArchKind::Upper,
             base_style: BaseStyle::Horseshoe,
             base_height_mm: 5.0,
@@ -442,6 +448,9 @@ impl AppState {
         // Free previous GPU buffers if replacing
         if let Some(old) = self.arch_mut(kind).take() {
             remove_mesh(&wgpu_state, old.gpu_handle);
+            if let Some(rh) = old.roots_gpu_handle {
+                remove_mesh(&wgpu_state, rh);
+            }
         }
 
         let bvh = MeshBvh::build(&mesh);
@@ -480,6 +489,8 @@ impl AppState {
             seg_source: None,
             analysis_overlay: None,
             original_mesh_before_base: None,
+            roots_mesh: None,
+            roots_gpu_handle: None,
         };
 
         *self.arch_mut(kind) = Some(loaded);
@@ -626,6 +637,9 @@ impl AppState {
         let wgpu_state = self.wgpu_state.clone();
         if let (Some(wgpu_state), Some(old)) = (wgpu_state, self.arch_mut(kind).take()) {
             remove_mesh(&wgpu_state, old.gpu_handle);
+            if let Some(rh) = old.roots_gpu_handle {
+                remove_mesh(&wgpu_state, rh);
+            }
         }
     }
 
@@ -674,7 +688,7 @@ impl AppState {
     }
 
     pub fn render_states(&self) -> Vec<ArchRenderState> {
-        let mut out = Vec::with_capacity(2);
+        let mut out = Vec::with_capacity(4);
         if let Some(ref u) = self.upper {
             out.push(ArchRenderState {
                 handle: u.gpu_handle,
@@ -686,6 +700,17 @@ impl AppState {
                     u.color
                 },
             });
+            if self.sim_show_3d_roots
+                && u.visible
+                && let Some(rh) = u.roots_gpu_handle
+            {
+                out.push(ArchRenderState {
+                    handle: rh,
+                    visible: true,
+                    alpha: 0.62,
+                    color: [0.94, 0.80, 0.72],
+                });
+            }
         }
         if let Some(ref l) = self.lower {
             out.push(ArchRenderState {
@@ -698,8 +723,101 @@ impl AppState {
                     l.color
                 },
             });
+            if self.sim_show_3d_roots
+                && l.visible
+                && let Some(rh) = l.roots_gpu_handle
+            {
+                out.push(ArchRenderState {
+                    handle: rh,
+                    visible: true,
+                    alpha: 0.62,
+                    color: [0.85, 0.82, 0.92],
+                });
+            }
         }
         out
+    }
+
+    /// Standard local directory where the optional University of Dundee CC-BY 3D tooth
+    /// templates (`.glb`) are cached.
+    pub fn default_templates_dir() -> std::path::PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("OrthoCraft")
+            .join("templates")
+    }
+
+    /// Downloads all 14 permanent tooth `.glb` templates from the University of Dundee CC-BY
+    /// atlas (`sameralseedbth-Dental/dental-3d-models@v1`) in a background thread.
+    pub fn start_templates_download(&mut self, ctx: &eframe::egui::Context) {
+        if self.templates_dl_rx.is_some() {
+            return;
+        }
+        let dir = Self::default_templates_dir();
+        let (tx, rx) = mpsc::channel();
+        self.templates_dl_rx = Some(rx);
+        self.status_message =
+            Some("Descargando Atlas 3D de raíces (14 piezas · University of Dundee CC-BY)…".into());
+        let ctx_clone = ctx.clone();
+
+        std::thread::spawn(move || {
+            let res: Result<usize, String> = (|| {
+                std::fs::create_dir_all(&dir).map_err(|e| format!("create_dir_all: {e}"))?;
+                let mut downloaded = 0usize;
+                for fname in orthocraft_core::DUNDEE_ATLAS_FILES {
+                    let dest = dir.join(fname);
+                    if dest.is_file() && std::fs::metadata(&dest).is_ok_and(|m| m.len() > 10_000) {
+                        downloaded += 1;
+                        continue;
+                    }
+                    let url = format!("{}/{fname}", orthocraft_core::DUNDEE_ATLAS_BASE_URL);
+                    let resp = ureq::get(&url)
+                        .call()
+                        .map_err(|e| format!("Error descargando {fname}: {e}"))?;
+                    let mut bytes = Vec::new();
+                    std::io::Read::read_to_end(&mut resp.into_body().into_reader(), &mut bytes)
+                        .map_err(|e| format!("Error leyendo {fname}: {e}"))?;
+                    if bytes.len() < 10_000 || &bytes[0..4] != b"glTF" {
+                        return Err(format!("Archivo GLB inválido recibido para {fname}"));
+                    }
+                    let tmp = dir.join(format!("{fname}.tmp"));
+                    std::fs::write(&tmp, &bytes)
+                        .map_err(|e| format!("Error escribiendo {fname}: {e}"))?;
+                    std::fs::rename(&tmp, &dest)
+                        .map_err(|e| format!("Error guardando {fname}: {e}"))?;
+                    downloaded += 1;
+                }
+                Ok(downloaded)
+            })();
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+    }
+
+    pub fn poll_templates_download(&mut self, ctx: &eframe::egui::Context) {
+        let Some(ref rx) = self.templates_dl_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(n)) => {
+                self.templates_dl_rx = None;
+                self.status_message = Some(format!(
+                    "✓ Atlas 3D de raíces listo ({n}/14 piezas · University of Dundee CC-BY). Regenera la simulación para ajustar las raíces 3D."
+                ));
+                ctx.request_repaint();
+            }
+            Ok(Err(err)) => {
+                self.templates_dl_rx = None;
+                self.status_message = Some(format!("Error descargando Atlas 3D: {err}"));
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.templates_dl_rx = None;
+            }
+        }
     }
 
     pub fn raycast_visible(&self, ray: Ray) -> Option<RaycastHit> {

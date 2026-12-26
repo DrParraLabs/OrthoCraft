@@ -50,3 +50,5 @@ Every default numerical constant and algorithm in OrthoCraft is traced to its pr
   - Radford A, Kim JW, Hallacy C, et al. *Learning Transferable Visual Models From Natural Language Supervision*. ICML 2021. ONNX INT8 export by `Xenova/clip-vit-base-patch32`. License: **MIT**.
 - **Dental Panoramic Detector (`liodon-ai/dental-panoramic-detector`, `best.onnx`)**
   - Author: `liodon-ai/dental-panoramic-detector` (Hugging Face), YOLO11n trained on DENTEX + OralXrays (9,928 panoramic radiographs: caries, periapical lesions, impacted teeth). License: **CC-BY-NC-4.0** (non-commercial use only).
+- **3D Permanent Tooth Anatomical Atlas (`sameralseedbth-Dental/dental-3d-models@v1`)**
+  - Author: **University of Dundee, School of Dentistry** (distributed as glTF/GLB via `sameralseedbth-Dental/dental-3d-models`). 14 permanent maxillary & mandibular crown+root anatomical meshes mirrored bilaterally for all 28 FDI permanent teeth. License: **CC BY (Creative Commons Attribution)**.

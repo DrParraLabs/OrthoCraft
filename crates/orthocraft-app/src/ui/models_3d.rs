@@ -929,11 +929,45 @@ impl OrthoCraftApp {
             }
             if ui
                 .add_enabled(loaded && !running, egui::Button::new("Generar simulación"))
-                .on_hover_text("Usa la segmentación de coronas iMeshSegNet IA para calcular el alineamiento ideal")
+                .on_hover_text("Usa la segmentación de coronas iMeshSegNet IA (y Atlas 3D de raíces si está instalado) para calcular el alineamiento ideal")
                 .clicked()
             {
                 self.state.build_alignment_simulation(kind);
             }
+
+            ui.separator();
+            let tpl_dir = crate::state::AppState::default_templates_dir();
+            let tpl_count = orthocraft_core::count_installed_templates(&tpl_dir);
+            let tpl_dl = self.state.templates_dl_rx.is_some();
+            ui.horizontal(|ui| {
+                if tpl_count == 14 {
+                    ui.label(
+                        RichText::new("✓ Atlas 3D Raíces (14/14 · Dundee CC-BY)")
+                            .size(11.0)
+                            .color(ACCENT_EMERALD),
+                    );
+                } else {
+                    let btn_lbl = if tpl_dl {
+                        "Descargando Atlas 3D…"
+                    } else if tpl_count > 0 {
+                        "Completar Atlas 3D Raíces"
+                    } else {
+                        "Descargar Atlas 3D Raíces (CC-BY)"
+                    };
+                    if ui
+                        .add_enabled(!tpl_dl, egui::Button::new(btn_lbl).small())
+                        .on_hover_text(
+                            "Descarga 14 piezas permanentes corona+raíz de University of Dundee (CC BY) para ajuste ICP 3D y visualización de raíces reales.",
+                        )
+                        .clicked()
+                    {
+                        self.state.start_templates_download(ui.ctx());
+                    }
+                    if tpl_dl {
+                        ui.spinner();
+                    }
+                }
+            });
         });
 
         ui.add_space(8.0);
@@ -1025,6 +1059,20 @@ impl OrthoCraftApp {
                     &mut self.state.sim_show_vertical_axes,
                     "Mostrar ejes verticales por diente",
                 );
+                if sim.used_3d_templates {
+                    ui.checkbox(
+                        &mut self.state.sim_show_3d_roots,
+                        format!(
+                            "Mostrar raíces 3D anatómicas ({} ajustadas)",
+                            sim.fitted_template_count
+                        ),
+                    );
+                    ui.label(
+                        RichText::new(orthocraft_core::DUNDEE_ATLAS_ATTRIBUTION)
+                            .size(9.5)
+                            .color(TEXT_MUTED),
+                    );
+                }
 
                 ui.add_space(4.0);
                 ui.label(

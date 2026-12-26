@@ -14,6 +14,7 @@ pub mod registration;
 pub mod segmentation;
 pub mod simulator;
 pub mod stl;
+pub mod tooth_templates;
 
 pub use base_builder::{BaseBuildConfig, BaseBuildReport, BaseStyle, build_printable_base};
 pub use bvh::{MeshBvh, Ray, RaycastHit};
@@ -32,3 +33,8 @@ pub use segmentation::{
 };
 pub use simulator::{AlignmentSimulation, ArchForm, ToothAlignmentPlan};
 pub use stl::{load_stl_from_bytes, load_stl_from_path, save_binary_stl, write_binary_stl_bytes};
+pub use tooth_templates::{
+    DUNDEE_ATLAS_ATTRIBUTION, DUNDEE_ATLAS_BASE_URL, DUNDEE_ATLAS_FILES, FittedToothTemplate,
+    ToothTemplate, count_installed_templates, is_atlas_complete, parse_glb_mesh,
+    template_filename_for_fdi,
+};

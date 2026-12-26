@@ -467,12 +467,25 @@ impl AppState {
                 md_overrides.insert(fdi, (p_a, p_b));
             }
         }
+        let tpl_dir = Self::default_templates_dir();
+        let tpl_dir_opt = if orthocraft_core::count_installed_templates(&tpl_dir) > 0 {
+            Some(tpl_dir.as_path())
+        } else {
+            None
+        };
         let sim = {
             let Some(arch) = self.arch(kind) else { return };
             let Some(ref seg) = arch.segmentation else {
                 return;
             };
-            AlignmentSimulation::build_with_md_overrides(&arch.mesh, seg, kind, form, &md_overrides)
+            AlignmentSimulation::build_with_templates(
+                &arch.mesh,
+                seg,
+                kind,
+                form,
+                &md_overrides,
+                tpl_dir_opt,
+            )
         };
 
         match sim {
@@ -481,6 +494,24 @@ impl AppState {
                 let max_d = s.max_displacement_mm();
                 let max_r = s.max_rotation_deg();
                 let exp_mm = s.arch_expansion_mm;
+                let fitted_roots = s.fitted_template_count;
+
+                // Upload fitted 3D roots mesh to GPU if Dundee templates were matched
+                if let Some(wgpu_state) = self.wgpu_state.clone()
+                    && let Some(arch) = self.arch_mut(kind)
+                {
+                    if let Some(old_rh) = arch.roots_gpu_handle.take() {
+                        orthocraft_render::renderer::remove_mesh(&wgpu_state, old_rh);
+                    }
+                    if let Some(ref rm) = s.roots_mesh {
+                        let rh = orthocraft_render::renderer::upload_mesh(&wgpu_state, rm);
+                        arch.roots_mesh = Some(rm.clone());
+                        arch.roots_gpu_handle = Some(rh);
+                    } else {
+                        arch.roots_mesh = None;
+                    }
+                }
+
                 match kind {
                     ArchKind::Upper => self.sim_upper = Some(s),
                     ArchKind::Lower => self.sim_lower = Some(s),
@@ -488,8 +519,13 @@ impl AppState {
                 self.sim_progress = 0.0;
                 self.sim_playing = false;
                 self.apply_simulation_progress(kind, 0.0);
+                let roots_tag = if fitted_roots > 0 {
+                    format!(" · {fitted_roots} raíces 3D Dundee")
+                } else {
+                    String::new()
+                };
                 self.status_message = Some(format!(
-                    "Simulación rígida lista ({n} coronas · expansión +{exp_mm:.1} mm · máx. {max_d:.1} mm / {max_r:.0}°)."
+                    "Simulación rígida lista ({n} coronas{roots_tag} · expansión +{exp_mm:.1} mm · máx. {max_d:.1} mm / {max_r:.0}°)."
                 ));
             }
             None => {
@@ -519,6 +555,10 @@ impl AppState {
                 let colors = seg.vertex_colors();
                 update_mesh_vertices(wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
                 arch.using_vertex_colors = true;
+            }
+            if let (Some(rm), Some(rh)) = (arch.roots_mesh.as_mut(), arch.roots_gpu_handle) {
+                sim.apply_roots_at_progress(rm, progress as f64);
+                update_mesh_vertices(wgpu_state, rh, rm, None);
             }
         }
     }

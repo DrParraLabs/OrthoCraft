@@ -2703,6 +2703,7 @@ version = "0.1.0"
 dependencies = [
  "glam",
  "ort",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 
