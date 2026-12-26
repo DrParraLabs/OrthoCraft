@@ -338,34 +338,61 @@ impl AlignmentSimulation {
                 outward = -outward;
             }
 
-            // Find the most vestibular (P_B) and most palatal/lingual (P_L) points in the SAME
-            // mid-crown band, leveled to the exact same height `h_contact`
-            let b_lo = h_all.len() * 35 / 100;
-            let b_hi = (h_all.len() * 75 / 100).max(b_lo + 1);
-            let mid_band = &h_all[b_lo..b_hi];
-            let mut bl_pairs: Vec<(f64, DVec3)> = mid_band
+            // Find the true palatal/lingual (P_L) and vestibular (P_B) color boundaries of this
+            // segmented tooth across ALL its colored vertices (central mesiodistal strip so the
+            // line goes straight from where the palatal/lingual color ends to the farthest
+            // vestibular point of the tooth).
+            let mut half_span_md = 0.0f64;
+            for &vi in vis {
+                let d_md = (mesh.positions[vi] - m_contact).dot(t_md).abs();
+                if d_md > half_span_md {
+                    half_span_md = d_md;
+                }
+            }
+            let strip_half_w = (half_span_md * 0.45).max(1.5);
+
+            let mut bl_pairs: Vec<(f64, DVec3)> = vis
                 .iter()
-                .map(|&(_, vi)| {
+                .filter_map(|&vi| {
                     let p = mesh.positions[vi];
-                    ((p - centroid).dot(outward), p)
+                    if (p - m_contact).dot(t_md).abs() <= strip_half_w {
+                        Some(((p - m_contact).dot(outward), p))
+                    } else {
+                        None
+                    }
                 })
                 .collect();
+            // Fallback to all colored vertices if the central strip is somehow sparse
+            if bl_pairs.len() < 12 {
+                bl_pairs = vis
+                    .iter()
+                    .map(|&vi| {
+                        let p = mesh.positions[vi];
+                        ((p - m_contact).dot(outward), p)
+                    })
+                    .collect();
+            }
             bl_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let bl_end_n = (bl_pairs.len() / 10).max(1);
-            let p_l_raw: DVec3 =
-                bl_pairs[..bl_end_n].iter().map(|(_, p)| *p).sum::<DVec3>() / (bl_end_n as f64);
-            let p_b_raw: DVec3 = bl_pairs[bl_pairs.len() - bl_end_n..]
+
+            // Use extreme 5% along outward axis -> reaches the exact palatal/lingual & vestibular color ends
+            let bl_end_n = (bl_pairs.len() * 5 / 100).max(1);
+            let p_l_proj: f64 = bl_pairs[..bl_end_n]
                 .iter()
-                .map(|(_, p)| *p)
-                .sum::<DVec3>()
+                .map(|(proj, _)| *proj)
+                .sum::<f64>()
+                / (bl_end_n as f64);
+            let p_b_proj: f64 = bl_pairs[bl_pairs.len() - bl_end_n..]
+                .iter()
+                .map(|(proj, _)| *proj)
+                .sum::<f64>()
                 / (bl_end_n as f64);
 
-            let p_l = p_l_raw + n_occ * (h_contact - (p_l_raw - arch_center).dot(n_occ));
-            let p_b = p_b_raw + n_occ * (h_contact - (p_b_raw - arch_center).dot(n_occ));
+            // Straight line strictly perpendicular to M-D chord through M at height h_contact
+            let p_l = m_contact + outward * p_l_proj;
+            let p_b = m_contact + outward * p_b_proj;
             let m_bl = 0.5 * (p_b + p_l);
 
-            // Crown center = exact midpoint/intersection combining both M-D and V-P/V-L bisectors
-            // (in the leveled plane at height h_contact)
+            // Crown center = midpoint combining M-D contact chord and full V-P/V-L chord
             let axis_center = 0.5 * (m_contact + m_bl);
 
             let mut lab_n_sum = DVec3::ZERO;
@@ -375,8 +402,18 @@ impl AlignmentSimulation {
                     lab_n_sum += vn;
                 }
             }
+            // Keep the labial normal mostly horizontal so molar buccal cusp slopes don't push
+            // the estimated root apex buccally outside the alveolar ridge
             let n_lab = if lab_n_sum.length_squared() > 1e-6 {
-                lab_n_sum.normalize()
+                let raw = lab_n_sum.normalize();
+                let mut horiz = raw - n_occ * raw.dot(n_occ);
+                if horiz.length_squared() > 0.1 {
+                    horiz = horiz.normalize();
+                    let vertical_component = raw.dot(n_occ).clamp(-0.22, 0.22);
+                    (horiz + n_occ * vertical_component).normalize()
+                } else {
+                    outward
+                }
             } else {
                 outward
             };
@@ -386,10 +423,10 @@ impl AlignmentSimulation {
             if v_perp.dot(n_occ) < 0.0 {
                 v_perp = -v_perp;
             }
-            let e_vert = if v_perp.length_squared() > 0.5 && v_perp.dot(n_occ) > 0.72 {
+            let e_vert = if v_perp.length_squared() > 0.5 && v_perp.dot(n_occ) > 0.78 {
                 v_perp
             } else if v_perp.length_squared() > 0.5 && v_perp.dot(n_occ) > 0.45 {
-                (v_perp * 0.5 + n_occ * 0.5).normalize()
+                (v_perp * 0.4 + n_occ * 0.6).normalize()
             } else {
                 n_occ
             };
