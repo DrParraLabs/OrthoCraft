@@ -289,8 +289,12 @@ impl AlignmentSimulation {
                 / (band_n as f64);
 
             let raw_vert = (occ_peak - ging_base).normalize_or_zero();
-            let e_vert = if raw_vert.length_squared() > 0.5 && raw_vert.dot(n_occ) > 0.55 {
+            // Reject extreme tilted axes (e.g. clipped terminal molars or mucosal bleed)
+            let e_vert = if raw_vert.length_squared() > 0.5 && raw_vert.dot(n_occ) > 0.82 {
                 raw_vert
+            } else if raw_vert.length_squared() > 0.5 && raw_vert.dot(n_occ) > 0.55 {
+                // Blend softly toward occlusal normal so visual axis stays anatomically grounded
+                (raw_vert * 0.4 + n_occ * 0.6).normalize()
             } else {
                 n_occ
             };
@@ -339,9 +343,18 @@ impl AlignmentSimulation {
                 let lam2 = (0.5 * (trace - det_term)).max(1e-9);
                 let ratio = lam1 / lam2;
 
-                let mut md_dir = if ratio >= 1.35 {
+                // Only trust PCA mesiodistal axis on clearly elongated anterior crowns (incisors/canines)
+                // when it agrees within ~35° of the arch tangent. On premolars/molars, buccolingual
+                // width often exceeds mesiodistal width, so PCA would pick the 90°-rotated axis!
+                let is_anterior = matches!(fdi % 10, 1..=3);
+                let mut md_dir = if is_anterior && ratio >= 1.35 {
                     let ang = 0.5 * (2.0 * sxy).atan2(sxx - syy);
-                    (u_loc * ang.cos() + v_loc * ang.sin()).normalize()
+                    let pca_dir = (u_loc * ang.cos() + v_loc * ang.sin()).normalize();
+                    if pca_dir.dot(tan_hint).abs() >= 35.0_f64.to_radians().cos() {
+                        pca_dir
+                    } else {
+                        tan_hint
+                    }
                 } else {
                     tan_hint
                 };
@@ -423,18 +436,25 @@ impl AlignmentSimulation {
 
         let mut target_s_from_mid: HashMap<u8, f64> = HashMap::new();
         let mut cursor_r = 0.0;
+        let mut last_center_r = 0.0;
         for &fdi in &right_present {
             let w = locals[&fdi].width_mm;
-            target_s_from_mid.insert(fdi, -(cursor_r + 0.5 * w));
+            let c_pos = cursor_r + 0.5 * w;
+            target_s_from_mid.insert(fdi, -c_pos);
+            last_center_r = c_pos;
             cursor_r += w + contact_gap;
         }
         let mut cursor_l = 0.0;
+        let mut last_center_l = 0.0;
         for &fdi in &left_present {
             let w = locals[&fdi].width_mm;
-            target_s_from_mid.insert(fdi, cursor_l + 0.5 * w);
+            let c_pos = cursor_l + 0.5 * w;
+            target_s_from_mid.insert(fdi, c_pos);
+            last_center_l = c_pos;
             cursor_l += w + contact_gap;
         }
-        let req_half_len = cursor_r.max(cursor_l).max(10.0);
+        // Arc length from midline to the CENTER of the terminal molar (not its distal surface!)
+        let req_half_len = last_center_r.max(last_center_l).max(10.0);
         let required_arch_length_mm = cursor_r + cursor_l;
 
         // Helper: measure half-arch length for a given (half_w, depth)
@@ -485,8 +505,8 @@ impl AlignmentSimulation {
         let final_half_len = eval_half_arch_len(final_hw, final_depth);
         let arch_expansion_mm = ((final_half_len - initial_half_len) * 2.0).max(0.0);
 
-        // Build dense signed arc-length curve centered at u = 0 (midline, s = 0)
-        // Anchor posterior heel at ap_min so expansion opens anteriorly & transversely naturally
+        // Anchor anterior apex near ap_max (keeping incisors grounded in alveolar bone)
+        // and expand gently posteriorly/transversely instead of pushing incisors 5+ mm forward!
         let half_samples = 80usize;
         let total_samples = half_samples * 2;
         let mut curve_2d = Vec::with_capacity(total_samples + 1);
@@ -495,7 +515,7 @@ impl AlignmentSimulation {
         for i in 0..=total_samples {
             let u = -1.0 + 2.0 * (i as f64) / (total_samples as f64);
             let lr = lr_mid + u * final_hw;
-            let ap = ap_min + final_depth * (1.0 - u.abs().powf(exp));
+            let ap = ap_max - final_depth * u.abs().powf(exp);
             curve_2d.push((lr, ap));
         }
         // Accumulate arc-length from center index (half_samples) outward to + and -
@@ -556,10 +576,10 @@ impl AlignmentSimulation {
             let target_translation = target_pivot - loc.pivot;
             let _ = target_pos;
 
-            // Step A: Vertical axis uprighting (e_vert -> n_occ), clamped gently to max 20 deg
+            // Step A: Vertical axis uprighting (e_vert -> n_occ), clamped conservatively to max 12 deg
             let dot_v = loc.e_vert.dot(n_occ).clamp(-1.0, 1.0);
             let raw_up_ang = dot_v.acos();
-            let clamped_up_ang = raw_up_ang.min(20.0_f64.to_radians());
+            let clamped_up_ang = raw_up_ang.min(12.0_f64.to_radians());
             let q_upright = if raw_up_ang > 1e-4 {
                 let axis = loc.e_vert.cross(n_occ).normalize_or_zero();
                 if axis.length_squared() > 0.5 {
@@ -571,17 +591,23 @@ impl AlignmentSimulation {
                 DQuat::IDENTITY
             };
 
-            // Step B: Axial derotation around n_occ to align mesiodistal axis with curve tangent
+            // Step B: Axial derotation around n_occ (25 deg max anterior, 15 deg max posterior)
             let md_after_up = q_upright * loc.e_md;
             let mut md_proj = md_after_up - n_occ * md_after_up.dot(n_occ);
             let t_md = (e_lr * tan_lr + e_ap * tan_ap).normalize();
+            let max_rot_deg = if matches!(loc.fdi % 10, 1..=3) {
+                25.0_f64
+            } else {
+                15.0_f64
+            };
 
             let (q_axial, axial_deg) = if md_proj.length_squared() > 1e-6 {
                 md_proj = md_proj.normalize();
                 let sin_a = md_proj.cross(t_md).dot(n_occ);
                 let cos_a = md_proj.dot(t_md);
                 let raw_ang = sin_a.atan2(cos_a);
-                let clamped_ang = raw_ang.clamp(-45.0_f64.to_radians(), 45.0_f64.to_radians());
+                let clamped_ang =
+                    raw_ang.clamp(-max_rot_deg.to_radians(), max_rot_deg.to_radians());
                 (
                     DQuat::from_axis_angle(n_occ, clamped_ang),
                     clamped_ang.to_degrees().abs(),
