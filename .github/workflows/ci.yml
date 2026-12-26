@@ -10,10 +10,29 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy & Tests (macOS)
-    runs-on: macos-latest
+    name: Format, Clippy & Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Install Linux desktop & keyring build dependencies
+        if: runner.os == 'Linux'
+        # Note: headless Linux runners do not run a GNOME Keyring / KWallet Secret Service daemon.
+        # Unit tests in orthocraft-vault exercise header wrapping/unwrapping via
+        # `create_header_only` / `unwrap_header_only` so CI does not depend on a live OS keychain.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libdbus-1-dev \
+            libgtk-3-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libssl-dev
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master
