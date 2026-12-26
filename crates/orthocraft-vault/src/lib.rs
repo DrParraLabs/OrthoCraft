@@ -6,6 +6,7 @@
 //! Stores patients, clinical visits (Inicial / Control / Final), 3D/2D analysis snapshots,
 //! and non-destructive clinical photography edits (8 standard orthodontic views).
 
+pub mod bundle;
 pub mod crypto;
 
 use std::collections::HashMap;
@@ -15,6 +16,9 @@ use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub use bundle::{
+    export_vault_bundle, import_vault_bundle, resolve_vault_path, to_vault_relative_path,
+};
 pub use crypto::{VaultCrypto, is_encrypted_bytes, sha256_hex_prefix};
 
 /// Stores raw clinical media bytes encrypted with `XChaCha20-Poly1305` inside
@@ -349,6 +353,12 @@ impl PatientVault {
         self.crypto.as_ref()
     }
 
+    /// Flushes any pending SQLite WAL frames into `vault.db` before exporting a backup bundle.
+    pub fn checkpoint(&self) -> Result<(), VaultError> {
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+
     /// Transparently re-encrypts any legacy plaintext rows in `patients` and `visits` once unlocked.
     fn migrate_plaintext_rows(&self) -> Result<(), VaultError> {
         let Some(ref crypto) = self.crypto else {
@@ -665,5 +675,100 @@ mod tests {
         assert!(VaultCrypto::unwrap_header_only(&dir, "OC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF").is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relative_and_legacy_vault_paths_resolve_cross_platform() {
+        let root = PathBuf::from("/tmp/orthocraft_root");
+        let abs = root
+            .join("patients")
+            .join("patient_7")
+            .join("photos")
+            .join("deadbeef.enc");
+        let rel = to_vault_relative_path(&root, &abs);
+        assert_eq!(rel, "patients/patient_7/photos/deadbeef.enc");
+
+        // Resolve POSIX relative path
+        assert_eq!(resolve_vault_path(&root, &rel), abs);
+
+        // Legacy macOS absolute path from another user resolves cleanly into new root
+        let mac_legacy = "/Users/otro_doctor/Library/Application Support/OrthoCraft/patients/patient_7/photos/deadbeef.enc";
+        assert_eq!(resolve_vault_path(&root, mac_legacy), abs);
+
+        // Legacy Windows absolute path resolves cleanly into new root
+        let win_legacy =
+            r"C:\Users\clinica\AppData\Local\OrthoCraft\patients\patient_7\photos\deadbeef.enc";
+        assert_eq!(resolve_vault_path(&root, win_legacy), abs);
+    }
+
+    #[test]
+    fn export_and_import_orthovault_bundle_roundtrips_with_recovery_key() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let src_root = std::env::temp_dir().join(format!("orthocraft_export_src_{unique}"));
+        let dst_root = std::env::temp_dir().join(format!("orthocraft_export_dst_{unique}"));
+        let bundle_path =
+            std::env::temp_dir().join(format!("orthocraft_backup_{unique}.orthovault"));
+
+        // Machine A: create encrypted vault + patient + encrypted media + visit with relative path
+        let (crypto_a, recovery_key) = VaultCrypto::create_header_only(&src_root).unwrap();
+        let vault_a =
+            PatientVault::open_encrypted_file(&src_root.join("vault.db"), crypto_a.clone())
+                .unwrap();
+        let pid = vault_a
+            .create_patient("Paciente Portable", Some(24), "Clase II")
+            .unwrap();
+        let enc_photo = store_patient_media_bytes_encrypted(
+            &src_root,
+            &crypto_a,
+            pid,
+            "photos",
+            b"fake-jpg-bytes",
+        )
+        .unwrap();
+        let rel_photo = to_vault_relative_path(&src_root, &enc_photo);
+        let mut snap = VisitSnapshot::default();
+        snap.photos.insert(
+            PhotoSlot::ExtraoralFrontalRest,
+            PhotoEditRecord {
+                path: rel_photo.clone(),
+                ..Default::default()
+            },
+        );
+        let vid = vault_a
+            .create_visit(pid, "Inicial", "2026-12-26", &snap)
+            .unwrap();
+        vault_a.checkpoint().unwrap();
+        drop(vault_a);
+
+        // Export to single .orthovault file
+        let exported = export_vault_bundle(&src_root, &bundle_path).unwrap();
+        assert_eq!(exported, 3); // vault.header.json, vault.db, 1 encrypted photo
+
+        // Machine B: import into brand-new directory and unlock with Recovery Key
+        let imported = import_vault_bundle(&bundle_path, &dst_root).unwrap();
+        assert_eq!(imported, 3);
+
+        let crypto_b = VaultCrypto::unwrap_header_only(&dst_root, &recovery_key).unwrap();
+        let vault_b =
+            PatientVault::open_encrypted_file(&dst_root.join("vault.db"), crypto_b.clone())
+                .unwrap();
+        let patients = vault_b.list_patients().unwrap();
+        assert_eq!(patients.len(), 1);
+        assert_eq!(patients[0].code_or_name, "Paciente Portable");
+
+        let loaded_snap = vault_b.load_visit_snapshot(vid).unwrap();
+        let stored_path = &loaded_snap.photos[&PhotoSlot::ExtraoralFrontalRest].path;
+        assert_eq!(stored_path, &rel_photo);
+        let resolved = resolve_vault_path(&dst_root, stored_path);
+        let plain =
+            read_patient_media_bytes(&resolved, Some(&crypto_b), Some(pid), "photos").unwrap();
+        assert_eq!(plain, b"fake-jpg-bytes");
+
+        let _ = std::fs::remove_dir_all(&src_root);
+        let _ = std::fs::remove_dir_all(&dst_root);
+        let _ = std::fs::remove_file(&bundle_path);
     }
 }

@@ -8,7 +8,8 @@ use orthocraft_ceph::{CephCalibration, landmark_from_code};
 use orthocraft_core::ArchKind;
 use orthocraft_vault::{
     PatientVault, VaultCrypto, VaultError, VisitSnapshot, delete_patient_media,
-    read_patient_media_bytes, store_patient_media, store_patient_media_bytes_encrypted,
+    export_vault_bundle, import_vault_bundle, read_patient_media_bytes, resolve_vault_path,
+    store_patient_media, store_patient_media_bytes_encrypted, to_vault_relative_path,
 };
 
 use crate::photos_ui::read_image_bytes_supporting_heic;
@@ -90,6 +91,56 @@ impl AppState {
             self.visits_cache.clear();
         }
         self.refresh_patients_list();
+    }
+
+    pub fn export_vault_to_file(&mut self, dest: &Path) {
+        if let Some(ref vault) = self.vault {
+            let _ = vault.checkpoint();
+        }
+        let root = Self::vault_root_dir();
+        match export_vault_bundle(&root, dest) {
+            Ok(n) => {
+                self.status_message = Some(format!(
+                    "Vault cifrada exportada ({n} archivos) en {}.",
+                    dest.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("archivo")
+                ));
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Error exportando vault: {e}"));
+            }
+        }
+    }
+
+    pub fn import_vault_from_file(&mut self, src: &Path) {
+        // Close active SQLite connection & clear in-memory patient selection before replacing files
+        self.vault = None;
+        self.active_patient_id = None;
+        self.active_visit_id = None;
+        self.loaded_visit_id = None;
+        self.patients_cache.clear();
+        self.visits_cache.clear();
+        self.vault_recovery_key_created = None;
+
+        let root = Self::vault_root_dir();
+        match import_vault_bundle(src, &root) {
+            Ok(n) => {
+                self.ensure_vault_open();
+                if self.vault_needs_recovery_key {
+                    self.status_message = Some(format!(
+                        "Vault importada ({n} archivos). Ingresa tu Clave de Recuperación para desbloquearla."
+                    ));
+                } else {
+                    self.status_message = Some(format!(
+                        "Vault cifrada importada y desbloqueada ({n} archivos)."
+                    ));
+                }
+            }
+            Err(e) => {
+                self.status_message = Some(format!("Error importando vault: {e}"));
+            }
+        }
     }
 
     /// When a patient is active, ensures any newly imported STL, lateral cephalogram, or
@@ -260,13 +311,28 @@ impl AppState {
     }
 
     pub fn build_visit_snapshot(&self) -> VisitSnapshot {
+        let root = Self::vault_root_dir();
         let mut ceph_landmarks = HashMap::new();
         for (id, pt) in &self.ceph_ui.points {
             ceph_landmarks.insert(id.info().code.to_string(), *pt);
         }
+        let mut photos = self.photos_ui.export_records();
+        for edit in photos.values_mut() {
+            if !edit.path.is_empty() {
+                edit.path = to_vault_relative_path(&root, Path::new(&edit.path));
+            }
+        }
         VisitSnapshot {
-            upper_stl_path: self.upper.as_ref().and_then(|a| a.source_path.clone()),
-            lower_stl_path: self.lower.as_ref().and_then(|a| a.source_path.clone()),
+            upper_stl_path: self
+                .upper
+                .as_ref()
+                .and_then(|a| a.source_path.as_deref())
+                .map(|p| to_vault_relative_path(&root, Path::new(p))),
+            lower_stl_path: self
+                .lower
+                .as_ref()
+                .and_then(|a| a.source_path.as_deref())
+                .map(|p| to_vault_relative_path(&root, Path::new(p))),
             upper_intercanine_mm: self.transverse.upper_intercanine_mm,
             lower_intercanine_mm: self.transverse.lower_intercanine_mm,
             upper_intermolar_mm: self.transverse.upper_intermolar_mm,
@@ -279,23 +345,30 @@ impl AppState {
             bolton_l6: self.bolton.lower_anterior_6_mm,
             bolton_u12: self.bolton.upper_overall_12_mm,
             bolton_l12: self.bolton.lower_overall_12_mm,
-            ceph_image_path: self.ceph_ui.image_path.clone(),
+            ceph_image_path: self
+                .ceph_ui
+                .image_path
+                .as_deref()
+                .map(|p| to_vault_relative_path(&root, Path::new(p))),
             ceph_pixels_per_mm: self.ceph_ui.calibration.map(|c| c.pixels_per_mm),
             ceph_landmarks,
-            photos: self.photos_ui.export_records(),
+            photos,
         }
     }
 
     pub fn restore_visit_snapshot(&mut self, ctx: &eframe::egui::Context, snap: VisitSnapshot) {
-        if let Some(ref p) = snap.upper_stl_path
-            && Path::new(p).exists()
-        {
-            self.load_arch_from_path(ArchKind::Upper, Path::new(p));
+        let root = Self::vault_root_dir();
+        if let Some(ref p) = snap.upper_stl_path {
+            let resolved = resolve_vault_path(&root, p);
+            if resolved.exists() {
+                self.load_arch_from_path(ArchKind::Upper, &resolved);
+            }
         }
-        if let Some(ref p) = snap.lower_stl_path
-            && Path::new(p).exists()
-        {
-            self.load_arch_from_path(ArchKind::Lower, Path::new(p));
+        if let Some(ref p) = snap.lower_stl_path {
+            let resolved = resolve_vault_path(&root, p);
+            if resolved.exists() {
+                self.load_arch_from_path(ArchKind::Lower, &resolved);
+            }
         }
 
         self.transverse.upper_intercanine_mm = snap.upper_intercanine_mm;
@@ -312,19 +385,23 @@ impl AppState {
         self.bolton.lower_overall_12_mm = snap.bolton_l12;
 
         let crypto = self.vault.as_ref().and_then(|v| v.crypto()).cloned();
-        if let Some(ref p) = snap.ceph_image_path
-            && Path::new(p).exists()
-            && let Ok(bytes) = read_patient_media_bytes(
-                Path::new(p),
-                crypto.as_ref(),
-                self.active_patient_id,
-                "ceph",
-            )
-        {
-            if Path::new(p).extension().and_then(|e| e.to_str()) == Some("enc") {
-                self.ceph_ui.load_image_from_bytes(ctx, p, bytes);
-            } else {
-                self.ceph_ui.load_image_from_path(ctx, Path::new(p));
+        if let Some(ref p) = snap.ceph_image_path {
+            let resolved = resolve_vault_path(&root, p);
+            if resolved.exists()
+                && let Ok(bytes) = read_patient_media_bytes(
+                    &resolved,
+                    crypto.as_ref(),
+                    self.active_patient_id,
+                    "ceph",
+                )
+            {
+                let resolved_str = resolved.display().to_string();
+                if resolved.extension().and_then(|e| e.to_str()) == Some("enc") {
+                    self.ceph_ui
+                        .load_image_from_bytes(ctx, &resolved_str, bytes);
+                } else {
+                    self.ceph_ui.load_image_from_path(ctx, &resolved);
+                }
             }
         }
         self.ceph_ui.calibration = snap.ceph_pixels_per_mm.map(|px| CephCalibration {
@@ -339,12 +416,13 @@ impl AppState {
         }
 
         self.photos_ui.photos.clear();
-        for (slot, edit) in snap.photos {
-            let p = Path::new(&edit.path);
-            if p.exists() {
-                if p.extension().and_then(|e| e.to_str()) == Some("enc") {
+        for (slot, mut edit) in snap.photos {
+            let resolved = resolve_vault_path(&root, &edit.path);
+            if resolved.exists() {
+                edit.path = resolved.display().to_string();
+                if resolved.extension().and_then(|e| e.to_str()) == Some("enc") {
                     if let Ok(bytes) = read_patient_media_bytes(
-                        p,
+                        &resolved,
                         crypto.as_ref(),
                         self.active_patient_id,
                         "photos",
@@ -359,7 +437,7 @@ impl AppState {
                     }
                 } else {
                     self.photos_ui
-                        .load_photo_into_slot(ctx, slot, p, Some(edit.clone()));
+                        .load_photo_into_slot(ctx, slot, &resolved, Some(edit.clone()));
                 }
             }
         }

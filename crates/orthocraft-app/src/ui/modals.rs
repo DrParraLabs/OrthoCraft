@@ -19,13 +19,15 @@ impl OrthoCraftApp {
             .default_size(Vec2::new(740.0, 450.0))
             .min_size(Vec2::new(680.0, 380.0))
             .show(ctx, |ui| {
+                let mut export_bundle_dest: Option<std::path::PathBuf> = None;
+                let mut import_bundle_src: Option<std::path::PathBuf> = None;
                 ui.horizontal(|ui| {
                     if let Some(ref vault) = self.state.vault
                         && let Some(c) = vault.crypto()
                     {
                         ui.label(
                             RichText::new(format!(
-                                "Cifrado local activo (XChaCha20-Poly1305 · Keychain · ID {})",
+                                "Cifrado local activo (XChaCha20-Poly1305 · ID {})",
                                 c.fingerprint()
                             ))
                             .size(11.0)
@@ -33,7 +35,7 @@ impl OrthoCraftApp {
                         );
                     } else if self.state.vault_needs_recovery_key {
                         ui.label(
-                            RichText::new("Vault cifrado bloqueado — ingresa tu Clave de Recuperación")
+                            RichText::new("Vault cifrada bloqueada — ingresa tu Clave de Recuperación")
                                 .size(11.0)
                                 .color(ACCENT_AMBER),
                         );
@@ -46,7 +48,39 @@ impl OrthoCraftApp {
                             .color(TEXT_MUTED),
                         );
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .small_button("Importar…")
+                            .on_hover_text("Importa una copia cifrada .orthovault desde otro equipo")
+                            .clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("OrthoCraft Vault", &["orthovault"])
+                                .pick_file()
+                        {
+                            import_bundle_src = Some(path);
+                        }
+                        if self.state.vault.is_some()
+                            && ui
+                                .small_button("Exportar (.orthovault)")
+                                .on_hover_text(
+                                    "Exporta tu vault cifrada en un solo archivo portable (macOS / Windows / Linux)",
+                                )
+                                .clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("OrthoCraft-Backup.orthovault")
+                                .add_filter("OrthoCraft Vault", &["orthovault"])
+                                .save_file()
+                        {
+                            export_bundle_dest = Some(path);
+                        }
+                    });
                 });
+                if let Some(dest) = export_bundle_dest {
+                    self.state.export_vault_to_file(&dest);
+                }
+                if let Some(src) = import_bundle_src {
+                    self.state.import_vault_from_file(&src);
+                }
 
                 if let Some(rk) = self.state.vault_recovery_key_created.clone() {
                     ui.add_space(4.0);
