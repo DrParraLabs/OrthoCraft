@@ -107,11 +107,12 @@ pub enum VaultError {
     Io(#[from] std::io::Error),
 }
 
-/// Standard 8-view clinical orthodontic photography slots.
+/// Standard 9-view clinical orthodontic photography slots (4 extraoral + 5 intraoral cross).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PhotoSlot {
     ExtraoralFrontalRest,
     ExtraoralFrontalSmile,
+    ExtraoralProfile34,
     ExtraoralProfile,
     IntraoralFrontal,
     IntraoralRightLateral,
@@ -120,10 +121,11 @@ pub enum PhotoSlot {
     IntraoralLowerOcclusal,
 }
 
-pub const ALL_PHOTO_SLOTS: [PhotoSlot; 8] = [
+pub const ALL_PHOTO_SLOTS: [PhotoSlot; 9] = [
     PhotoSlot::ExtraoralFrontalRest,
     PhotoSlot::ExtraoralFrontalSmile,
     PhotoSlot::ExtraoralProfile,
+    PhotoSlot::ExtraoralProfile34,
     PhotoSlot::IntraoralFrontal,
     PhotoSlot::IntraoralRightLateral,
     PhotoSlot::IntraoralLeftLateral,
@@ -136,6 +138,7 @@ impl PhotoSlot {
         match self {
             Self::ExtraoralFrontalRest => "Extraoral Frontal (Reposo)",
             Self::ExtraoralFrontalSmile => "Extraoral Frontal (Sonrisa)",
+            Self::ExtraoralProfile34 => "Extraoral Perfil 3/4",
             Self::ExtraoralProfile => "Extraoral Perfil",
             Self::IntraoralFrontal => "Intraoral Frontal",
             Self::IntraoralRightLateral => "Intraoral Lateral Der.",
@@ -148,7 +151,10 @@ impl PhotoSlot {
     pub fn is_extraoral(self) -> bool {
         matches!(
             self,
-            Self::ExtraoralFrontalRest | Self::ExtraoralFrontalSmile | Self::ExtraoralProfile
+            Self::ExtraoralFrontalRest
+                | Self::ExtraoralFrontalSmile
+                | Self::ExtraoralProfile34
+                | Self::ExtraoralProfile
         )
     }
 }

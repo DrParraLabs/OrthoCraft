@@ -16,8 +16,8 @@ icon = ["../../assets/icons/icon.icns", "../../assets/icons/icon.ico", "../../as
 short_description = "Local-first digital orthodontics desktop application"
 
 [features]
-default = []
-# Experimental AI clinical photo folder classifier & auto-cropper (YuNet + CLIP ViT-B/32)
+default = ["photo-ai"]
+# AI clinical photo folder classifier & auto-cropper (YuNet + CLIP ViT-B/32); disable with --no-default-features
 photo-ai = ["dep:ort"]
 
 [dependencies]

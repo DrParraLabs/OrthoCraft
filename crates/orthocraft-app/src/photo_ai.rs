@@ -298,7 +298,9 @@ fn prototype_for_slot(slot: PhotoSlot) -> &'static [f32; 512] {
     match slot {
         PhotoSlot::ExtraoralFrontalRest => &clip_prototypes::EXTRAORAL_FRONTAL_REST,
         PhotoSlot::ExtraoralFrontalSmile => &clip_prototypes::EXTRAORAL_FRONTAL_SMILE,
-        PhotoSlot::ExtraoralProfile => &clip_prototypes::EXTRAORAL_PROFILE,
+        PhotoSlot::ExtraoralProfile34 | PhotoSlot::ExtraoralProfile => {
+            &clip_prototypes::EXTRAORAL_PROFILE
+        }
         PhotoSlot::IntraoralFrontal => &clip_prototypes::INTRAORAL_FRONTAL,
         PhotoSlot::IntraoralRightLateral => &clip_prototypes::INTRAORAL_RIGHT_LATERAL,
         PhotoSlot::IntraoralLeftLateral => &clip_prototypes::INTRAORAL_LEFT_LATERAL,
@@ -423,6 +425,12 @@ fn filename_slot_boost(path: &Path, slot: PhotoSlot) -> f32 {
     let hit = match slot {
         PhotoSlot::ExtraoralFrontalRest => name.contains("reposo") || name.contains("rest"),
         PhotoSlot::ExtraoralFrontalSmile => name.contains("sonrisa") || name.contains("smile"),
+        PhotoSlot::ExtraoralProfile34 => {
+            name.contains("3_4")
+                || name.contains("3-4")
+                || name.contains("34")
+                || name.contains("oblic")
+        }
         PhotoSlot::ExtraoralProfile => name.contains("perfil") || name.contains("profile"),
         PhotoSlot::IntraoralFrontal => {
             name.contains("intra") && (name.contains("front") || name.contains("frente"))
@@ -550,7 +558,7 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
         dims: (u32, u32),
         face: Option<DetectedFace>,
         intra_crop: Option<[f32; 4]>,
-        scores: [f32; 8],
+        scores: [f32; 9],
     }
 
     let mut candidates = Vec::new();
@@ -572,7 +580,7 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
             None => None,
         };
 
-        let mut scores = [0.0_f32; 8];
+        let mut scores = [0.0_f32; 9];
         let is_portrait = dims.1 > dims.0;
         let has_face = face.is_some();
         let smile_score = face
@@ -663,7 +671,7 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
     }
 
     // Optimal 1-to-1 greedy assignment across all (candidate, slot) pairs sorted by score descending
-    let mut pairs: Vec<(f32, usize, usize)> = Vec::with_capacity(candidates.len() * 8);
+    let mut pairs: Vec<(f32, usize, usize)> = Vec::with_capacity(candidates.len() * 9);
     for (ci, c) in candidates.iter().enumerate() {
         for (si, &sc) in c.scores.iter().enumerate() {
             pairs.push((sc, ci, si));
@@ -672,7 +680,7 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
     pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
 
     let mut used_cand = vec![false; candidates.len()];
-    let mut used_slot = [false; 8];
+    let mut used_slot = [false; 9];
     let mut assignments = Vec::new();
 
     let build_edit = |cand: &Candidate, slot: PhotoSlot| -> PhotoEditRecord {
@@ -682,7 +690,10 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
         };
         if slot.is_extraoral() {
             if let Some(ref f) = cand.face {
-                if slot != PhotoSlot::ExtraoralProfile {
+                if !matches!(
+                    slot,
+                    PhotoSlot::ExtraoralProfile | PhotoSlot::ExtraoralProfile34
+                ) {
                     edit.fine_angle_deg =
                         f.interpupillary_level_deg(cand.dims.0 as f32, cand.dims.1 as f32);
                 }
@@ -690,6 +701,17 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
                     Some(f.clinical_portrait_crop(cand.dims.0 as f32, cand.dims.1 as f32));
             }
         } else {
+            // Apply clinical mirror/rotation protocol for intraorals (original file stays intact)
+            match slot {
+                PhotoSlot::IntraoralRightLateral | PhotoSlot::IntraoralLeftLateral => {
+                    edit.flip_horizontal = true;
+                }
+                PhotoSlot::IntraoralUpperOcclusal | PhotoSlot::IntraoralLowerOcclusal => {
+                    edit.rotate_90_steps = 2;
+                    edit.flip_horizontal = true;
+                }
+                _ => {}
+            }
             edit.crop_rect = cand.intra_crop;
         }
         edit

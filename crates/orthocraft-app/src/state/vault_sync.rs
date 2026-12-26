@@ -109,7 +109,8 @@ impl AppState {
         }
 
         // Periodically auto-save cephalometry landmarks/calibration, photo edits, and 3D metrics
-        // whenever they change for an active patient (~every 800 ms, zero disk writes in Quick Analysis).
+        // ONLY when a visit is explicitly loaded/active (or when creating the very first visit
+        // for a brand-new patient with data). Never overwrite an unloaded visit!
         if self.last_autosave_check.elapsed() >= Duration::from_millis(800) {
             self.last_autosave_check = Instant::now();
             let snap = self.build_visit_snapshot();
@@ -125,7 +126,9 @@ impl AppState {
                         || snap.ceph_image_path.is_some()
                         || !snap.ceph_landmarks.is_empty()
                         || !snap.photos.is_empty();
-                    if has_any_data {
+                    let safe_to_persist = self.active_visit_id.is_some()
+                        || (has_any_data && self.visits_cache.is_empty());
+                    if safe_to_persist {
                         self.ensure_vault_open();
                         self.persist_active_patient_snapshot(pid, &snap);
                         self.last_saved_snapshot_hash = Some(sig);
@@ -141,11 +144,13 @@ impl AppState {
                 let _ = vault.save_visit_snapshot(vid, snap);
             }
         } else if let Some(ref vault) = self.vault {
-            if let Some(latest) = self.visits_cache.first() {
-                let vid = latest.id;
-                let _ = vault.save_visit_snapshot(vid, snap);
-                self.active_visit_id = Some(vid);
-            } else if let Ok(vid) = vault.create_visit(pid, "Inicial", "2026-12-26", snap) {
+            // Never overwrite an unloaded existing visit! Only create a new visit.
+            let label = if self.visits_cache.is_empty() {
+                "Inicial".to_string()
+            } else {
+                format!("Visita {}", self.visits_cache.len() + 1)
+            };
+            if let Ok(vid) = vault.create_visit(pid, &label, "2026-12-26", snap) {
                 self.active_visit_id = Some(vid);
                 self.refresh_patients_list();
             }

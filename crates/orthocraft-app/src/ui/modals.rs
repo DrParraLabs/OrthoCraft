@@ -104,8 +104,15 @@ impl OrthoCraftApp {
                         if self.state.active_patient_id.is_some() {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("Trabajar con paciente →").clicked() {
-                                    self.state.show_welcome = false;
-                                    close_window = true;
+                                    // Automatically load the patient's latest visit if none is loaded yet!
+                                    if self.state.active_visit_id.is_none()
+                                        && let Some(latest) = self.state.visits_cache.first()
+                                    {
+                                        load_visit_id = Some(latest.id);
+                                    } else {
+                                        self.state.show_welcome = false;
+                                        close_window = true;
+                                    }
                                 }
                             });
                         }
