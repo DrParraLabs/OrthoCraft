@@ -19,7 +19,7 @@ use thiserror::Error;
 pub use bundle::{
     export_vault_bundle, import_vault_bundle, resolve_vault_path, to_vault_relative_path,
 };
-pub use crypto::{VaultCrypto, is_encrypted_bytes, sha256_hex_prefix};
+pub use crypto::{CompatRead, VaultCrypto, is_encrypted_bytes, sha256_hex_prefix};
 
 /// Stores raw clinical media bytes encrypted with `XChaCha20-Poly1305` inside
 /// `<vault_root>/patients/patient_<id>/<subdir>/<sha256_prefix>.enc`.
@@ -46,7 +46,8 @@ pub fn store_patient_media_bytes_encrypted(
 }
 
 /// Reads a clinical media file into RAM, transparently decrypting `OCENC001` `.enc` blobs
-/// if `crypto` is provided, or returning raw bytes for legacy unencrypted files.
+/// if `crypto` is provided, or returning raw bytes for legacy unencrypted files (recording a
+/// warning when an encrypted vault reads an unencrypted legacy file).
 pub fn read_patient_media_bytes(
     path: &Path,
     crypto: Option<&VaultCrypto>,
@@ -62,6 +63,9 @@ pub fn read_patient_media_bytes(
         };
         c.decrypt_bytes(&data, aad.as_bytes())
     } else {
+        if let Some(c) = crypto {
+            c.record_legacy_plaintext_warning(&format!("media:{subdir}"));
+        }
         Ok(data)
     }
 }
@@ -774,5 +778,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&src_root);
         let _ = std::fs::remove_dir_all(&dst_root);
         let _ = std::fs::remove_file(&bundle_path);
+    }
+
+    #[test]
+    fn legacy_plaintext_triggers_warning_and_migrates_to_ciphertext_on_save() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("orthocraft_legacy_mig_{unique}"));
+        let db_path = dir.join("vault.db");
+
+        // 1. Create a pre-encryption plaintext vault
+        let legacy_vault = PatientVault::open_file(&db_path).unwrap();
+        let pid = legacy_vault
+            .create_patient("Paciente Legacy", Some(31), "Nota en claro")
+            .unwrap();
+        let vid = legacy_vault
+            .create_visit(
+                pid,
+                "Inicial",
+                "2026-12-26",
+                &VisitSnapshot {
+                    bolton_u6: 45.2,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        drop(legacy_vault);
+
+        // 2. Open with encryption enabled -> migrates legacy rows automatically
+        let crypto = VaultCrypto::from_raw_key([0x99; 32]);
+        let enc_vault = PatientVault::open_encrypted_file(&db_path, crypto.clone()).unwrap();
+
+        // Raw SQLite cells MUST now be encrypted OCENC1 tokens
+        let raw_name: String = enc_vault
+            .conn
+            .query_row(
+                "SELECT code_or_name FROM patients WHERE id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(raw_name.starts_with("OCENC1:"));
+        assert!(!raw_name.contains("Legacy"));
+
+        let raw_snap: String = enc_vault
+            .conn
+            .query_row(
+                "SELECT snapshot_json FROM visits WHERE id = ?1",
+                params![vid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(raw_snap.starts_with("OCENC1:"));
+
+        // Direct compat read on a legacy plaintext string/file MUST flag was_legacy_plaintext = true
+        let before_warns = crypto.legacy_plaintext_detected_count();
+        let res = crypto
+            .decrypt_string_with_status("texto plano legacy", b"test:field")
+            .unwrap();
+        assert!(res.was_legacy_plaintext);
+        assert_eq!(res.data, "texto plano legacy");
+        assert!(crypto.legacy_plaintext_detected_count() > before_warns);
+
+        // Once re-encrypted, reading back has was_legacy_plaintext = false
+        let re_enc = crypto.encrypt_string(&res.data, b"test:field").unwrap();
+        let res2 = crypto
+            .decrypt_string_with_status(&re_enc, b"test:field")
+            .unwrap();
+        assert!(!res2.was_legacy_plaintext);
+        assert_eq!(res2.data, "texto plano legacy");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

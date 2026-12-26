@@ -62,7 +62,7 @@
 
 ### 7. Encrypted Local Patient Vault (`Pacientes`)
 - **Zero-Knowledge Encryption at Rest (`orthocraft-vault`)**: All patient records in SQLite (`code_or_name`, `notes`, `snapshot_json`), imported STLs, radiographs, clinical photos, and `iMeshSegNet` segmentation caches are automatically encrypted with **XChaCha20-Poly1305** AEAD (`<sha256_16>.enc`) and **Argon2id** Recovery Key wrapping (`OC-XXXX-…`).
-- **Transparent Cross-Platform OS Keychain**: Automatically unlocks via **macOS Keychain**, **Windows Credential Manager**, or **Linux Secret Service** (with manual Recovery Key fallback on any other machine). Decrypts media directly into RAM without leaving plaintext temporary files. Deleting a patient removes both their encrypted database record and local encrypted media folder.
+- **Transparent Cross-Platform OS Keychain**: Automatically unlocks via **macOS Keychain**, **Windows Credential Manager**, or **Linux Secret Service** (with manual Recovery Key fallback on any other machine). Decrypts media directly into RAM without leaving plaintext temporary files. Pre-encryption legacy vaults are migrated automatically upon opening/saving, with a visible warning whenever unencrypted legacy data is encountered. Deleting a patient removes both their encrypted database record and local encrypted media folder.
 
 ---
 

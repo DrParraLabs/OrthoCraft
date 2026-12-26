@@ -82,6 +82,20 @@ impl OrthoCraftApp {
                     self.state.import_vault_from_file(&src);
                 }
 
+                if let Some(ref vault) = self.state.vault
+                    && let Some(c) = vault.crypto()
+                    && c.legacy_plaintext_detected_count() > 0
+                {
+                    ui.label(
+                        RichText::new(format!(
+                            "Aviso: se detectaron {} archivo(s)/registro(s) legacy sin cifrar; se re-cifran automáticamente al guardar.",
+                            c.legacy_plaintext_detected_count()
+                        ))
+                        .size(10.5)
+                        .color(ACCENT_AMBER),
+                    );
+                }
+
                 if let Some(rk) = self.state.vault_recovery_key_created.clone() {
                     ui.add_space(4.0);
                     card_frame(ui, |ui| {

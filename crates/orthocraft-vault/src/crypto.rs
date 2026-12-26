@@ -4,6 +4,8 @@
 //! - `macOS Keychain` (`keyring` crate) for transparent local device unlock
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use argon2::Argon2;
 use base64::Engine as _;
@@ -33,12 +35,21 @@ pub struct VaultHeader {
     pub key_fingerprint: String,
 }
 
+/// Result of reading a vault record/file with backward compatibility, indicating whether
+/// the underlying data was stored as legacy unencrypted plaintext.
+#[derive(Debug, Clone)]
+pub struct CompatRead<T> {
+    pub data: T,
+    pub was_legacy_plaintext: bool,
+}
+
 /// Holds the 256-bit vault Master Key in memory (never stored in plaintext on disk,
 /// zeroed automatically on drop via `Zeroizing`).
 #[derive(Clone)]
 pub struct VaultCrypto {
     master_key: Zeroizing<[u8; 32]>,
     fingerprint: String,
+    legacy_plaintext_reads: Arc<AtomicUsize>,
 }
 
 impl std::fmt::Debug for VaultCrypto {
@@ -56,11 +67,27 @@ impl VaultCrypto {
         Self {
             master_key: Zeroizing::new(master_key),
             fingerprint,
+            legacy_plaintext_reads: Arc::new(AtomicUsize::new(0)),
         }
     }
 
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
+    }
+
+    /// Number of legacy unencrypted records/files encountered since this vault was unlocked.
+    pub fn legacy_plaintext_detected_count(&self) -> usize {
+        self.legacy_plaintext_reads.load(Ordering::Relaxed)
+    }
+
+    /// Records a legacy plaintext read warning (called by compat readers when an unencrypted
+    /// record or media file is encountered inside an encrypted vault).
+    pub fn record_legacy_plaintext_warning(&self, context: &str) {
+        self.legacy_plaintext_reads.fetch_add(1, Ordering::Relaxed);
+        log::warn!(
+            target: "orthocraft_vault::crypto",
+            "Legacy unencrypted vault data detected ({context}); it will be re-encrypted on save."
+        );
     }
 
     /// Initializes a new encrypted vault or unlocks an existing one via the OS Keychain.
@@ -83,6 +110,7 @@ impl VaultCrypto {
                 Self {
                     master_key: Zeroizing::new(key),
                     fingerprint: fp,
+                    legacy_plaintext_reads: Arc::new(AtomicUsize::new(0)),
                 },
                 None,
             ));
@@ -128,6 +156,7 @@ impl VaultCrypto {
             Self {
                 master_key,
                 fingerprint,
+                legacy_plaintext_reads: Arc::new(AtomicUsize::new(0)),
             },
             recovery_key,
         ))
@@ -174,6 +203,7 @@ impl VaultCrypto {
         Ok(Self {
             master_key,
             fingerprint,
+            legacy_plaintext_reads: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -193,15 +223,40 @@ impl VaultCrypto {
         Ok(format!("{ENC_TEXT_PREFIX}{}", B64.encode(enc)))
     }
 
-    /// Decrypts an `"OCENC1:<base64>"` string, or returns legacy plaintext unchanged for
-    /// seamless backward-compatible migration of pre-encryption vaults.
-    pub fn decrypt_string_compat(&self, stored: &str, aad: &[u8]) -> Result<String, VaultError> {
+    /// Decrypts an `"OCENC1:<base64>"` string, or returns legacy plaintext with an explicit
+    /// warning flag + structured log entry so callers know the record must be re-encrypted.
+    pub fn decrypt_string_with_status(
+        &self,
+        stored: &str,
+        aad: &[u8],
+    ) -> Result<CompatRead<String>, VaultError> {
         let Some(b64) = stored.strip_prefix(ENC_TEXT_PREFIX) else {
-            return Ok(stored.to_string());
+            if !stored.is_empty() {
+                let ctx = std::str::from_utf8(aad).unwrap_or("sqlite");
+                self.record_legacy_plaintext_warning(ctx);
+                return Ok(CompatRead {
+                    data: stored.to_string(),
+                    was_legacy_plaintext: true,
+                });
+            }
+            return Ok(CompatRead {
+                data: String::new(),
+                was_legacy_plaintext: false,
+            });
         };
         let raw = B64.decode(b64).map_err(|_| VaultError::DecryptionFailed)?;
         let plain = self.decrypt_bytes(&raw, aad)?;
-        String::from_utf8(plain).map_err(|_| VaultError::DecryptionFailed)
+        let text = String::from_utf8(plain).map_err(|_| VaultError::DecryptionFailed)?;
+        Ok(CompatRead {
+            data: text,
+            was_legacy_plaintext: false,
+        })
+    }
+
+    /// Decrypts an `"OCENC1:<base64>"` string, or returns legacy plaintext unchanged while
+    /// logging a warning and incrementing `legacy_plaintext_detected_count()`.
+    pub fn decrypt_string_compat(&self, stored: &str, aad: &[u8]) -> Result<String, VaultError> {
+        Ok(self.decrypt_string_with_status(stored, aad)?.data)
     }
 
     /// Encrypts `plaintext` and writes atomically to `dest` (`tmp` → `rename`).
@@ -215,15 +270,33 @@ impl VaultCrypto {
         write_atomic(dest, &enc)
     }
 
-    /// Reads a file into RAM, decrypting transparently if it starts with `OCENC001`
-    /// (or returning raw bytes for legacy unencrypted files).
-    pub fn read_file_compat(&self, path: &Path, aad: &[u8]) -> Result<Vec<u8>, VaultError> {
+    /// Reads a file into RAM, decrypting transparently if it starts with `OCENC001`, or
+    /// returning raw bytes with `was_legacy_plaintext = true` + structured warning log.
+    pub fn read_file_with_status(
+        &self,
+        path: &Path,
+        aad: &[u8],
+    ) -> Result<CompatRead<Vec<u8>>, VaultError> {
         let data = std::fs::read(path)?;
         if is_encrypted_bytes(&data) {
-            self.decrypt_bytes(&data, aad)
+            Ok(CompatRead {
+                data: self.decrypt_bytes(&data, aad)?,
+                was_legacy_plaintext: false,
+            })
         } else {
-            Ok(data)
+            let ctx = std::str::from_utf8(aad).unwrap_or("media_file");
+            self.record_legacy_plaintext_warning(ctx);
+            Ok(CompatRead {
+                data,
+                was_legacy_plaintext: true,
+            })
         }
+    }
+
+    /// Reads a file into RAM, decrypting transparently if it starts with `OCENC001`
+    /// (or returning raw bytes for legacy unencrypted files with a logged warning).
+    pub fn read_file_compat(&self, path: &Path, aad: &[u8]) -> Result<Vec<u8>, VaultError> {
+        Ok(self.read_file_with_status(path, aad)?.data)
     }
 }
 
