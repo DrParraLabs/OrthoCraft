@@ -25,7 +25,13 @@ pub fn generate_demo_arch(kind: ArchKind) -> TriangleMesh {
         // Larger crowns posteriorly, narrower anteriorly
         let is_molar = t.abs() > 0.65;
         let is_canine = (t.abs() - 0.36).abs() < 0.1;
-        let rx = if is_molar { 4.8 } else if is_canine { 3.6 } else { 3.2 };
+        let rx = if is_molar {
+            4.8
+        } else if is_canine {
+            3.6
+        } else {
+            3.2
+        };
         let ry = if is_molar { 4.6 } else { 3.3 };
         let height = if is_canine { 9.5 } else { 8.2 };
 

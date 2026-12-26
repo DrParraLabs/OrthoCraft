@@ -100,7 +100,7 @@ impl RendererResources {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: true,
                         min_binding_size: NonZeroU64::new(
-                            std::mem::size_of::<MeshUniforms>() as u64,
+                            std::mem::size_of::<MeshUniforms>() as u64
                         ),
                     },
                     count: None,
@@ -358,11 +358,7 @@ impl RendererResources {
 /// Initializes GPU pipelines inside `egui_wgpu`'s `CallbackResources`.
 pub fn init_renderer(render_state: &RenderState) {
     let res = RendererResources::new(&render_state.device, render_state.target_format);
-    render_state
-        .renderer
-        .write()
-        .callback_resources
-        .insert(res);
+    render_state.renderer.write().callback_resources.insert(res);
 }
 
 /// Uploads a `TriangleMesh` to GPU buffers with uniform white vertex colors.

@@ -1,6 +1,4 @@
-use orthocraft_ortho::{
-    ArchDiscrepancyInput, BoltonDiagnosis, BoltonInput, CrowdingSeverity,
-};
+use orthocraft_ortho::{ArchDiscrepancyInput, BoltonDiagnosis, BoltonInput, CrowdingSeverity};
 
 /// Golden test against Bolton (1958) textbook reference cases.
 #[test]
@@ -46,19 +44,39 @@ fn golden_bolton_1958_reference_values() {
 #[test]
 fn golden_arch_discrepancy_thresholds() {
     assert_eq!(
-        ArchDiscrepancyInput { available_space_mm: 72.0, required_space_mm: 70.0 }.evaluate().severity,
+        ArchDiscrepancyInput {
+            available_space_mm: 72.0,
+            required_space_mm: 70.0
+        }
+        .evaluate()
+        .severity,
         CrowdingSeverity::ExcessSpace
     );
     assert_eq!(
-        ArchDiscrepancyInput { available_space_mm: 70.0, required_space_mm: 73.0 }.evaluate().severity,
+        ArchDiscrepancyInput {
+            available_space_mm: 70.0,
+            required_space_mm: 73.0
+        }
+        .evaluate()
+        .severity,
         CrowdingSeverity::MildCrowding
     );
     assert_eq!(
-        ArchDiscrepancyInput { available_space_mm: 65.0, required_space_mm: 70.5 }.evaluate().severity,
+        ArchDiscrepancyInput {
+            available_space_mm: 65.0,
+            required_space_mm: 70.5
+        }
+        .evaluate()
+        .severity,
         CrowdingSeverity::ModerateCrowding
     );
     assert_eq!(
-        ArchDiscrepancyInput { available_space_mm: 60.0, required_space_mm: 70.0 }.evaluate().severity,
+        ArchDiscrepancyInput {
+            available_space_mm: 60.0,
+            required_space_mm: 70.0
+        }
+        .evaluate()
+        .severity,
         CrowdingSeverity::SevereCrowding
     );
 }

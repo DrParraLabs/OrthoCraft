@@ -8,7 +8,9 @@ pub mod bolton;
 pub mod evidence;
 pub mod measurement;
 
-pub use arch_analysis::{ArchDiscrepancyInput, ArchDiscrepancyResult, CrowdingSeverity, TransverseWidths};
+pub use arch_analysis::{
+    ArchDiscrepancyInput, ArchDiscrepancyResult, CrowdingSeverity, TransverseWidths,
+};
 pub use bolton::{BoltonDiagnosis, BoltonInput, BoltonReport, BoltonSectionResult};
 pub use evidence::{ALL_ORTHO_EVIDENCE, ClinicalEvidence};
 pub use measurement::{MeasurementLinkTarget, PointMeasurement};

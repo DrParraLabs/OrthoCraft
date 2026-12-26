@@ -1,0 +1,575 @@
+mod modals;
+mod models_3d;
+mod viewport_3d;
+
+use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke, Ui};
+use egui_wgpu::RenderState;
+use orthocraft_core::ArchKind;
+use orthocraft_ortho::{BoltonDiagnosis, CrowdingSeverity};
+
+use crate::ceph_ui::{draw_ceph_side_panel, draw_ceph_workspace};
+use crate::photos_ui::{draw_photos_side_panel, draw_photos_workspace};
+use crate::state::{AppState, SegmentationSource, ToolMode, UndoAction3D, WorkspaceMode};
+use crate::theme::{
+    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED,
+    inspector_section, set_inspector_section_open,
+};
+
+pub struct OrthoCraftApp {
+    state: AppState,
+}
+
+impl OrthoCraftApp {
+    pub fn new(wgpu_state: Option<RenderState>) -> Self {
+        Self {
+            state: AppState::new(wgpu_state),
+        }
+    }
+}
+
+impl eframe::App for OrthoCraftApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.state.ceph_ui.poll_background_tasks();
+        self.state.photos_ui.poll_background_tasks(&ctx);
+        self.state.poll_background_segmentation(&ctx);
+        self.state.sync_active_patient_media_and_autosave();
+        self.handle_shortcuts(&ctx);
+        self.handle_dropped_files(&ctx);
+
+        if self.state.show_welcome {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(Color32::from_rgb(17, 19, 24)))
+                .show(ui, |ui| {
+                    self.draw_welcome_screen(ui);
+                });
+            if self.state.show_model_setup {
+                self.draw_model_setup_window(&ctx);
+            }
+            if self.state.show_patients_window {
+                self.draw_patients_window(&ctx);
+            }
+            return;
+        }
+
+        let panel_style = ui.style().clone();
+
+        egui::Panel::top("top_bar")
+            .frame(
+                egui::Frame::side_top_panel(&panel_style)
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show(ui, |ui| {
+                self.draw_top_bar(ui);
+            });
+
+        egui::Panel::bottom("status_bar")
+            .frame(
+                egui::Frame::side_top_panel(&panel_style)
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
+            )
+            .show(ui, |ui| {
+                self.draw_status_bar(ui);
+            });
+
+        egui::Panel::right("clinical_panel")
+            .resizable(true)
+            .default_size(350.0)
+            .size_range(300.0..=480.0)
+            .frame(egui::Frame::side_top_panel(&panel_style).inner_margin(egui::Margin::same(12)))
+            .show(ui, |ui| match self.state.workspace_mode {
+                WorkspaceMode::Models3D => self.draw_side_panel(ui),
+                WorkspaceMode::Cephalometry2D => draw_ceph_side_panel(ui, &mut self.state.ceph_ui),
+                WorkspaceMode::ClinicalPhotos => {
+                    draw_photos_side_panel(ui, &mut self.state.photos_ui)
+                }
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::from_rgb(17, 19, 24)))
+            .show(ui, |ui| match self.state.workspace_mode {
+                WorkspaceMode::Models3D => self.draw_viewport(ui),
+                WorkspaceMode::Cephalometry2D => draw_ceph_workspace(ui, &mut self.state.ceph_ui),
+                WorkspaceMode::ClinicalPhotos => {
+                    draw_photos_workspace(ui, &mut self.state.photos_ui)
+                }
+            });
+
+        if self.state.show_model_setup {
+            self.draw_model_setup_window(&ctx);
+        }
+        if self.state.show_patients_window {
+            self.draw_patients_window(&ctx);
+        }
+    }
+}
+
+impl OrthoCraftApp {
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        ctx.input(|i| {
+            if (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::Z) {
+                match self.state.workspace_mode {
+                    WorkspaceMode::Models3D => self.state.undo_3d(),
+                    WorkspaceMode::Cephalometry2D => self.state.ceph_ui.undo(),
+                    WorkspaceMode::ClinicalPhotos => {}
+                }
+            }
+            if i.key_pressed(egui::Key::M) {
+                self.state.tool_mode = match self.state.tool_mode {
+                    ToolMode::MeasurePointToPoint => {
+                        self.state.pending_point = None;
+                        ToolMode::Navigate
+                    }
+                    _ => ToolMode::MeasurePointToPoint,
+                };
+            }
+            if i.key_pressed(egui::Key::Escape) {
+                self.state.pending_point = None;
+                self.state.tool_mode = ToolMode::Navigate;
+            }
+            if i.key_pressed(egui::Key::F) {
+                self.state.fit_camera();
+            }
+        });
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path();
+            if !path.as_os_str().is_empty() {
+                let is_stl = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+                if is_stl {
+                    let kind = self.state.infer_drop_arch(path);
+                    self.state.load_arch_from_path(kind, path);
+                } else {
+                    self.state.status_message =
+                        Some("Formato no soportado aún. Arrastra un archivo .STL".into());
+                }
+            }
+        }
+    }
+
+    fn draw_top_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if ui
+                .button(
+                    RichText::new("OrthoCraft")
+                        .strong()
+                        .size(14.5)
+                        .color(Color32::WHITE),
+                )
+                .on_hover_text("Volver a la pantalla de inicio")
+                .clicked()
+            {
+                self.state.show_welcome = true;
+            }
+            ui.label(
+                RichText::new("v0.1 · Local")
+                    .size(11.0)
+                    .color(ACCENT_EMERALD),
+            );
+
+            ui.separator();
+
+            // Workspace mode switcher in clinical diagnostic order: Ceph -> Photos -> 3D Models
+            if ui
+                .selectable_label(
+                    self.state.workspace_mode == WorkspaceMode::Cephalometry2D,
+                    "Cefalometría 2D",
+                )
+                .clicked()
+            {
+                self.state.workspace_mode = WorkspaceMode::Cephalometry2D;
+            }
+            if ui
+                .selectable_label(
+                    self.state.workspace_mode == WorkspaceMode::ClinicalPhotos,
+                    "Fotografías",
+                )
+                .clicked()
+            {
+                self.state.workspace_mode = WorkspaceMode::ClinicalPhotos;
+            }
+            if ui
+                .selectable_label(
+                    self.state.workspace_mode == WorkspaceMode::Models3D,
+                    "Modelos 3D",
+                )
+                .clicked()
+            {
+                self.state.workspace_mode = WorkspaceMode::Models3D;
+            }
+
+            ui.separator();
+
+            let active_patient_lbl = self
+                .state
+                .active_patient_id
+                .and_then(|pid| self.state.patients_cache.iter().find(|p| p.id == pid))
+                .map(|p| format!("Paciente: {}", p.code_or_name))
+                .unwrap_or_else(|| "Pacientes".to_string());
+            if ui
+                .button(active_patient_lbl)
+                .on_hover_text("Registro local opt-in de pacientes y visitas (SQLite)")
+                .clicked()
+            {
+                self.state.show_patients_window = !self.state.show_patients_window;
+                if self.state.show_patients_window {
+                    self.state.ensure_vault_open();
+                }
+            }
+
+            let can_undo = match self.state.workspace_mode {
+                WorkspaceMode::Models3D => self.state.can_undo_3d(),
+                WorkspaceMode::Cephalometry2D => self.state.ceph_ui.can_undo(),
+                WorkspaceMode::ClinicalPhotos => false,
+            };
+            let undo_label = if cfg!(target_os = "macos") {
+                "Deshacer (⌘Z)"
+            } else {
+                "Deshacer (Ctrl+Z)"
+            };
+            if ui
+                .add_enabled(can_undo, egui::Button::new(undo_label))
+                .clicked()
+            {
+                match self.state.workspace_mode {
+                    WorkspaceMode::Models3D => self.state.undo_3d(),
+                    WorkspaceMode::Cephalometry2D => self.state.ceph_ui.undo(),
+                    WorkspaceMode::ClinicalPhotos => {}
+                }
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .button("Modelos IA")
+                    .on_hover_text(
+                        "Configuración y descarga de modelos ONNX locales (CEPHA29 / iMeshSegNet)",
+                    )
+                    .clicked()
+                {
+                    self.state.show_model_setup = !self.state.show_model_setup;
+                }
+            });
+        });
+    }
+
+    fn draw_status_bar(&self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if self.state.is_any_seg_running() {
+                ui.spinner();
+                let target = match (self.state.seg_running_upper, self.state.seg_running_lower) {
+                    (true, true) => "Superior e Inferior",
+                    (true, false) => "Superior",
+                    (false, true) => "Inferior",
+                    (false, false) => "",
+                };
+                ui.label(
+                    RichText::new(format!("IA iMeshSegNet segmentando {target}…"))
+                        .size(11.5)
+                        .color(ACCENT_TEAL),
+                );
+                ui.separator();
+            }
+            let msg = self
+                .state
+                .status_message
+                .as_deref()
+                .unwrap_or("Procesamiento 100% local · Arrastra archivos .STL al visor");
+            ui.label(RichText::new(msg).size(11.5).color(TEXT_MUTED));
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new("Órbita: Arrastrar Izq · Pan: Der/Shift · Zoom: Rueda")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+            });
+        });
+    }
+
+    fn draw_side_panel(&mut self, ui: &mut Ui) {
+        // Auto-collapse "Modelos STL" once both arches are loaded (still reopenable on click)
+        let both_loaded = self.state.upper.is_some() && self.state.lower.is_some();
+        if both_loaded && !self.state.models_stl_auto_collapsed {
+            set_inspector_section_open(ui.ctx(), "m3d_sec_models", false);
+            self.state.models_stl_auto_collapsed = true;
+        } else if !both_loaded {
+            self.state.models_stl_auto_collapsed = false;
+        }
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // 1. Modelos STL
+            let (stl_badge, stl_col) =
+                match (self.state.upper.is_some(), self.state.lower.is_some()) {
+                    (true, true) => ("Sup ✓ · Inf ✓", ACCENT_EMERALD),
+                    (true, false) => ("Solo Sup.", ACCENT_TEAL),
+                    (false, true) => ("Solo Inf.", ACCENT_TEAL),
+                    (false, false) => ("Sin STL", TEXT_MUTED),
+                };
+            inspector_section(
+                ui,
+                "m3d_sec_models",
+                "Modelos STL",
+                Some((stl_badge, stl_col)),
+                !both_loaded,
+                |ui| {
+                    self.draw_arch_card(ui, ArchKind::Upper);
+                    ui.add_space(6.0);
+                    self.draw_arch_card(ui, ArchKind::Lower);
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("Cargar Demo")
+                            .on_hover_text("Genera arcadas de demostración en memoria")
+                            .clicked()
+                        {
+                            self.state.load_demo_arches();
+                        }
+                    });
+                },
+            );
+
+            // 2. Mediciones 3D (only shown in inspector when there are measurements; toggle button lives in the 3D viewport HUD)
+            if !self.state.measurements.is_empty() {
+                let ruler_badge = format!("{} med.", self.state.measurements.len());
+                inspector_section(
+                    ui,
+                    "m3d_sec_ruler",
+                    "Mediciones 3D",
+                    Some((&ruler_badge, ACCENT_TEAL)),
+                    true,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Limpiar todas").clicked() {
+                                    let prev = std::mem::take(&mut self.state.measurements);
+                                    self.state
+                                        .push_undo_3d(UndoAction3D::MeasurementsCleared(prev));
+                                    self.state.pending_point = None;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        self.draw_ruler_measurements_list(ui);
+                    },
+                );
+            }
+
+            // 3. Análisis Ortodóncico
+            let bolton_res = self.state.bolton.evaluate();
+            let (ortho_badge, ortho_col) = if let Some(ref ant) = bolton_res.anterior_6 {
+                (format!("Bolton {:.1}%", ant.ratio_percent), ACCENT_TEAL)
+            } else {
+                ("6–6".to_string(), TEXT_MUTED)
+            };
+            inspector_section(
+                ui,
+                "m3d_sec_ortho",
+                "Análisis Ortodóncico",
+                Some((&ortho_badge, ortho_col)),
+                true,
+                |ui| {
+                    self.draw_orthodontics_tab(ui);
+                },
+            );
+
+            // 4. Coronas FDI (IA)
+            let (seg_badge, seg_col) = if self.state.is_any_seg_running() {
+                ("Segmentando…", ACCENT_TEAL)
+            } else {
+                let u_ai = self
+                    .state
+                    .upper
+                    .as_ref()
+                    .is_some_and(|a| a.seg_source == Some(SegmentationSource::OnnxAi));
+                let l_ai = self
+                    .state
+                    .lower
+                    .as_ref()
+                    .is_some_and(|a| a.seg_source == Some(SegmentationSource::OnnxAi));
+                match (u_ai, l_ai) {
+                    (true, true) => ("IA Sup + Inf ✓", ACCENT_EMERALD),
+                    (true, false) => ("IA Sup ✓", ACCENT_EMERALD),
+                    (false, true) => ("IA Inf ✓", ACCENT_EMERALD),
+                    (false, false) => ("Sin seg.", TEXT_MUTED),
+                }
+            };
+            inspector_section(
+                ui,
+                "m3d_sec_crowns",
+                "Coronas FDI (IA)",
+                Some((seg_badge, seg_col)),
+                false,
+                |ui| {
+                    self.draw_segmentation_tab(ui);
+                },
+            );
+
+            // 5. Simulador de Alineamiento
+            let has_sim = self.state.sim_upper.is_some() || self.state.sim_lower.is_some();
+            let sim_badge = if has_sim {
+                format!("{:.0}%", self.state.sim_progress * 100.0)
+            } else {
+                "Sillón".to_string()
+            };
+            inspector_section(
+                ui,
+                "m3d_sec_sim",
+                "Simulador de Alineamiento",
+                Some((
+                    &sim_badge,
+                    if has_sim { ACCENT_EMERALD } else { TEXT_MUTED },
+                )),
+                false,
+                |ui| {
+                    self.draw_simulator_tab(ui);
+                },
+            );
+
+            // 6. Registro ICP & Mapa de Calor
+            let (icp_badge, icp_col) = if let Some(ref res) = self.state.icp_last_result {
+                (format!("RMSE {:.2} mm", res.rmse_mm), ACCENT_EMERALD)
+            } else {
+                ("—".to_string(), TEXT_MUTED)
+            };
+            inspector_section(
+                ui,
+                "m3d_sec_icp",
+                "Registro ICP & Mapa de Calor",
+                Some((&icp_badge, icp_col)),
+                false,
+                |ui| {
+                    self.draw_registration_icp_tab(ui);
+                },
+            );
+        });
+    }
+}
+
+fn card_frame(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
+    egui::Frame::NONE
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, add_contents);
+}
+
+fn opt_mm_row(ui: &mut Ui, label: &str, value: &mut Option<f64>, linked_id: Option<usize>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let mut val = value.unwrap_or(0.0);
+            let resp = ui.add(
+                egui::DragValue::new(&mut val)
+                    .speed(0.1)
+                    .range(0.0..=150.0)
+                    .suffix(" mm")
+                    .max_decimals(2),
+            );
+            if resp.changed() {
+                *value = if val > 0.0 { Some(val) } else { None };
+            }
+            if let Some(id) = linked_id {
+                ui.label(
+                    RichText::new(format!("🔗#{id}"))
+                        .size(10.5)
+                        .color(ACCENT_TEAL),
+                );
+            }
+        });
+    });
+}
+
+fn mm_input_row(ui: &mut Ui, label: &str, value: &mut f64) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.add(
+                egui::DragValue::new(value)
+                    .speed(0.1)
+                    .range(0.0..=200.0)
+                    .suffix(" mm")
+                    .max_decimals(2),
+            );
+        });
+    });
+}
+
+fn draw_discrepancy_block(
+    ui: &mut Ui,
+    title: &str,
+    input: &mut orthocraft_ortho::ArchDiscrepancyInput,
+    linked_id: Option<usize>,
+) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).strong().size(12.0));
+        if let Some(id) = linked_id {
+            ui.label(
+                RichText::new(format!("🔗#{id}"))
+                    .size(10.5)
+                    .color(ACCENT_TEAL),
+            );
+        }
+    });
+    mm_input_row(ui, "Espacio disponible:", &mut input.available_space_mm);
+    mm_input_row(ui, "Espacio requerido:", &mut input.required_space_mm);
+
+    let res = input.evaluate();
+    let color = match res.severity {
+        CrowdingSeverity::Balanced => ACCENT_EMERALD,
+        CrowdingSeverity::ExcessSpace | CrowdingSeverity::MildCrowding => ACCENT_AMBER,
+        CrowdingSeverity::ModerateCrowding | CrowdingSeverity::SevereCrowding => ACCENT_ROSE,
+    };
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("Resultado: {:+.2} mm", res.discrepancy_mm))
+                .strong()
+                .size(12.0)
+                .color(color),
+        );
+        ui.label(
+            RichText::new(format!("· {}", res.severity.label()))
+                .size(11.5)
+                .color(color),
+        );
+    });
+}
+
+fn draw_bolton_result(
+    ui: &mut Ui,
+    ratio_percent: f64,
+    ideal_mean: f64,
+    diagnosis: BoltonDiagnosis,
+    excess_mm: f64,
+) {
+    let color = match diagnosis {
+        BoltonDiagnosis::Normal => ACCENT_EMERALD,
+        BoltonDiagnosis::MandibularExcess | BoltonDiagnosis::MaxillaryExcess => ACCENT_AMBER,
+    };
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!("{ratio_percent:.2}% (ideal {ideal_mean:.1}%)"))
+                .strong()
+                .size(12.0)
+                .color(color),
+        );
+    });
+    if excess_mm > 0.01 {
+        ui.label(
+            RichText::new(format!("{}: {:.2} mm", diagnosis.label(), excess_mm))
+                .size(11.5)
+                .color(color),
+        );
+    } else {
+        ui.label(RichText::new(diagnosis.label()).size(11.5).color(color));
+    }
+}

@@ -99,7 +99,11 @@ impl MeshSegmentation {
 
     /// Computes the 3D crown mesiodistal chords, arch perimeter curve, and transverse chords
     /// so the clinician can visually verify arch discrepancy & widths directly on the STL.
-    pub fn compute_arch_analysis(&self, mesh: &TriangleMesh, kind: ArchKind) -> ArchAnalysisOverlay {
+    pub fn compute_arch_analysis(
+        &self,
+        mesh: &TriangleMesh,
+        kind: ArchKind,
+    ) -> ArchAnalysisOverlay {
         let fdi_14: &[u8] = match kind {
             ArchKind::Upper => &UPPER_FDI_14,
             ArchKind::Lower => &LOWER_FDI_14,
@@ -168,10 +172,16 @@ impl MeshSegmentation {
         for seg in arch_perimeter_curve.windows(2) {
             available_space_mm += (seg[1] - seg[0]).length();
         }
-        if let Some((_, _, _, w_first)) = crown_chords.iter().find(|(f, _, _, _)| fdi_10.first() == Some(f)) {
+        if let Some((_, _, _, w_first)) = crown_chords
+            .iter()
+            .find(|(f, _, _, _)| fdi_10.first() == Some(f))
+        {
             available_space_mm += w_first * 0.5;
         }
-        if let Some((_, _, _, w_last)) = crown_chords.iter().find(|(f, _, _, _)| fdi_10.last() == Some(f)) {
+        if let Some((_, _, _, w_last)) = crown_chords
+            .iter()
+            .find(|(f, _, _, _)| fdi_10.last() == Some(f))
+        {
             available_space_mm += w_last * 0.5;
         }
 
@@ -269,11 +279,8 @@ pub fn sample_mesh_for_segmentation(
         let nn = (nm - n_mean) / n_std;
 
         let vals = [
-            nv0.x, nv0.y, nv0.z,
-            nv1.x, nv1.y, nv1.z,
-            nv2.x, nv2.y, nv2.z,
-            nb.x, nb.y, nb.z,
-            nn.x, nn.y, nn.z,
+            nv0.x, nv0.y, nv0.z, nv1.x, nv1.y, nv1.z, nv2.x, nv2.y, nv2.z, nb.x, nb.y, nb.z, nn.x,
+            nn.y, nn.z,
         ];
         for (ch, &v) in vals.iter().enumerate() {
             features_15_n[ch * n + slot] = v as f32;
@@ -312,7 +319,8 @@ pub fn propagate_and_smooth_labels(
         )
     };
 
-    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(sampled_centroids.len());
+    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> =
+        HashMap::with_capacity(sampled_centroids.len());
     for (idx, &sc) in sampled_centroids.iter().enumerate() {
         grid.entry(cell_of(sc)).or_default().push(idx);
     }
@@ -589,7 +597,9 @@ fn neighbor_mesiodistal_tangent(
         }
     };
 
-    let prev = (0..idx).rev().find_map(|i| centroids.get(&fdi_order[i]).copied());
+    let prev = (0..idx)
+        .rev()
+        .find_map(|i| centroids.get(&fdi_order[i]).copied());
     let next = (idx + 1..fdi_order.len()).find_map(|i| centroids.get(&fdi_order[i]).copied());
     let cur = centroids.get(&fdi_order[idx]).copied();
 
@@ -652,7 +662,11 @@ pub fn fdi_to_color(fdi: u8) -> [f32; 3] {
     let tooth_pos = ((fdi % 10).saturating_sub(1) as usize) % PALETTE.len();
     let quadrant_tint = if (fdi / 10) % 2 == 0 { 0.92 } else { 1.0 };
     let c = PALETTE[tooth_pos];
-    [c[0] * quadrant_tint, c[1] * quadrant_tint, c[2] * quadrant_tint]
+    [
+        c[0] * quadrant_tint,
+        c[1] * quadrant_tint,
+        c[2] * quadrant_tint,
+    ]
 }
 
 #[cfg(test)]

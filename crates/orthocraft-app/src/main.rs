@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ceph_ui;
+#[cfg(feature = "photo-ai")]
 mod clip_prototypes;
+#[cfg(feature = "photo-ai")]
 mod photo_ai;
 mod photos_ui;
 mod state;
@@ -16,12 +18,21 @@ fn load_app_icon() -> Option<egui::IconData> {
 
     // Apple HIG macOS Dock icons use an ~80.5% squircle inside a transparent canvas (824/1024)
     let canvas_size = 256u32;
-    let inner_size = if cfg!(target_os = "macos") { 206u32 } else { 256u32 };
+    let inner_size = if cfg!(target_os = "macos") {
+        206u32
+    } else {
+        256u32
+    };
     let resized = src
-        .resize_exact(inner_size, inner_size, image::imageops::FilterType::Lanczos3)
+        .resize_exact(
+            inner_size,
+            inner_size,
+            image::imageops::FilterType::Lanczos3,
+        )
         .to_rgba8();
 
-    let mut canvas = image::RgbaImage::from_pixel(canvas_size, canvas_size, image::Rgba([0, 0, 0, 0]));
+    let mut canvas =
+        image::RgbaImage::from_pixel(canvas_size, canvas_size, image::Rgba([0, 0, 0, 0]));
     let offset = ((canvas_size - inner_size) / 2) as i64;
     image::imageops::overlay(&mut canvas, &resized, offset, offset);
 
@@ -56,7 +67,9 @@ fn main() -> eframe::Result<()> {
             if let Some(ref wgpu_state) = cc.wgpu_render_state {
                 orthocraft_render::renderer::init_renderer(wgpu_state);
             }
-            Ok(Box::new(ui::OrthoCraftApp::new(cc.wgpu_render_state.clone())))
+            Ok(Box::new(ui::OrthoCraftApp::new(
+                cc.wgpu_render_state.clone(),
+            )))
         }),
     )
 }

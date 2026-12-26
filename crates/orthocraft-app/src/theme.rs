@@ -1,4 +1,6 @@
-use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Style, Visuals};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Layout, RichText, Sense, Stroke, Style, Visuals,
+};
 
 pub const BG_VIEWPORT: [f64; 3] = [0.067, 0.075, 0.094]; // #111318
 pub const BG_PANEL: Color32 = Color32::from_rgb(20, 23, 29);

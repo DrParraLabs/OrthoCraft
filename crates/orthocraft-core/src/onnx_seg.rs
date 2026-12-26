@@ -64,7 +64,9 @@ pub fn segment_mesh_onnx(
 
     let dims: Vec<usize> = shape.iter().map(|&d| d as usize).collect();
     if dims.len() != 3 {
-        return Err(format!("Se esperaba salida 3D [1, C, N] o [1, N, C], llegó {dims:?}"));
+        return Err(format!(
+            "Se esperaba salida 3D [1, C, N] o [1, N, C], llegó {dims:?}"
+        ));
     }
 
     let (classes_first, num_classes) = if dims[2] == n {
@@ -82,7 +84,11 @@ pub fn segment_mesh_onnx(
         let mut best_c = 0usize;
         let mut best_v = f32::NEG_INFINITY;
         for c in 0..num_classes {
-            let idx = if classes_first { c * n + i } else { i * num_classes + c };
+            let idx = if classes_first {
+                c * n + i
+            } else {
+                i * num_classes + c
+            };
             let v = logits.get(idx).copied().unwrap_or(f32::NEG_INFINITY);
             if v > best_v {
                 best_v = v;

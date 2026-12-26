@@ -153,8 +153,12 @@ fn cmd_bolton(params: &Value) -> Result<Value, String> {
 }
 
 fn cmd_icp(params: &Value) -> Result<Value, String> {
-    let moving_path = params["moving_path"].as_str().ok_or("falta 'moving_path'")?;
-    let ref_path = params["reference_path"].as_str().ok_or("falta 'reference_path'")?;
+    let moving_path = params["moving_path"]
+        .as_str()
+        .ok_or("falta 'moving_path'")?;
+    let ref_path = params["reference_path"]
+        .as_str()
+        .ok_or("falta 'reference_path'")?;
     let trim_ratio = params["trim_ratio"].as_f64().unwrap_or(0.80);
 
     let moving = load_stl_from_path(Path::new(moving_path)).map_err(|e| e.to_string())?;
@@ -183,7 +187,12 @@ fn cmd_icp(params: &Value) -> Result<Value, String> {
 
 fn cmd_segment(params: &Value) -> Result<Value, String> {
     let path = params["path"].as_str().ok_or("falta 'path'")?;
-    let kind = match params["arch"].as_str().unwrap_or("upper").to_lowercase().as_str() {
+    let kind = match params["arch"]
+        .as_str()
+        .unwrap_or("upper")
+        .to_lowercase()
+        .as_str()
+    {
         "lower" | "inferior" => ArchKind::Lower,
         _ => ArchKind::Upper,
     };

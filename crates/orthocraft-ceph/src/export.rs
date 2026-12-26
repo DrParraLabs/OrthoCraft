@@ -11,7 +11,9 @@ pub fn export_markdown(report: &CephReport, calibration: Option<CephCalibration>
             "- **Escala calibrada**: {:.2} px/mm (regla de {:.1} mm)\n\n",
             cal.pixels_per_mm, cal.reference_mm
         )),
-        None => out.push_str("- **Escala**: Sin calibrar (solo ángulos; distancias en mm omitidas)\n\n"),
+        None => {
+            out.push_str("- **Escala**: Sin calibrar (solo ángulos; distancias en mm omitidas)\n\n")
+        }
     }
 
     for panel in [
@@ -57,10 +59,13 @@ pub fn export_pdf_bytes(report: &CephReport, calibration: Option<CephCalibration
     ] {
         lines.push(format!("=== {} ===", ascii_sanitize(panel.title())));
         for m in report.by_panel(panel) {
-            let val_str = m
-                .value
-                .map_or_else(|| "-".to_string(), |v| format!("{v:.1}{}", ascii_sanitize(m.unit)));
-            let norm_str = m.norm.map_or("referencia".to_string(), |n| ascii_sanitize(n.label));
+            let val_str = m.value.map_or_else(
+                || "-".to_string(),
+                |v| format!("{v:.1}{}", ascii_sanitize(m.unit)),
+            );
+            let norm_str = m
+                .norm
+                .map_or("referencia".to_string(), |n| ascii_sanitize(n.label));
             lines.push(format!(
                 "{:<34} {:>10}   [{}]",
                 ascii_sanitize(m.name),
@@ -112,8 +117,18 @@ fn build_simple_pdf(lines: &[String]) -> Vec<u8> {
         pdf.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
     };
 
-    push_obj(&mut pdf, &mut offsets, 1, "<< /Type /Catalog /Pages 2 0 R >>");
-    push_obj(&mut pdf, &mut offsets, 2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        1,
+        "<< /Type /Catalog /Pages 2 0 R >>",
+    );
+    push_obj(
+        &mut pdf,
+        &mut offsets,
+        2,
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    );
     push_obj(
         &mut pdf,
         &mut offsets,
@@ -134,12 +149,18 @@ fn build_simple_pdf(lines: &[String]) -> Vec<u8> {
     );
 
     let xref_pos = pdf.len();
-    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+    );
     for off in offsets {
         pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     pdf.extend_from_slice(
-        format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n", 6).as_bytes(),
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+            6
+        )
+        .as_bytes(),
     );
     pdf
 }

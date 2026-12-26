@@ -16,8 +16,7 @@ use orthocraft_vault::{ALL_PHOTO_SLOTS, PhotoEditRecord, PhotoSlot};
 use crate::clip_prototypes;
 use crate::photos_ui::read_image_bytes_supporting_heic;
 
-pub const YUNET_URL: &str =
-    "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx";
+pub const YUNET_URL: &str = "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx";
 pub const YUNET_FILENAME: &str = "face_detection_yunet_2023mar.onnx";
 
 pub const CLIP_VISION_URL: &str =
@@ -219,7 +218,11 @@ fn estimate_mouth_smile_score(img: &DynamicImage, face: &DetectedFace) -> f32 {
             let b = px[2] as f32;
             let max_c = r.max(g).max(b);
             let min_c = r.min(g).min(b);
-            let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
+            let sat = if max_c > 1.0 {
+                (max_c - min_c) / max_c
+            } else {
+                0.0
+            };
             if max_c > 165.0 && sat < 0.25 {
                 bright_white += 1;
             }
@@ -245,7 +248,9 @@ pub fn encode_clip_vision(session: &mut Session, img: &DynamicImage) -> Result<[
     let (w, h) = img.dimensions();
     let side = w.min(h);
     let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
-    let resized = cropped.resize_exact(SIZE, SIZE, FilterType::Triangle).to_rgb8();
+    let resized = cropped
+        .resize_exact(SIZE, SIZE, FilterType::Triangle)
+        .to_rgb8();
 
     let plane = (SIZE * SIZE) as usize;
     let mut input = vec![0.0_f32; 3 * plane];
@@ -349,7 +354,11 @@ pub fn compute_intraoral_crop_rect(img: &DynamicImage) -> Option<[f32; 4]> {
             let b = px[2] as f32;
             let max_c = r.max(g).max(b);
             let min_c = r.min(g).min(b);
-            let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
+            let sat = if max_c > 1.0 {
+                (max_c - min_c) / max_c
+            } else {
+                0.0
+            };
 
             // Tooth enamel (warm bright white/ivory) or oral mucosa (red/pink)
             let is_enamel = max_c > 145.0 && sat < 0.30 && r >= b * 0.95;
@@ -421,10 +430,12 @@ fn filename_slot_boost(path: &Path, slot: PhotoSlot) -> f32 {
         PhotoSlot::IntraoralRightLateral => name.contains("der") || name.contains("right"),
         PhotoSlot::IntraoralLeftLateral => name.contains("izq") || name.contains("left"),
         PhotoSlot::IntraoralUpperOcclusal => {
-            (name.contains("oclus") || name.contains("occl")) && (name.contains("sup") || name.contains("upper"))
+            (name.contains("oclus") || name.contains("occl"))
+                && (name.contains("sup") || name.contains("upper"))
         }
         PhotoSlot::IntraoralLowerOcclusal => {
-            (name.contains("oclus") || name.contains("occl")) && (name.contains("inf") || name.contains("lower"))
+            (name.contains("oclus") || name.contains("occl"))
+                && (name.contains("inf") || name.contains("lower"))
         }
     };
     if hit { 0.08 } else { 0.0 }
@@ -446,7 +457,11 @@ fn compute_enamel_centroid(img: &DynamicImage) -> Option<(f32, f32)> {
             let b = px[2] as f32;
             let max_c = r.max(g).max(b);
             let min_c = r.min(g).min(b);
-            let sat = if max_c > 1.0 { (max_c - min_c) / max_c } else { 0.0 };
+            let sat = if max_c > 1.0 {
+                (max_c - min_c) / max_c
+            } else {
+                0.0
+            };
             if max_c > 150.0 && sat < 0.28 && r >= b * 0.95 {
                 sum_x += x as f64 / sw as f64;
                 sum_y += y as f64 / sh as f64;

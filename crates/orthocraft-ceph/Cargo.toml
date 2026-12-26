@@ -6,4 +6,5 @@ license-file.workspace = true
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Tracked RC dependency (see docs/revision-2026-12-26.md #4): migrate to ort 2.0 stable upon release
 ort = "2.0.0-rc.15"

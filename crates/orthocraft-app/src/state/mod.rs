@@ -1,0 +1,644 @@
+mod icp_seg_sim;
+mod ortho;
+mod vault_sync;
+
+use std::path::Path;
+use std::sync::mpsc;
+use std::time::Instant;
+
+use crate::ceph_ui::CephUiState;
+use crate::photos_ui::PhotosUiState;
+use egui_wgpu::RenderState;
+use glam::{DMat4, DVec3};
+use orthocraft_core::{
+    Aabb, AlignmentSimulation, ArchAnalysisOverlay, ArchForm, ArchKind, IcpResult, LABEL_GINGIVA,
+    MeshBvh, MeshSegmentation, Ray, RaycastHit, TriangleMesh, demo, load_stl_from_path,
+};
+use orthocraft_ortho::{ArchDiscrepancyInput, BoltonInput, PointMeasurement, TransverseWidths};
+use orthocraft_render::{
+    ArchRenderState, CameraPreset, MeshGpuHandle, OrbitCamera, UpAxis,
+    renderer::{remove_mesh, upload_mesh, upload_mesh_with_colors},
+};
+use orthocraft_vault::{PatientRecord, PatientVault, VisitRecord, load_arch_segmentation_cache};
+
+/// Engine that produced the current crown segmentation on an arch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentationSource {
+    OnnxAi,
+    GeometricFallback,
+}
+
+/// Message sent from background `iMeshSegNet` ONNX worker threads back to the UI thread.
+pub struct BgSegResult {
+    pub kind: ArchKind,
+    pub generation: u64,
+    pub apply_colors_immediately: bool,
+    pub result: Result<MeshSegmentation, String>,
+}
+
+/// In-memory clinical state for a single loaded arch.
+pub struct LoadedArch {
+    pub generation: u64,
+    pub source_path: Option<String>,
+    pub mesh: TriangleMesh,
+    pub bvh: MeshBvh,
+    pub gpu_handle: MeshGpuHandle,
+    pub visible: bool,
+    pub alpha: f32,
+    pub color: [f32; 3],
+    pub using_vertex_colors: bool,
+    pub segmentation: Option<MeshSegmentation>,
+    pub seg_source: Option<SegmentationSource>,
+    pub analysis_overlay: Option<ArchAnalysisOverlay>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    Models3D,
+    Cephalometry2D,
+    ClinicalPhotos,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolMode {
+    Navigate,
+    MeasurePointToPoint,
+    PickIcpPair,
+    PaintToothLabel,
+    MeasureCrownWidth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrthoMeasureMode {
+    Automatic,
+    Manual,
+}
+
+#[derive(Debug, Clone)]
+pub enum UndoAction3D {
+    PendingMeasurementPoint,
+    MeasurementAdded(usize),
+    MeasurementsCleared(Vec<PointMeasurement>),
+    IcpPairAdded {
+        is_moving: bool,
+    },
+    ArchTransformApplied {
+        kind: ArchKind,
+        inverse_mat: DMat4,
+    },
+    SegmentationChanged {
+        kind: ArchKind,
+        prev_labels: Option<Vec<u8>>,
+    },
+    ManualCrownPending,
+    ManualCrownAdded {
+        arch: ArchKind,
+        fdi: u8,
+    },
+    CrownsSnapshot(Vec<(ArchKind, u8, DVec3, DVec3)>),
+}
+
+pub const UPPER_BOLTON_12: [u8; 12] = [16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26];
+pub const LOWER_BOLTON_12: [u8; 12] = [46, 45, 44, 43, 42, 41, 31, 32, 33, 34, 35, 36];
+
+/// Complete application state (in-memory in Quick Analysis; auto-saved locally when a patient is active).
+pub struct AppState {
+    pub workspace_mode: WorkspaceMode,
+    pub wgpu_state: Option<RenderState>,
+    pub upper: Option<LoadedArch>,
+    pub lower: Option<LoadedArch>,
+    pub camera: OrbitCamera,
+    pub tool_mode: ToolMode,
+    pub ceph_ui: CephUiState,
+    pub photos_ui: PhotosUiState,
+    pub undo_3d_stack: Vec<UndoAction3D>,
+
+    // Local opt-in SQLite Patient Vault
+    pub vault: Option<PatientVault>,
+    pub show_patients_window: bool,
+    pub patients_cache: Vec<PatientRecord>,
+    pub visits_cache: Vec<VisitRecord>,
+    pub active_patient_id: Option<i64>,
+    pub active_visit_id: Option<i64>,
+    pub last_saved_snapshot_hash: Option<u64>,
+    pub last_autosave_check: Instant,
+    pub new_patient_name: String,
+    pub new_patient_age: String,
+    pub new_patient_notes: String,
+    pub new_visit_label: String,
+
+    // Point-to-point 3D measurements
+    pub pending_point: Option<DVec3>,
+    pub measurements: Vec<PointMeasurement>,
+    pub next_measurement_id: usize,
+
+    // Orthodontic clinical analysis fields
+    pub transverse: TransverseWidths,
+    pub upper_intercanine_link: Option<usize>,
+    pub lower_intercanine_link: Option<usize>,
+    pub upper_intermolar_link: Option<usize>,
+    pub lower_intermolar_link: Option<usize>,
+
+    pub upper_discrepancy: ArchDiscrepancyInput,
+    pub lower_discrepancy: ArchDiscrepancyInput,
+    pub upper_avail_link: Option<usize>,
+    pub lower_avail_link: Option<usize>,
+
+    pub bolton: BoltonInput,
+    pub show_analysis_overlay: bool,
+
+    // Guided manual / editable automatic crown mesiodistal points (Bolton 6/12 & Discrepancy)
+    pub ortho_measure_mode: OrthoMeasureMode,
+    pub manual_crown_arch: ArchKind,
+    pub manual_crown_idx: usize,
+    pub manual_crown_pending: Option<DVec3>,
+    pub manual_crowns: Vec<(ArchKind, u8, DVec3, DVec3)>,
+    /// Currently dragged crown endpoint `(index_in_manual_crowns, is_second_point)`.
+    pub dragging_crown_pt: Option<(usize, bool)>,
+
+    // ICP Registration & Heatmap
+    pub icp_moving_arch: ArchKind,
+    pub icp_trim_ratio: f64,
+    pub icp_pairs_moving: Vec<DVec3>,
+    pub icp_pairs_fixed: Vec<DVec3>,
+    pub icp_last_result: Option<IcpResult>,
+    pub heatmap_enabled: bool,
+    pub heatmap_max_mm: f32,
+    pub last_vertex_distances: Option<Vec<f32>>,
+
+    // Crown Segmentation (Etapa 2) + Automatic background ONNX pipeline
+    pub seg_target_arch: ArchKind,
+    pub seg_onnx_path: String,
+    pub seg_brush_label: u8,
+    pub seg_brush_radius_mm: f64,
+    pub auto_segment_on_load: bool,
+    pub seg_bg_tx: mpsc::Sender<BgSegResult>,
+    pub seg_bg_rx: mpsc::Receiver<BgSegResult>,
+    pub seg_running_upper: bool,
+    pub seg_running_lower: bool,
+    pub seg_generation_counter: u64,
+    pub pending_sim_after_seg: Option<ArchKind>,
+
+    // Chairside Outcome Simulator (Fase 3)
+    pub sim_arch: ArchKind,
+    pub sim_arch_form: ArchForm,
+    pub sim_progress: f32,
+    pub sim_playing: bool,
+    pub sim_show_ideal_curve: bool,
+    pub sim_natural_color: bool,
+    pub sim_stages: usize,
+    pub sim_upper: Option<AlignmentSimulation>,
+    pub sim_lower: Option<AlignmentSimulation>,
+
+    // Welcome screen & First-run AI model setup modal
+    pub show_welcome: bool,
+    pub show_model_setup: bool,
+    pub logo_texture: Option<eframe::egui::TextureHandle>,
+    pub models_stl_auto_collapsed: bool,
+
+    pub status_message: Option<String>,
+}
+
+impl AppState {
+    pub fn new(wgpu_state: Option<RenderState>) -> Self {
+        let ceph_ui = CephUiState::default();
+        let default_imesh = dirs::data_local_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("OrthoCraft")
+            .join("models")
+            .join("imeshsegnet_17.onnx");
+        let seg_onnx_path = if default_imesh.exists() {
+            default_imesh.display().to_string()
+        } else {
+            String::new()
+        };
+        let (seg_bg_tx, seg_bg_rx) = mpsc::channel();
+        Self {
+            workspace_mode: WorkspaceMode::Cephalometry2D,
+            wgpu_state,
+            upper: None,
+            lower: None,
+            camera: OrbitCamera::default(),
+            tool_mode: ToolMode::Navigate,
+            ceph_ui,
+            photos_ui: PhotosUiState::default(),
+            undo_3d_stack: Vec::new(),
+            vault: None,
+            show_patients_window: false,
+            patients_cache: Vec::new(),
+            visits_cache: Vec::new(),
+            active_patient_id: None,
+            active_visit_id: None,
+            last_saved_snapshot_hash: None,
+            last_autosave_check: Instant::now(),
+            new_patient_name: String::new(),
+            new_patient_age: String::new(),
+            new_patient_notes: String::new(),
+            new_visit_label: "Inicial".to_string(),
+            pending_point: None,
+            measurements: Vec::new(),
+            next_measurement_id: 1,
+            transverse: TransverseWidths::default(),
+            upper_intercanine_link: None,
+            lower_intercanine_link: None,
+            upper_intermolar_link: None,
+            lower_intermolar_link: None,
+            upper_discrepancy: ArchDiscrepancyInput::default(),
+            lower_discrepancy: ArchDiscrepancyInput::default(),
+            upper_avail_link: None,
+            lower_avail_link: None,
+            bolton: BoltonInput::default(),
+            show_analysis_overlay: true,
+            ortho_measure_mode: OrthoMeasureMode::Automatic,
+            manual_crown_arch: ArchKind::Upper,
+            manual_crown_idx: 0,
+            manual_crown_pending: None,
+            manual_crowns: Vec::new(),
+            dragging_crown_pt: None,
+            icp_moving_arch: ArchKind::Lower,
+            icp_trim_ratio: 0.80,
+            icp_pairs_moving: Vec::new(),
+            icp_pairs_fixed: Vec::new(),
+            icp_last_result: None,
+            heatmap_enabled: false,
+            heatmap_max_mm: 3.0,
+            last_vertex_distances: None,
+            seg_target_arch: ArchKind::Upper,
+            seg_onnx_path,
+            seg_brush_label: LABEL_GINGIVA,
+            seg_brush_radius_mm: 2.5,
+            auto_segment_on_load: true,
+            seg_bg_tx,
+            seg_bg_rx,
+            seg_running_upper: false,
+            seg_running_lower: false,
+            seg_generation_counter: 0,
+            pending_sim_after_seg: None,
+            sim_arch: ArchKind::Upper,
+            sim_arch_form: ArchForm::Ovoid,
+            sim_progress: 0.0,
+            sim_playing: false,
+            sim_show_ideal_curve: true,
+            sim_natural_color: true,
+            sim_stages: 12,
+            sim_upper: None,
+            sim_lower: None,
+            show_welcome: true,
+            show_model_setup: false,
+            logo_texture: None,
+            models_stl_auto_collapsed: false,
+            status_message: None,
+        }
+    }
+
+    pub fn load_arch_from_path(&mut self, kind: ArchKind, path: &Path) {
+        match load_stl_from_path(path) {
+            Ok(mesh) => {
+                self.set_arch_mesh(kind, mesh);
+                if let Some(arch) = self.arch_mut(kind) {
+                    arch.source_path = Some(path.display().to_string());
+                }
+                let tris = self.arch(kind).map_or(0, |a| a.mesh.triangle_count());
+
+                // If an active patient already has cached iMeshSegNet labels for this arch & triangle count,
+                // restore them instantaneously instead of re-running ONNX!
+                let arch_key = match kind {
+                    ArchKind::Upper => "upper",
+                    ArchKind::Lower => "lower",
+                };
+                if let Some(pid) = self.active_patient_id
+                    && let Some(cached_labels) =
+                        load_arch_segmentation_cache(&Self::vault_root_dir(), pid, arch_key, tris)
+                {
+                    let (seg, overlay) = {
+                        let Some(arch) = self.arch(kind) else { return };
+                        let seg = MeshSegmentation::from_triangle_labels(&arch.mesh, cached_labels);
+                        let ov = seg.compute_arch_analysis(&arch.mesh, kind);
+                        (seg, ov)
+                    };
+                    let count = seg.tooth_widths_mm.len();
+                    if let Some(arch) = self.arch_mut(kind) {
+                        arch.segmentation = Some(seg);
+                        arch.seg_source = Some(SegmentationSource::OnnxAi);
+                        arch.analysis_overlay = Some(overlay.clone());
+                    }
+                    self.manual_crowns.retain(|(a, _, _, _)| *a != kind);
+                    for &(fdi, p_a, p_b, _) in &overlay.crown_chords {
+                        self.manual_crowns.push((kind, fdi, p_a, p_b));
+                    }
+                    match kind {
+                        ArchKind::Upper => {
+                            self.upper_discrepancy.available_space_mm = overlay.available_space_mm;
+                        }
+                        ArchKind::Lower => {
+                            self.lower_discrepancy.available_space_mm = overlay.available_space_mm;
+                        }
+                    }
+                    self.recompute_from_manual_crowns();
+                    self.status_message = Some(format!(
+                        "{} cargado ({tris} triángulos) · Segmentación IA restaurada desde caché ({count} coronas FDI).",
+                        kind.label()
+                    ));
+                    return;
+                }
+
+                if self.auto_segment_on_load && self.has_valid_onnx_model() {
+                    self.start_onnx_segmentation_bg(kind, false);
+                    self.status_message = Some(format!(
+                        "{} cargado ({tris} triángulos) · Segmentando coronas con iMeshSegNet IA en segundo plano…",
+                        kind.label()
+                    ));
+                } else {
+                    self.status_message =
+                        Some(format!("{} cargado ({tris} triángulos)", kind.label()));
+                }
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Error al cargar STL: {err}"));
+            }
+        }
+    }
+
+    pub fn load_demo_arches(&mut self) {
+        let upper = demo::generate_demo_arch(ArchKind::Upper);
+        let lower = demo::generate_demo_arch(ArchKind::Lower);
+        self.set_arch_mesh(ArchKind::Upper, upper);
+        self.set_arch_mesh(ArchKind::Lower, lower);
+        self.status_message = Some("Modelos demo cargados en memoria".to_string());
+    }
+
+    pub fn set_arch_mesh(&mut self, kind: ArchKind, mesh: TriangleMesh) {
+        let Some(wgpu_state) = self.wgpu_state.clone() else {
+            return;
+        };
+
+        // Free previous GPU buffers if replacing
+        if let Some(old) = self.arch_mut(kind).take() {
+            remove_mesh(&wgpu_state, old.gpu_handle);
+        }
+
+        let bvh = MeshBvh::build(&mesh);
+        let gpu_handle = upload_mesh(&wgpu_state, &mesh);
+        let color = match kind {
+            ArchKind::Upper => [0.89, 0.87, 0.82], // Warm dental stone ivory
+            ArchKind::Lower => [0.78, 0.84, 0.90], // Subtle cool slate-ivory
+        };
+
+        self.seg_generation_counter += 1;
+        let generation = self.seg_generation_counter;
+        // Clear any stale simulation & crown endpoints belonging to this replaced arch
+        match kind {
+            ArchKind::Upper => self.sim_upper = None,
+            ArchKind::Lower => self.sim_lower = None,
+        }
+        self.manual_crowns.retain(|(a, _, _, _)| *a != kind);
+
+        let loaded = LoadedArch {
+            generation,
+            source_path: None,
+            mesh,
+            bvh,
+            gpu_handle,
+            visible: true,
+            alpha: 1.0,
+            color,
+            using_vertex_colors: false,
+            segmentation: None,
+            seg_source: None,
+            analysis_overlay: None,
+        };
+
+        *self.arch_mut(kind) = Some(loaded);
+        self.auto_detect_up_axis();
+        self.camera.set_preset(CameraPreset::Frontal);
+        self.fit_camera();
+    }
+
+    /// Detects whether the loaded intraoral scan(s) use Y-Up (Medit/iTero) or Z-Up (3Shape/CAD).
+    pub fn auto_detect_up_axis(&mut self) {
+        if let (Some(u), Some(l)) = (&self.upper, &self.lower) {
+            let delta = (u.mesh.aabb.center() - l.mesh.aabb.center()).abs();
+            if delta.y > delta.z && delta.y > delta.x {
+                self.camera.up_axis = UpAxis::YUp;
+                return;
+            } else if delta.z >= delta.y && delta.z > delta.x {
+                self.camera.up_axis = UpAxis::ZUp;
+                return;
+            }
+        }
+        // Single arch fallback: vertical occlusal axis is the shortest AABB extent (~15mm vs ~55-65mm)
+        let aabb = self.combined_aabb();
+        if aabb.is_valid() {
+            let sz = aabb.size();
+            if sz.y < sz.z && sz.y < sz.x {
+                self.camera.up_axis = UpAxis::YUp;
+            } else {
+                self.camera.up_axis = UpAxis::ZUp;
+            }
+        }
+    }
+
+    pub fn clear_arch(&mut self, kind: ArchKind) {
+        let wgpu_state = self.wgpu_state.clone();
+        if let (Some(wgpu_state), Some(old)) = (wgpu_state, self.arch_mut(kind).take()) {
+            remove_mesh(&wgpu_state, old.gpu_handle);
+        }
+    }
+
+    pub fn arch(&self, kind: ArchKind) -> Option<&LoadedArch> {
+        match kind {
+            ArchKind::Upper => self.upper.as_ref(),
+            ArchKind::Lower => self.lower.as_ref(),
+        }
+    }
+
+    pub fn arch_mut(&mut self, kind: ArchKind) -> &mut Option<LoadedArch> {
+        match kind {
+            ArchKind::Upper => &mut self.upper,
+            ArchKind::Lower => &mut self.lower,
+        }
+    }
+
+    pub fn combined_aabb(&self) -> Aabb {
+        let mut aabb = Aabb::EMPTY;
+        if let Some(ref u) = self.upper
+            && u.visible
+        {
+            aabb = aabb.union(u.mesh.aabb);
+        }
+        if let Some(ref l) = self.lower
+            && l.visible
+        {
+            aabb = aabb.union(l.mesh.aabb);
+        }
+        if !aabb.is_valid() {
+            if let Some(ref u) = self.upper {
+                aabb = aabb.union(u.mesh.aabb);
+            }
+            if let Some(ref l) = self.lower {
+                aabb = aabb.union(l.mesh.aabb);
+            }
+        }
+        aabb
+    }
+
+    pub fn fit_camera(&mut self) {
+        let aabb = self.combined_aabb();
+        if aabb.is_valid() {
+            self.camera.fit_bounds(aabb);
+        }
+    }
+
+    pub fn render_states(&self) -> Vec<ArchRenderState> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(ref u) = self.upper {
+            out.push(ArchRenderState {
+                handle: u.gpu_handle,
+                visible: u.visible,
+                alpha: u.alpha,
+                color: if u.using_vertex_colors {
+                    [1.0, 1.0, 1.0]
+                } else {
+                    u.color
+                },
+            });
+        }
+        if let Some(ref l) = self.lower {
+            out.push(ArchRenderState {
+                handle: l.gpu_handle,
+                visible: l.visible,
+                alpha: l.alpha,
+                color: if l.using_vertex_colors {
+                    [1.0, 1.0, 1.0]
+                } else {
+                    l.color
+                },
+            });
+        }
+        out
+    }
+
+    pub fn raycast_visible(&self, ray: Ray) -> Option<RaycastHit> {
+        let mut best: Option<RaycastHit> = None;
+        for arch in [&self.upper, &self.lower].into_iter().flatten() {
+            if !arch.visible {
+                continue;
+            }
+            if let Some(hit) = arch.bvh.raycast(&arch.mesh, ray)
+                && best.is_none_or(|b| hit.distance < b.distance)
+            {
+                best = Some(hit);
+            }
+        }
+        best
+    }
+
+    pub fn can_undo_3d(&self) -> bool {
+        !self.undo_3d_stack.is_empty()
+    }
+
+    pub fn push_undo_3d(&mut self, action: UndoAction3D) {
+        const MAX_UNDO: usize = 60;
+        if self.undo_3d_stack.len() >= MAX_UNDO {
+            self.undo_3d_stack.remove(0);
+        }
+        self.undo_3d_stack.push(action);
+    }
+
+    pub fn undo_3d(&mut self) {
+        let Some(action) = self.undo_3d_stack.pop() else {
+            return;
+        };
+        match action {
+            UndoAction3D::PendingMeasurementPoint => {
+                self.pending_point = None;
+                self.status_message = Some("Deshecho: punto inicial de regla cancelado".into());
+            }
+            UndoAction3D::MeasurementAdded(id) => {
+                self.measurements.retain(|m| m.id != id);
+                self.status_message = Some(format!("Deshecho: medición #{id} eliminada"));
+            }
+            UndoAction3D::MeasurementsCleared(prev) => {
+                self.measurements = prev;
+                self.status_message = Some("Deshecho: mediciones restauradas".into());
+            }
+            UndoAction3D::IcpPairAdded { is_moving } => {
+                if is_moving {
+                    self.icp_pairs_moving.pop();
+                } else {
+                    self.icp_pairs_fixed.pop();
+                }
+                self.status_message = Some("Deshecho: último punto ICP eliminado".into());
+            }
+            UndoAction3D::ArchTransformApplied { kind, inverse_mat } => {
+                self.apply_transform_to_arch_raw(kind, inverse_mat);
+                self.status_message = Some(format!(
+                    "Deshecho: alineación en {} revertida",
+                    kind.label()
+                ));
+            }
+            UndoAction3D::SegmentationChanged { kind, prev_labels } => {
+                let Some(wgpu_state) = self.wgpu_state.clone() else {
+                    return;
+                };
+                if let Some(arch) = self.arch_mut(kind) {
+                    remove_mesh(&wgpu_state, arch.gpu_handle);
+                    if let Some(labels) = prev_labels {
+                        let seg = MeshSegmentation::from_triangle_labels(&arch.mesh, labels);
+                        let colors = seg.vertex_colors();
+                        arch.gpu_handle =
+                            upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
+                        arch.using_vertex_colors = true;
+                        arch.segmentation = Some(seg);
+                    } else {
+                        arch.gpu_handle = upload_mesh(&wgpu_state, &arch.mesh);
+                        arch.using_vertex_colors = false;
+                        arch.segmentation = None;
+                    }
+                }
+                self.status_message = Some("Deshecho: segmentación anterior restaurada".into());
+            }
+            UndoAction3D::ManualCrownPending => {
+                self.manual_crown_pending = None;
+                self.status_message = Some("Deshecho: punto mesial cancelado".into());
+            }
+            UndoAction3D::ManualCrownAdded { arch, fdi } => {
+                self.manual_crowns
+                    .retain(|(a, f, _, _)| !(*a == arch && *f == fdi));
+                self.recompute_from_manual_crowns();
+                self.status_message = Some(format!("Deshecho: medición FDI {fdi} eliminada"));
+            }
+            UndoAction3D::CrownsSnapshot(prev) => {
+                self.manual_crowns = prev;
+                self.dragging_crown_pt = None;
+                self.recompute_from_manual_crowns();
+                self.status_message =
+                    Some("Deshecho: puntos coronarios anteriores restaurados".into());
+            }
+        }
+    }
+
+    pub fn infer_drop_arch(&self, path: &Path) -> ArchKind {
+        let lower_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        if lower_name.contains("lower")
+            || lower_name.contains("inferior")
+            || lower_name.contains("mand")
+            || lower_name.contains("_inf")
+        {
+            ArchKind::Lower
+        } else if lower_name.contains("upper")
+            || lower_name.contains("superior")
+            || lower_name.contains("max")
+            || lower_name.contains("_sup")
+            || self.upper.is_none()
+        {
+            ArchKind::Upper
+        } else {
+            ArchKind::Lower
+        }
+    }
+}

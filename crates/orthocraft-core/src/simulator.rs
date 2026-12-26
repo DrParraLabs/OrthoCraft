@@ -170,12 +170,14 @@ impl AlignmentSimulation {
         // Helper: sample ideal curve & unit tangent at arc-length `s`
         let sample_at_s = |s: f64| -> ((f64, f64), (f64, f64)) {
             let s = s.clamp(0.0, total_arc_len);
-            let idx = cum_len
-                .partition_point(|&l| l < s)
-                .clamp(1, samples);
+            let idx = cum_len.partition_point(|&l| l < s).clamp(1, samples);
             let l0 = cum_len[idx - 1];
             let l1 = cum_len[idx];
-            let frac = if (l1 - l0) > 1e-9 { (s - l0) / (l1 - l0) } else { 0.0 };
+            let frac = if (l1 - l0) > 1e-9 {
+                (s - l0) / (l1 - l0)
+            } else {
+                0.0
+            };
             let p0 = curve_2d[idx - 1];
             let p1 = curve_2d[idx];
             let px = p0.0 + (p1.0 - p0.0) * frac;
@@ -267,12 +269,7 @@ impl AlignmentSimulation {
     }
 
     /// Applies interpolated tooth alignment at `progress` in `[0.0, 1.0]` directly onto `mesh`.
-    pub fn apply_at_progress(
-        &self,
-        mesh: &mut TriangleMesh,
-        vertex_labels: &[u8],
-        progress: f64,
-    ) {
+    pub fn apply_at_progress(&self, mesh: &mut TriangleMesh, vertex_labels: &[u8], progress: f64) {
         let t = progress.clamp(0.0, 1.0);
         // Smoothstep easing for natural clinical presentation
         let smooth_t = t * t * (3.0 - 2.0 * t);

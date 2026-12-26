@@ -67,7 +67,13 @@ fn is_binary_stl(bytes: &[u8]) -> bool {
 #[inline]
 fn quantize_f32_bits(v: [f32; 3]) -> [u32; 3] {
     // Normalize -0.0 to +0.0 so identical vertices weld cleanly
-    let norm = |x: f32| if x == 0.0 { 0.0f32.to_bits() } else { x.to_bits() };
+    let norm = |x: f32| {
+        if x == 0.0 {
+            0.0f32.to_bits()
+        } else {
+            x.to_bits()
+        }
+    };
     [norm(v[0]), norm(v[1]), norm(v[2])]
 }
 
@@ -148,7 +154,9 @@ fn parse_ascii_stl(name: &str, bytes: &[u8]) -> Result<TriangleMesh, MeshError> 
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("vertex") {
-            let mut coords = rest.split_whitespace().filter_map(|s| s.parse::<f32>().ok());
+            let mut coords = rest
+                .split_whitespace()
+                .filter_map(|s| s.parse::<f32>().ok());
             if let (Some(x), Some(y), Some(z)) = (coords.next(), coords.next(), coords.next()) {
                 tri_verts.push([x, y, z]);
                 if tri_verts.len() == 3 {

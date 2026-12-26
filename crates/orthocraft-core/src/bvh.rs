@@ -81,7 +81,15 @@ impl MeshBvh {
             count: tri_count as u32,
         });
 
-        Self::subdivide(0, 0, tri_count, &mut nodes, &mut tri_indices, &tri_aabbs, &tri_centroids);
+        Self::subdivide(
+            0,
+            0,
+            tri_count,
+            &mut nodes,
+            &mut tri_indices,
+            &tri_aabbs,
+            &tri_centroids,
+        );
 
         Self { nodes, tri_indices }
     }

@@ -10,11 +10,9 @@ use crate::detector::{DetectorError, LandmarkDetector, PredictedLandmark};
 use crate::landmarks::LandmarkId;
 
 /// Official Hugging Face URL for the quantized INT8 CEPHA29 ONNX model (CC-BY-4.0).
-pub const CEPHA29_INT8_URL: &str =
-    "https://huggingface.co/MuhammadNabeelSh/cephalometry-landmarks/resolve/main/landmarks-cepha29.int8.onnx";
+pub const CEPHA29_INT8_URL: &str = "https://huggingface.co/MuhammadNabeelSh/cephalometry-landmarks/resolve/main/landmarks-cepha29.int8.onnx";
 pub const CEPHA29_INT8_FILENAME: &str = "landmarks-cepha29.int8.onnx";
-pub const CEPHA29_ATTRIBUTION: &str =
-    "Modelo CEPHA29 (HRNet-W32) por MuhammadNabeelSh (Hugging Face) · Dataset Aariz · Licencia CC-BY-4.0";
+pub const CEPHA29_ATTRIBUTION: &str = "Modelo CEPHA29 (HRNet-W32) por MuhammadNabeelSh (Hugging Face) · Dataset Aariz · Licencia CC-BY-4.0";
 
 const INPUT_SIZE: u32 = 768;
 const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
@@ -119,11 +117,9 @@ impl LandmarkDetector for Cepha29OnnxDetector {
             nchw[2 * plane + i] = (b as f32 / 255.0 - IMAGENET_MEAN[2]) / IMAGENET_STD[2];
         }
 
-        let input_tensor = Tensor::from_array((
-            [1usize, 3, INPUT_SIZE as usize, INPUT_SIZE as usize],
-            nchw,
-        ))
-        .map_err(|e| DetectorError::ExecutionFailed(e.to_string()))?;
+        let input_tensor =
+            Tensor::from_array(([1usize, 3, INPUT_SIZE as usize, INPUT_SIZE as usize], nchw))
+                .map_err(|e| DetectorError::ExecutionFailed(e.to_string()))?;
 
         let mut session = self
             .session

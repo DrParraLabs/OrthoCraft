@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+#[cfg(feature = "photo-ai")]
 use std::sync::mpsc::{self, Receiver};
 
 use eframe::egui::{
@@ -9,6 +10,7 @@ use eframe::egui::{
 use image::{DynamicImage, Rgba, RgbaImage, imageops};
 use orthocraft_vault::{ALL_PHOTO_SLOTS, PhotoEditRecord, PhotoSlot};
 
+#[cfg(feature = "photo-ai")]
 use crate::photo_ai::{
     CLIP_VISION_URL, FolderImportResult, YUNET_URL, analyze_photo_folder,
     default_clip_vision_model_path, default_yunet_model_path, download_file_atomic,
@@ -28,8 +30,11 @@ pub struct PhotosUiState {
     pub selected_slot: PhotoSlot,
     pub photos: HashMap<PhotoSlot, LoadedPhoto>,
     pub show_alignment_grid: bool,
+    #[cfg(feature = "photo-ai")]
     pub folder_import_rx: Option<Receiver<Result<FolderImportResult, String>>>,
+    #[cfg(feature = "photo-ai")]
     pub model_dl_rx: Option<Receiver<Result<(), String>>>,
+    #[cfg(feature = "photo-ai")]
     pub folder_candidates: HashMap<PhotoSlot, Vec<(PhotoEditRecord, f32)>>,
     pub status: Option<String>,
 }
@@ -40,8 +45,11 @@ impl Default for PhotosUiState {
             selected_slot: PhotoSlot::ExtraoralFrontalSmile,
             photos: HashMap::new(),
             show_alignment_grid: true,
+            #[cfg(feature = "photo-ai")]
             folder_import_rx: None,
+            #[cfg(feature = "photo-ai")]
             model_dl_rx: None,
+            #[cfg(feature = "photo-ai")]
             folder_candidates: HashMap::new(),
             status: None,
         }
@@ -86,7 +94,9 @@ pub fn read_image_bytes_supporting_heic(path: &Path) -> Result<Vec<u8>, String> 
         }
         #[cfg(not(target_os = "macos"))]
         {
-            return Err("El formato HEIC/HEIF requiere macOS o convertir previamente a JPG/PNG.".into());
+            return Err(
+                "El formato HEIC/HEIF requiere macOS o convertir previamente a JPG/PNG.".into(),
+            );
         }
     }
 
@@ -94,10 +104,12 @@ pub fn read_image_bytes_supporting_heic(path: &Path) -> Result<Vec<u8>, String> 
 }
 
 impl PhotosUiState {
+    #[cfg(feature = "photo-ai")]
     pub fn are_ai_models_ready(&self) -> bool {
         default_yunet_model_path().exists() && default_clip_vision_model_path().exists()
     }
 
+    #[cfg(feature = "photo-ai")]
     pub fn start_photo_models_download(&mut self, ctx: &egui::Context) {
         if self.model_dl_rx.is_some() {
             return;
@@ -124,6 +136,7 @@ impl PhotosUiState {
         });
     }
 
+    #[cfg(feature = "photo-ai")]
     pub fn start_ai_folder_import(&mut self, ctx: &egui::Context, folder: std::path::PathBuf) {
         if self.folder_import_rx.is_some() {
             return;
@@ -140,6 +153,7 @@ impl PhotosUiState {
         });
     }
 
+    #[cfg(feature = "photo-ai")]
     pub fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         if self.folder_import_rx.is_some() || self.model_dl_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -183,6 +197,9 @@ impl PhotosUiState {
             }
         }
     }
+
+    #[cfg(not(feature = "photo-ai"))]
+    pub fn poll_background_tasks(&mut self, _ctx: &egui::Context) {}
 
     pub fn swap_slots(&mut self, a: PhotoSlot, b: PhotoSlot) {
         if a == b {
@@ -337,7 +354,8 @@ fn rotate_rgba_bilinear(src: &RgbaImage, angle_deg: f32) -> RgbaImage {
 }
 
 fn apply_photo_edits(src: &DynamicImage, edit: &PhotoEditRecord) -> RgbaImage {
-    let mut rgba = if edit.rotate_90_steps % 4 == 0 && !edit.flip_horizontal && !edit.flip_vertical {
+    let mut rgba = if edit.rotate_90_steps % 4 == 0 && !edit.flip_horizontal && !edit.flip_vertical
+    {
         src.to_rgba8()
     } else {
         let mut img = src.clone();
@@ -391,78 +409,81 @@ pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
         let slot = state.selected_slot;
         let has_photo = state.photos.contains_key(&slot);
 
-        // 0. Importación automática por carpeta (IA: YuNet + CLIP)
-        let importing = state.folder_import_rx.is_some();
-        let downloading = state.model_dl_rx.is_some();
-        let ai_ready = state.are_ai_models_ready();
-        inspector_section(
-            ui,
-            "photos_sec_ai_import",
-            "Importación Inteligente (IA)",
-            Some((
-                if importing {
-                    "Analizando…"
-                } else if ai_ready {
-                    "Listo ✓"
-                } else {
-                    "Descargar"
-                },
-                if importing {
-                    ACCENT_TEAL
-                } else if ai_ready {
-                    ACCENT_EMERALD
-                } else {
-                    TEXT_MUTED
-                },
-            )),
-            true,
-            |ui| {
-                if importing || downloading {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
+        // 0. Importación automática por carpeta (IA: YuNet + CLIP, feature-gated)
+        #[cfg(feature = "photo-ai")]
+        {
+            let importing = state.folder_import_rx.is_some();
+            let downloading = state.model_dl_rx.is_some();
+            let ai_ready = state.are_ai_models_ready();
+            inspector_section(
+                ui,
+                "photos_sec_ai_import",
+                "Importación Inteligente (IA)",
+                Some((
+                    if importing {
+                        "Analizando…"
+                    } else if ai_ready {
+                        "Listo ✓"
+                    } else {
+                        "Descargar"
+                    },
+                    if importing {
+                        ACCENT_TEAL
+                    } else if ai_ready {
+                        ACCENT_EMERALD
+                    } else {
+                        TEXT_MUTED
+                    },
+                )),
+                true,
+                |ui| {
+                    if importing || downloading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(if importing {
+                                    "Clasificando y recortando fotos con IA…"
+                                } else {
+                                    "Descargando modelos YuNet + CLIP…"
+                                })
+                                .size(11.0)
+                                .color(ACCENT_TEAL),
+                            );
+                        });
+                    } else if ai_ready {
+                        if ui
+                            .button("Importar carpeta de fotos (IA)…")
+                            .on_hover_text(
+                                "Analiza todas las fotos (.heic/.jpg/.png), selecciona las mejores 8 vistas y las nivela/recorta automáticamente.",
+                            )
+                            .clicked()
+                            && let Some(folder) = rfd::FileDialog::new()
+                                .set_title("Seleccionar carpeta con fotografías clínicas")
+                                .pick_folder()
+                        {
+                            state.start_ai_folder_import(ui.ctx(), folder);
+                        }
                         ui.label(
-                            RichText::new(if importing {
-                                "Clasificando y recortando fotos con IA…"
-                            } else {
-                                "Descargando modelos YuNet + CLIP…"
-                            })
-                            .size(11.0)
-                            .color(ACCENT_TEAL),
-                        );
-                    });
-                } else if ai_ready {
-                    if ui
-                        .button("Importar carpeta de fotos (IA)…")
-                        .on_hover_text(
-                            "Analiza todas las fotos (.heic/.jpg/.png), selecciona las mejores 8 vistas y las nivela/recorta automáticamente.",
+                            RichText::new("Selecciona automáticamente las 8 vistas, nivela ojos (YuNet) y recorta cada toma.")
+                                .size(10.5)
+                                .color(TEXT_MUTED),
                         )
-                        .clicked()
-                        && let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Seleccionar carpeta con fotografías clínicas")
-                            .pick_folder()
-                    {
-                        state.start_ai_folder_import(ui.ctx(), folder);
+                        .on_hover_text(
+                            "Palabras clave opcionales en nombres de archivo: reposo, sonrisa, perfil, intra front, der, izq, oclus sup, oclus inf.",
+                        );
+                    } else {
+                        if ui.button("Descargar modelos IA (~85 MB, MIT)").clicked() {
+                            state.start_photo_models_download(ui.ctx());
+                        }
+                        ui.label(
+                            RichText::new("YuNet (rostro/ojos) + CLIP ViT-B/32 (8 vistas). 100% local.")
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                        );
                     }
-                    ui.label(
-                        RichText::new("Selecciona automáticamente las 8 vistas, nivela ojos (YuNet) y recorta cada toma.")
-                            .size(10.5)
-                            .color(TEXT_MUTED),
-                    )
-                    .on_hover_text(
-                        "Palabras clave opcionales en nombres de archivo: reposo, sonrisa, perfil, intra front, der, izq, oclus sup, oclus inf.",
-                    );
-                } else {
-                    if ui.button("Descargar modelos IA (~85 MB, MIT)").clicked() {
-                        state.start_photo_models_download(ui.ctx());
-                    }
-                    ui.label(
-                        RichText::new("YuNet (rostro/ojos) + CLIP ViT-B/32 (8 vistas). 100% local.")
-                            .size(10.5)
-                            .color(TEXT_MUTED),
-                    );
-                }
-            },
-        );
+                },
+            );
+        }
 
         // 1. Vista seleccionada
         inspector_section(
@@ -493,6 +514,7 @@ pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
                         state.photos.remove(&slot);
                     }
                 });
+                #[cfg(feature = "photo-ai")]
                 if let Some(cands) = state.folder_candidates.get(&slot).cloned()
                     && !cands.is_empty()
                 {
@@ -689,15 +711,12 @@ pub fn draw_photos_workspace(ui: &mut Ui, state: &mut PhotosUiState) {
     let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
     for file in dropped {
         let path = file.path();
-        let is_img = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| {
-                matches!(
-                    e.to_ascii_lowercase().as_str(),
-                    "png" | "jpg" | "jpeg" | "heic" | "heif"
-                )
-            });
+        let is_img = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "heic" | "heif"
+            )
+        });
         if is_img {
             let slot = state.selected_slot;
             state.load_photo_into_slot(ui.ctx(), slot, path, None);
@@ -785,7 +804,8 @@ pub fn draw_photos_workspace(ui: &mut Ui, state: &mut PhotosUiState) {
             }
             if !tags.is_empty() {
                 let label = tags.join(" · ");
-                let pill_w = (label.chars().count() as f32 * 6.8 + 14.0).min(cell_rect.width() - 12.0);
+                let pill_w =
+                    (label.chars().count() as f32 * 6.8 + 14.0).min(cell_rect.width() - 12.0);
                 let pill_rect = Rect::from_min_size(
                     Pos2::new(cell_rect.max.x - pill_w - 6.0, cell_rect.min.y + 6.0),
                     Vec2::new(pill_w, 19.0),
@@ -836,8 +856,11 @@ pub fn draw_photos_workspace(ui: &mut Ui, state: &mut PhotosUiState) {
             egui::FontId::proportional(11.0),
             if selected { Color32::WHITE } else { TEXT_MUTED },
         );
-        painter.rect_stroke(cell_rect, CornerRadius::same(8), border, egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            cell_rect,
+            CornerRadius::same(8),
+            border,
+            egui::StrokeKind::Inside,
+        );
     }
 }
-
-

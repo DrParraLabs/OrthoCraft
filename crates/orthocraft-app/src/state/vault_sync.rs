@@ -1,0 +1,262 @@
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use orthocraft_ceph::{CephCalibration, landmark_from_code};
+use orthocraft_core::ArchKind;
+use orthocraft_vault::{PatientVault, VisitSnapshot, delete_patient_media, store_patient_media};
+
+use super::AppState;
+
+impl AppState {
+    pub fn vault_root_dir() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("OrthoCraft")
+    }
+
+    pub fn ensure_vault_open(&mut self) {
+        if self.vault.is_some() {
+            return;
+        }
+        let db_path = Self::vault_root_dir().join("vault.db");
+        match PatientVault::open_file(&db_path) {
+            Ok(v) => {
+                self.vault = Some(v);
+                self.refresh_patients_list();
+            }
+            Err(e) => {
+                self.status_message = Some(format!("No se pudo abrir vault local: {e}"));
+            }
+        }
+    }
+
+    pub fn delete_patient_and_media(&mut self, pid: i64) {
+        if let Some(ref vault) = self.vault {
+            let _ = vault.delete_patient(pid);
+        }
+        delete_patient_media(&Self::vault_root_dir(), pid);
+        if self.active_patient_id == Some(pid) {
+            self.active_patient_id = None;
+            self.active_visit_id = None;
+            self.visits_cache.clear();
+        }
+        self.refresh_patients_list();
+    }
+
+    /// When a patient is active, ensures any newly imported STL, lateral cephalogram, or
+    /// clinical photograph is copied into `OrthoCraft/patients/patient_<id>/` and auto-saved
+    /// into the patient's active SQLite visit snapshot. In Quick Analysis (no active patient),
+    /// does nothing (100% in-memory).
+    pub fn sync_active_patient_media_and_autosave(&mut self) {
+        let Some(pid) = self.active_patient_id else {
+            return;
+        };
+        let root = Self::vault_root_dir();
+        let patient_dir = root.join("patients").join(format!("patient_{pid}"));
+        let mut changed = false;
+
+        // 1. Archive Upper & Lower STLs
+        for arch_opt in [&mut self.upper, &mut self.lower] {
+            if let Some(arch) = arch_opt.as_mut()
+                && let Some(ref p_str) = arch.source_path
+            {
+                let src = Path::new(p_str);
+                if src.exists()
+                    && !src.starts_with(&patient_dir)
+                    && let Ok(dest) = store_patient_media(&root, pid, "stl", src)
+                {
+                    arch.source_path = Some(dest.display().to_string());
+                    changed = true;
+                }
+            }
+        }
+
+        // 2. Archive 2D Cephalometry radiograph
+        if let Some(ref p_str) = self.ceph_ui.image_path {
+            let src = Path::new(p_str);
+            if src.exists()
+                && !src.starts_with(&patient_dir)
+                && let Ok(dest) = store_patient_media(&root, pid, "ceph", src)
+            {
+                self.ceph_ui.image_path = Some(dest.display().to_string());
+                changed = true;
+            }
+        }
+
+        // 3. Archive Clinical Photos
+        for photo in self.photos_ui.photos.values_mut() {
+            let src = Path::new(&photo.edit.path);
+            if !photo.edit.path.is_empty()
+                && src.exists()
+                && !src.starts_with(&patient_dir)
+                && let Ok(dest) = store_patient_media(&root, pid, "photos", src)
+            {
+                photo.edit.path = dest.display().to_string();
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.ensure_vault_open();
+            let snap = self.build_visit_snapshot();
+            self.persist_active_patient_snapshot(pid, &snap);
+            self.refresh_patients_list();
+            self.status_message = Some("Archivos guardados en la ficha local del paciente.".into());
+            return;
+        }
+
+        // Periodically auto-save cephalometry landmarks/calibration, photo edits, and 3D metrics
+        // whenever they change for an active patient (~every 800 ms, zero disk writes in Quick Analysis).
+        if self.last_autosave_check.elapsed() >= Duration::from_millis(800) {
+            self.last_autosave_check = Instant::now();
+            let snap = self.build_visit_snapshot();
+            if let Ok(json) = serde_json::to_string(&snap) {
+                let mut h = DefaultHasher::new();
+                pid.hash(&mut h);
+                self.active_visit_id.hash(&mut h);
+                json.hash(&mut h);
+                let sig = h.finish();
+                if self.last_saved_snapshot_hash != Some(sig) {
+                    let has_any_data = snap.upper_stl_path.is_some()
+                        || snap.lower_stl_path.is_some()
+                        || snap.ceph_image_path.is_some()
+                        || !snap.ceph_landmarks.is_empty()
+                        || !snap.photos.is_empty();
+                    if has_any_data {
+                        self.ensure_vault_open();
+                        self.persist_active_patient_snapshot(pid, &snap);
+                        self.last_saved_snapshot_hash = Some(sig);
+                    }
+                }
+            }
+        }
+    }
+
+    fn persist_active_patient_snapshot(&mut self, pid: i64, snap: &VisitSnapshot) {
+        if let Some(vid) = self.active_visit_id {
+            if let Some(ref vault) = self.vault {
+                let _ = vault.save_visit_snapshot(vid, snap);
+            }
+        } else if let Some(ref vault) = self.vault {
+            if let Some(latest) = self.visits_cache.first() {
+                let vid = latest.id;
+                let _ = vault.save_visit_snapshot(vid, snap);
+                self.active_visit_id = Some(vid);
+            } else if let Ok(vid) = vault.create_visit(pid, "Inicial", "2026-12-26", snap) {
+                self.active_visit_id = Some(vid);
+                self.refresh_patients_list();
+            }
+        }
+        if let Ok(json) = serde_json::to_string(snap) {
+            let mut h = DefaultHasher::new();
+            pid.hash(&mut h);
+            self.active_visit_id.hash(&mut h);
+            json.hash(&mut h);
+            self.last_saved_snapshot_hash = Some(h.finish());
+        }
+    }
+
+    pub fn refresh_patients_list(&mut self) {
+        if let Some(ref vault) = self.vault {
+            if let Ok(list) = vault.list_patients() {
+                self.patients_cache = list;
+            }
+            if let Some(pid) = self.active_patient_id
+                && let Ok(vlist) = vault.list_visits(pid)
+            {
+                self.visits_cache = vlist;
+            }
+        }
+    }
+
+    pub fn build_visit_snapshot(&self) -> VisitSnapshot {
+        let mut ceph_landmarks = HashMap::new();
+        for (id, pt) in &self.ceph_ui.points {
+            ceph_landmarks.insert(id.info().code.to_string(), *pt);
+        }
+        VisitSnapshot {
+            upper_stl_path: self.upper.as_ref().and_then(|a| a.source_path.clone()),
+            lower_stl_path: self.lower.as_ref().and_then(|a| a.source_path.clone()),
+            upper_intercanine_mm: self.transverse.upper_intercanine_mm,
+            lower_intercanine_mm: self.transverse.lower_intercanine_mm,
+            upper_intermolar_mm: self.transverse.upper_intermolar_mm,
+            lower_intermolar_mm: self.transverse.lower_intermolar_mm,
+            upper_available_mm: self.upper_discrepancy.available_space_mm,
+            upper_required_mm: self.upper_discrepancy.required_space_mm,
+            lower_available_mm: self.lower_discrepancy.available_space_mm,
+            lower_required_mm: self.lower_discrepancy.required_space_mm,
+            bolton_u6: self.bolton.upper_anterior_6_mm,
+            bolton_l6: self.bolton.lower_anterior_6_mm,
+            bolton_u12: self.bolton.upper_overall_12_mm,
+            bolton_l12: self.bolton.lower_overall_12_mm,
+            ceph_image_path: self.ceph_ui.image_path.clone(),
+            ceph_pixels_per_mm: self.ceph_ui.calibration.map(|c| c.pixels_per_mm),
+            ceph_landmarks,
+            photos: self.photos_ui.export_records(),
+        }
+    }
+
+    pub fn restore_visit_snapshot(&mut self, ctx: &eframe::egui::Context, snap: VisitSnapshot) {
+        if let Some(ref p) = snap.upper_stl_path
+            && Path::new(p).exists()
+        {
+            self.load_arch_from_path(ArchKind::Upper, Path::new(p));
+        }
+        if let Some(ref p) = snap.lower_stl_path
+            && Path::new(p).exists()
+        {
+            self.load_arch_from_path(ArchKind::Lower, Path::new(p));
+        }
+
+        self.transverse.upper_intercanine_mm = snap.upper_intercanine_mm;
+        self.transverse.lower_intercanine_mm = snap.lower_intercanine_mm;
+        self.transverse.upper_intermolar_mm = snap.upper_intermolar_mm;
+        self.transverse.lower_intermolar_mm = snap.lower_intermolar_mm;
+        self.upper_discrepancy.available_space_mm = snap.upper_available_mm;
+        self.upper_discrepancy.required_space_mm = snap.upper_required_mm;
+        self.lower_discrepancy.available_space_mm = snap.lower_available_mm;
+        self.lower_discrepancy.required_space_mm = snap.lower_required_mm;
+        self.bolton.upper_anterior_6_mm = snap.bolton_u6;
+        self.bolton.lower_anterior_6_mm = snap.bolton_l6;
+        self.bolton.upper_overall_12_mm = snap.bolton_u12;
+        self.bolton.lower_overall_12_mm = snap.bolton_l12;
+
+        if let Some(ref p) = snap.ceph_image_path
+            && Path::new(p).exists()
+        {
+            self.ceph_ui.load_image_from_path(ctx, Path::new(p));
+        }
+        self.ceph_ui.calibration = snap.ceph_pixels_per_mm.map(|px| CephCalibration {
+            pixels_per_mm: px,
+            reference_mm: 10.0,
+        });
+        self.ceph_ui.points.clear();
+        for (code, pt) in snap.ceph_landmarks {
+            if let Some(id) = landmark_from_code(&code) {
+                self.ceph_ui.points.insert(id, pt);
+            }
+        }
+
+        self.photos_ui.photos.clear();
+        for (slot, edit) in snap.photos {
+            let p = Path::new(&edit.path);
+            if p.exists() {
+                self.photos_ui
+                    .load_photo_into_slot(ctx, slot, p, Some(edit.clone()));
+            }
+        }
+        if let Some(pid) = self.active_patient_id
+            && let Ok(json) = serde_json::to_string(&self.build_visit_snapshot())
+        {
+            let mut h = DefaultHasher::new();
+            pid.hash(&mut h);
+            self.active_visit_id.hash(&mut h);
+            json.hash(&mut h);
+            self.last_saved_snapshot_hash = Some(h.finish());
+        }
+        self.status_message = Some("Visita clínica restaurada desde el vault local.".into());
+    }
+}

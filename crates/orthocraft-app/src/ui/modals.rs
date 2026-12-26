@@ -1,0 +1,480 @@
+use eframe::egui::{self, Align, Color32, Layout, RichText, Ui, Vec2};
+
+use crate::state::WorkspaceMode;
+use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, TEXT_MUTED};
+
+use super::{OrthoCraftApp, card_frame};
+
+impl OrthoCraftApp {
+    pub(super) fn draw_patients_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.state.show_patients_window;
+        let mut close_window = false;
+        let mut load_visit_id: Option<i64> = None;
+
+        egui::Window::new("Registro local de Pacientes (SQLite · Opt-in)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_size(Vec2::new(740.0, 450.0))
+            .min_size(Vec2::new(680.0, 380.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "Base de datos 100% local en tu Mac (nunca sube datos a la nube). Al trabajar con un paciente activo, sus archivos y avances se guardan automáticamente en disco; sin paciente seleccionado (Análisis Rápido), todo queda en memoria.",
+                    )
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
+                ui.separator();
+
+                ui.columns(2, |cols| {
+                    // Left column: Patients
+                    cols[0].label(RichText::new("Pacientes").strong().size(13.0));
+                    card_frame(&mut cols[0], |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.state.new_patient_name)
+                                    .hint_text("Nombre o código…")
+                                    .desired_width(165.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.state.new_patient_age)
+                                    .hint_text("Edad")
+                                    .desired_width(60.0),
+                            );
+                            if ui.button("Crear").clicked() && !self.state.new_patient_name.trim().is_empty() {
+                                let age = self.state.new_patient_age.trim().parse::<u8>().ok();
+                                let name = self.state.new_patient_name.clone();
+                                let notes = self.state.new_patient_notes.clone();
+                                if let Some(ref vault) = self.state.vault
+                                    && let Ok(pid) = vault.create_patient(&name, age, &notes)
+                                {
+                                    self.state.active_patient_id = Some(pid);
+                                    self.state.active_visit_id = None;
+                                    self.state.new_patient_name.clear();
+                                    self.state.new_patient_age.clear();
+                                    self.state.new_patient_notes.clear();
+                                    self.state.refresh_patients_list();
+                                }
+                            }
+                        });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.state.new_patient_notes)
+                                .hint_text("Notas breves (opcional)")
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+
+                    cols[0].add_space(6.0);
+                    let mut select_pid: Option<i64> = None;
+                    let mut delete_pid: Option<i64> = None;
+                    egui::ScrollArea::vertical().id_salt("patients_scroll").show(&mut cols[0], |ui| {
+                        for p in &self.state.patients_cache {
+                            let selected = self.state.active_patient_id == Some(p.id);
+                            ui.horizontal(|ui| {
+                                let age_txt = p.age_years.map_or(String::new(), |a| format!(" ({a} a.)"));
+                                if ui
+                                    .selectable_label(selected, format!("{}{age_txt}", p.code_or_name))
+                                    .clicked()
+                                {
+                                    select_pid = Some(p.id);
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("✕").on_hover_text("Eliminar paciente").clicked() {
+                                        delete_pid = Some(p.id);
+                                    }
+                                });
+                            });
+                        }
+                    });
+
+                    if let Some(pid) = select_pid {
+                        self.state.active_patient_id = Some(pid);
+                        self.state.active_visit_id = None;
+                        self.state.refresh_patients_list();
+                    }
+                    if let Some(pid) = delete_pid {
+                        self.state.delete_patient_and_media(pid);
+                    }
+
+                    // Right column: Visits for selected patient
+                    cols[1].horizontal(|ui| {
+                        ui.label(RichText::new("Visitas / Etapas").strong().size(13.0));
+                        if self.state.active_patient_id.is_some() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Trabajar con paciente →").clicked() {
+                                    self.state.show_welcome = false;
+                                    close_window = true;
+                                }
+                            });
+                        }
+                    });
+                    if let Some(pid) = self.state.active_patient_id {
+                        card_frame(&mut cols[1], |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.state.new_visit_label)
+                                        .hint_text("Ej. Inicial / Control 6m")
+                                        .desired_width(175.0),
+                                );
+                                if ui.button("Guardar nueva").clicked() {
+                                    self.state.sync_active_patient_media_and_autosave();
+                                    let snap = self.state.build_visit_snapshot();
+                                    let label = if self.state.new_visit_label.trim().is_empty() {
+                                        "Visita"
+                                    } else {
+                                        self.state.new_visit_label.trim()
+                                    };
+                                    if let Some(ref vault) = self.state.vault
+                                        && let Ok(vid) = vault.create_visit(pid, label, "2026-12-26", &snap)
+                                    {
+                                        self.state.active_visit_id = Some(vid);
+                                        self.state.status_message = Some(format!("Visita '{label}' guardada localmente."));
+                                        self.state.refresh_patients_list();
+                                    }
+                                }
+                            });
+                            if let Some(vid) = self.state.active_visit_id
+                                && ui.small_button("Sobrescribir visita activa con estado actual").clicked()
+                            {
+                                let snap = self.state.build_visit_snapshot();
+                                if let Some(ref vault) = self.state.vault
+                                    && vault.save_visit_snapshot(vid, &snap).is_ok()
+                                {
+                                    self.state.status_message = Some("Visita activa actualizada.".into());
+                                }
+                            }
+                        });
+
+                        cols[1].add_space(6.0);
+                        egui::ScrollArea::vertical().id_salt("visits_scroll").show(&mut cols[1], |ui| {
+                            for v in &self.state.visits_cache {
+                                let is_active = self.state.active_visit_id == Some(v.id);
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .selectable_label(is_active, format!("{} · {}", v.label, v.date_iso))
+                                        .clicked()
+                                    {
+                                        self.state.active_visit_id = Some(v.id);
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Cargar").clicked() {
+                                            load_visit_id = Some(v.id);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                    } else {
+                        cols[1].label(
+                            RichText::new("Selecciona o crea un paciente a la izquierda para guardar/cargar sus visitas (STL + Cefalometría + 8 Fotos).")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                });
+            });
+
+        if let Some(vid) = load_visit_id {
+            let snap_opt = self
+                .state
+                .vault
+                .as_ref()
+                .and_then(|v| v.load_visit_snapshot(vid).ok());
+            if let Some(snap) = snap_opt {
+                self.state.active_visit_id = Some(vid);
+                self.state.restore_visit_snapshot(ctx, snap);
+                self.state.show_welcome = false;
+                open = false;
+            }
+        }
+        if close_window {
+            open = false;
+        }
+        self.state.show_patients_window = open;
+    }
+
+    pub(super) fn draw_model_setup_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.state.show_model_setup;
+        egui::Window::new("Configuración inicial — Modelos IA locales")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(470.0, 360.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "OrthoCraft corre 100% local en tu equipo (nunca se suben imágenes ni STL a la nube). Los modelos IA son opcionales y se guardan en tu carpeta local de aplicación.",
+                    )
+                    .size(11.5)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(8.0);
+
+                // 1. CEPHA29 (2D Cephalometry)
+                let cepha_ready = !self.state.ceph_ui.onnx_model_path.trim().is_empty()
+                    && std::path::Path::new(self.state.ceph_ui.onnx_model_path.trim()).exists();
+                let cepha_dl = self.state.ceph_ui.download_rx.is_some();
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("1. Cefalometría 2D — CEPHA29 (~28 MB)").strong().size(12.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if cepha_ready {
+                                if ui.small_button("Cambiar…").clicked()
+                                    && let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("ONNX", &["onnx"])
+                                        .pick_file()
+                                {
+                                    self.state.ceph_ui.onnx_model_path = path.display().to_string();
+                                }
+                                ui.label(RichText::new("✓ Instalado").strong().color(ACCENT_EMERALD));
+                            } else if ui
+                                .add_enabled(!cepha_dl, egui::Button::new(if cepha_dl { "Descargando…" } else { "Descargar" }))
+                                .clicked()
+                            {
+                                self.state.ceph_ui.start_cepha29_download(ctx);
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new("Auto-trazado de 29 puntos (HRNet-W32) · Autor: MuhammadNabeelSh / Aariz (CC-BY-4.0)")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+
+                ui.add_space(6.0);
+
+                // 2. iMeshSegNet (3D Crown Segmentation)
+                let imesh_ready = !self.state.seg_onnx_path.trim().is_empty()
+                    && std::path::Path::new(self.state.seg_onnx_path.trim()).exists();
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("2. Coronas 3D — iMeshSegNet 17 clases (ONNX)").strong().size(12.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if imesh_ready {
+                                if ui.small_button("Cambiar…").clicked()
+                                    && let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("ONNX", &["onnx"])
+                                        .pick_file()
+                                {
+                                    self.state.seg_onnx_path = path.display().to_string();
+                                }
+                                ui.label(RichText::new("✓ Instalado").strong().color(ACCENT_EMERALD));
+                            } else if ui.button("Seleccionar .onnx…").clicked()
+                                && let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("ONNX", &["onnx"])
+                                    .pick_file()
+                            {
+                                self.state.seg_onnx_path = path.display().to_string();
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new("Segmentación FDI de coronas STL · Tai-Hsien/MeshSegNet (MIT) · Exportable con scripts/export_imeshsegnet_onnx.py")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+
+                // 3. Clinical Photos AI (YuNet + CLIP ViT-B/32, behind `--features photo-ai`)
+                #[cfg(feature = "photo-ai")]
+                {
+                    ui.add_space(6.0);
+                    let photos_ready = self.state.photos_ui.are_ai_models_ready();
+                    let photos_dl = self.state.photos_ui.model_dl_rx.is_some();
+                    card_frame(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("3. Fotografías Clínicas — YuNet + CLIP (~85 MB)").strong().size(12.5));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if photos_ready {
+                                    ui.label(RichText::new("✓ Instalado").strong().color(ACCENT_EMERALD));
+                                } else if ui
+                                    .add_enabled(!photos_dl, egui::Button::new(if photos_dl { "Descargando…" } else { "Descargar" }))
+                                    .clicked()
+                                {
+                                    self.state.photos_ui.start_photo_models_download(ctx);
+                                }
+                            });
+                        });
+                        ui.label(
+                            RichText::new("Selección de 8 vistas, nivelación de ojos y recorte · OpenCV YuNet + OpenAI CLIP (MIT)")
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                }
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Continuar a OrthoCraft").clicked() {
+                            self.state.show_model_setup = false;
+                        }
+                    });
+                });
+            });
+        self.state.show_model_setup = open;
+    }
+
+    pub(super) fn draw_welcome_screen(&mut self, ui: &mut Ui) {
+        if self.state.logo_texture.is_none()
+            && let Ok(img) = image::load_from_memory(include_bytes!(
+                "../../../../assets/icons/icon-rounded-512.png"
+            ))
+        {
+            let rgba = img
+                .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
+                .to_rgba8();
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([128, 128], rgba.as_raw());
+            self.state.logo_texture = Some(ui.ctx().load_texture(
+                "orthocraft_welcome_logo",
+                color_img,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+
+        let rect = ui.available_rect_before_wrap();
+        let center = rect.center();
+        let card_w = 560.0;
+        let card_h = 440.0;
+
+        egui::Area::new(egui::Id::unique("welcome_screen_area"))
+            .fixed_pos(center - Vec2::new(card_w * 0.5, card_h * 0.5))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(card_w);
+                ui.vertical_centered(|ui| {
+                    if let Some(ref tex) = self.state.logo_texture {
+                        ui.add(egui::Image::new((tex.id(), Vec2::splat(78.0))));
+                        ui.add_space(8.0);
+                    }
+                    ui.label(
+                        RichText::new("OrthoCraft")
+                            .strong()
+                            .size(26.0)
+                            .color(Color32::WHITE),
+                    );
+                    ui.label(
+                        RichText::new("Ortodoncia Digital · 100% Local y Privado")
+                            .size(13.0)
+                            .color(ACCENT_EMERALD),
+                    );
+                });
+
+                ui.add_space(20.0);
+
+                ui.columns(2, |cols| {
+                    // Option 1: Ver Pacientes
+                    card_frame(&mut cols[0], |ui| {
+                        ui.set_min_height(165.0);
+                        ui.label(
+                            RichText::new("Ver Pacientes")
+                                .strong()
+                                .size(16.0)
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Abre el registro local (SQLite) para gestionar pacientes, visitas y retomar STL, cefalometrías y fotografías clínicas.",
+                            )
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(16.0);
+                        if ui
+                            .add_sized([230.0, 34.0], egui::Button::new(RichText::new("Abrir Pacientes").strong()))
+                            .clicked()
+                        {
+                            self.state.ensure_vault_open();
+                            self.state.show_patients_window = true;
+                        }
+                    });
+
+                    // Option 2: Análisis Rápido (En memoria)
+                    card_frame(&mut cols[1], |ui| {
+                        ui.set_min_height(165.0);
+                        ui.label(
+                            RichText::new("Análisis Rápido")
+                                .strong()
+                                .size(16.0)
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Trabaja 100% en memoria sin guardar datos en disco. Elige el módulo:",
+                            )
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(10.0);
+                        if ui
+                            .add_sized([230.0, 28.0], egui::Button::new("1. Cefalometría 2D"))
+                            .clicked()
+                        {
+                            self.state.workspace_mode = WorkspaceMode::Cephalometry2D;
+                            self.state.show_welcome = false;
+                        }
+                        if ui
+                            .add_sized([230.0, 28.0], egui::Button::new("2. Fotografías Clínicas"))
+                            .clicked()
+                        {
+                            self.state.workspace_mode = WorkspaceMode::ClinicalPhotos;
+                            self.state.show_welcome = false;
+                        }
+                        if ui
+                            .add_sized([230.0, 28.0], egui::Button::new("3. Modelos 3D (STL)"))
+                            .clicked()
+                        {
+                            self.state.workspace_mode = WorkspaceMode::Models3D;
+                            self.state.show_welcome = false;
+                        }
+                    });
+                });
+
+                ui.add_space(14.0);
+
+                // AI Models status bar
+                let cepha_ok = !self.state.ceph_ui.onnx_model_path.trim().is_empty()
+                    && std::path::Path::new(self.state.ceph_ui.onnx_model_path.trim()).exists();
+                let imesh_ok = !self.state.seg_onnx_path.trim().is_empty()
+                    && std::path::Path::new(self.state.seg_onnx_path.trim()).exists();
+
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Modelos IA locales:").size(11.5).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(if cepha_ok { "CEPHA29 ✓" } else { "CEPHA29 (pendiente)" })
+                                .size(11.5)
+                                .color(if cepha_ok { ACCENT_EMERALD } else { ACCENT_AMBER }),
+                        );
+                        ui.label(RichText::new("·").color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(if imesh_ok { "iMeshSegNet ✓" } else { "iMeshSegNet (opcional)" })
+                                .size(11.5)
+                                .color(if imesh_ok { ACCENT_EMERALD } else { TEXT_MUTED }),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Configurar Modelos IA").clicked() {
+                                self.state.show_model_setup = true;
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Uso educativo y de investigación (PolyForm Noncommercial) · No es un dispositivo médico certificado.",
+                        )
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                    );
+                });
+            });
+    }
+}

@@ -4,11 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 
-use eframe::egui::{self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke,
+    TextureHandle, TextureOptions, Ui, Vec2,
+};
 use orthocraft_ceph::{
-    ALL_LANDMARKS, CEPHA29_ATTRIBUTION, CEPHA29_INT8_FILENAME, CEPHA29_INT8_URL,
-    Cepha29OnnxDetector, CephCalibration, CephPanel, CephReport, DetectorError, LandmarkDetector,
-    LandmarkId, PredictedLandmark, evaluate_cephalometry, export_markdown, export_pdf_bytes,
+    ALL_LANDMARKS, CEPHA29_ATTRIBUTION, CEPHA29_INT8_FILENAME, CEPHA29_INT8_URL, CephCalibration,
+    CephPanel, CephReport, Cepha29OnnxDetector, DetectorError, LandmarkDetector, LandmarkId,
+    PredictedLandmark, evaluate_cephalometry, export_markdown, export_pdf_bytes,
     landmark_from_code,
 };
 
@@ -114,7 +117,9 @@ impl LandmarkDetector for LocalBridgeDetector<'_> {
     ) -> Result<Vec<PredictedLandmark>, DetectorError> {
         let mut parts = self.command.split_whitespace();
         let prog = parts.next().ok_or_else(|| {
-            DetectorError::NotConfigured("Ingresa un comando puente local (ej. python3 script.py)".into())
+            DetectorError::NotConfigured(
+                "Ingresa un comando puente local (ej. python3 script.py)".into(),
+            )
         })?;
         let args: Vec<&str> = parts.collect();
 
@@ -151,7 +156,9 @@ fn parse_bridge_json(raw: &str) -> Result<Vec<PredictedLandmark>, DetectorError>
     let inner = trimmed
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
-        .ok_or_else(|| DetectorError::InvalidOutput("Se esperaba objeto JSON { \"S\": [x, y], ... }".into()))?;
+        .ok_or_else(|| {
+            DetectorError::InvalidOutput("Se esperaba objeto JSON { \"S\": [x, y], ... }".into())
+        })?;
 
     let mut out = Vec::new();
     for entry in inner.split("],") {
@@ -179,7 +186,9 @@ fn parse_bridge_json(raw: &str) -> Result<Vec<PredictedLandmark>, DetectorError>
         }
     }
     if out.is_empty() {
-        return Err(DetectorError::InvalidOutput("No se encontraron puntos válidos en la salida".into()));
+        return Err(DetectorError::InvalidOutput(
+            "No se encontraron puntos válidos en la salida".into(),
+        ));
     }
     Ok(out)
 }
@@ -231,7 +240,10 @@ impl CephUiState {
                 self.image_bytes = Some(raw_bytes);
                 self.image_size = size;
                 self.image_path = Some(path.display().to_string());
-                self.image_name = path.file_name().and_then(|n| n.to_str()).map(str::to_string);
+                self.image_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
                 self.zoom = 1.0;
                 self.pan = Vec2::ZERO;
                 self.status = Some(format!(
@@ -253,7 +265,8 @@ impl CephUiState {
             match res {
                 Ok(path) => {
                     self.onnx_model_path = path.display().to_string();
-                    self.status = Some("Modelo CEPHA29 descargado y listo para auto-trazar.".into());
+                    self.status =
+                        Some("Modelo CEPHA29 descargado y listo para auto-trazar.".into());
                 }
                 Err(err) => {
                     self.status = Some(format!("Error al descargar modelo: {err}"));
@@ -352,16 +365,17 @@ impl CephUiState {
                         self.points.insert(p.id, [p.x_px, p.y_px]);
                         self.confidences.insert(p.id, p.confidence);
                     }
-                    self.status = Some(format!("Auto-trazado: {count} puntos detectados. Revisa ★ PT y ★ Xi."));
+                    self.status = Some(format!(
+                        "Auto-trazado: {count} puntos detectados. Revisa ★ PT y ★ Xi."
+                    ));
                 }
                 Err(err) => {
                     self.status = Some(err.to_string());
                 }
             }
         } else {
-            self.status = Some(
-                "Descarga el modelo CEPHA29 o selecciona un archivo .onnx local.".into(),
-            );
+            self.status =
+                Some("Descarga el modelo CEPHA29 o selecciona un archivo .onnx local.".into());
         }
     }
 
@@ -645,15 +659,12 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
     let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
     for file in dropped {
         let path = file.path();
-        let is_img = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| {
-                matches!(
-                    e.to_ascii_lowercase().as_str(),
-                    "png" | "jpg" | "jpeg" | "heic" | "heif"
-                )
-            });
+        let is_img = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "heic" | "heif"
+            )
+        });
         if is_img {
             ceph.load_image_from_path(ui.ctx(), path);
         }
@@ -723,16 +734,17 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
     // - Two-finger scroll (all directions) -> smooth pan
     // - Dragging on a landmark (incl. macOS 3-finger drag) -> moves ONLY that landmark
     // - Dragging elsewhere -> pans the radiograph
-    let (pinch_zoom, scroll_delta, cmd_or_ctrl, pointer_pos, primary_down, primary_pressed) = ui.input(|i| {
-        (
-            i.zoom_delta(),
-            i.smooth_scroll_delta,
-            i.modifiers.command || i.modifiers.ctrl,
-            i.pointer.hover_pos(),
-            i.pointer.primary_down(),
-            i.pointer.primary_pressed(),
-        )
-    });
+    let (pinch_zoom, scroll_delta, cmd_or_ctrl, pointer_pos, primary_down, primary_pressed) = ui
+        .input(|i| {
+            (
+                i.zoom_delta(),
+                i.smooth_scroll_delta,
+                i.modifiers.command || i.modifiers.ctrl,
+                i.pointer.hover_pos(),
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+            )
+        });
 
     if response.hovered() {
         let mut zoom_factor = 1.0f32;
@@ -844,14 +856,16 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
                     );
                     ceph.tool = CephTool::PlaceLandmark;
                     if let Some(cal) = ceph.calibration {
-                        ceph.status = Some(format!("Escala calibrada: {:.2} px/mm", cal.pixels_per_mm));
+                        ceph.status =
+                            Some(format!("Escala calibrada: {:.2} px/mm", cal.pixels_per_mm));
                     }
                 } else {
                     ceph.status = Some("Marca el segundo punto de la regla.".into());
                 }
             }
             CephTool::PlaceLandmark => {
-                if let Some(hit_id) = find_landmark_near(&ceph.points, img_rect.min, fit_scale, pos) {
+                if let Some(hit_id) = find_landmark_near(&ceph.points, img_rect.min, fit_scale, pos)
+                {
                     ceph.active_landmark = Some(hit_id);
                     ceph.status = Some(format!("Punto {} seleccionado", hit_id.info().code));
                 } else if let Some(active_id) = ceph.active_landmark {
@@ -877,7 +891,10 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
         }
         if ceph.calibration_pts.len() == 2 {
             painter.line_segment(
-                [to_screen(ceph.calibration_pts[0]), to_screen(ceph.calibration_pts[1])],
+                [
+                    to_screen(ceph.calibration_pts[0]),
+                    to_screen(ceph.calibration_pts[1]),
+                ],
                 Stroke::new(2.0, ACCENT_EMERALD),
             );
         }
@@ -893,12 +910,30 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
     // Draw reference lines
     if ceph.show_lines {
         let segs: &[(&[LandmarkId], Color32)] = &[
-            (&[LandmarkId::S, LandmarkId::N], Color32::from_rgb(69, 214, 203)),
-            (&[LandmarkId::N, LandmarkId::A], Color32::from_rgb(255, 123, 114)),
-            (&[LandmarkId::N, LandmarkId::B], Color32::from_rgb(138, 211, 95)),
-            (&[LandmarkId::Go, LandmarkId::Gn], Color32::from_rgb(198, 155, 255)),
-            (&[LandmarkId::Or, LandmarkId::Po], Color32::from_rgb(159, 224, 255)),
-            (&[LandmarkId::N, LandmarkId::Ba], Color32::from_rgb(148, 163, 184)),
+            (
+                &[LandmarkId::S, LandmarkId::N],
+                Color32::from_rgb(69, 214, 203),
+            ),
+            (
+                &[LandmarkId::N, LandmarkId::A],
+                Color32::from_rgb(255, 123, 114),
+            ),
+            (
+                &[LandmarkId::N, LandmarkId::B],
+                Color32::from_rgb(138, 211, 95),
+            ),
+            (
+                &[LandmarkId::Go, LandmarkId::Gn],
+                Color32::from_rgb(198, 155, 255),
+            ),
+            (
+                &[LandmarkId::Or, LandmarkId::Po],
+                Color32::from_rgb(159, 224, 255),
+            ),
+            (
+                &[LandmarkId::N, LandmarkId::Ba],
+                Color32::from_rgb(148, 163, 184),
+            ),
             (&[LandmarkId::PT, LandmarkId::Gn], ACCENT_AMBER),
             (&[LandmarkId::ANS, LandmarkId::Xi], ACCENT_TEAL),
             (&[LandmarkId::Xi, LandmarkId::Pm], ACCENT_TEAL),
@@ -932,5 +967,3 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
         );
     }
 }
-
-

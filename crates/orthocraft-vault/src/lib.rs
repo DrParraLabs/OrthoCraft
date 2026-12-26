@@ -278,7 +278,11 @@ impl PatientVault {
     ) -> Result<i64, VaultError> {
         self.conn.execute(
             "INSERT INTO patients (code_or_name, age_years, notes) VALUES (?1, ?2, ?3)",
-            params![code_or_name.trim(), age_years.map(|a| a as i64), notes.trim()],
+            params![
+                code_or_name.trim(),
+                age_years.map(|a| a as i64),
+                notes.trim()
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -300,8 +304,10 @@ impl PatientVault {
     }
 
     pub fn delete_patient(&self, patient_id: i64) -> Result<(), VaultError> {
-        self.conn
-            .execute("DELETE FROM visits WHERE patient_id = ?1", params![patient_id])?;
+        self.conn.execute(
+            "DELETE FROM visits WHERE patient_id = ?1",
+            params![patient_id],
+        )?;
         self.conn
             .execute("DELETE FROM patients WHERE id = ?1", params![patient_id])?;
         Ok(())
@@ -367,7 +373,9 @@ mod tests {
     #[test]
     fn vault_creates_patient_and_persists_visit_snapshot() {
         let vault = PatientVault::open_in_memory().expect("in-memory sqlite");
-        let pid = vault.create_patient("Paciente Demo 01", Some(16), "Clase I").unwrap();
+        let pid = vault
+            .create_patient("Paciente Demo 01", Some(16), "Clase I")
+            .unwrap();
         let patients = vault.list_patients().unwrap();
         assert_eq!(patients.len(), 1);
         assert_eq!(patients[0].code_or_name, "Paciente Demo 01");
@@ -387,7 +395,9 @@ mod tests {
             },
         );
 
-        let vid = vault.create_visit(pid, "Inicial", "2026-12-26", &snap).unwrap();
+        let vid = vault
+            .create_visit(pid, "Inicial", "2026-12-26", &snap)
+            .unwrap();
         let loaded = vault.load_visit_snapshot(vid).unwrap();
         assert!((loaded.bolton_u6 - 46.0).abs() < 1e-6);
         assert_eq!(loaded.ceph_landmarks.get("PT"), Some(&[245.0, 260.0]));

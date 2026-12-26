@@ -16,7 +16,9 @@ pub use analysis::{CephMetric, CephNorm, CephPanel, CephReport, evaluate_cephalo
 pub use cepha29::{
     CEPHA29_ATTRIBUTION, CEPHA29_INT8_FILENAME, CEPHA29_INT8_URL, Cepha29OnnxDetector,
 };
-pub use detector::{DetectorError, LandmarkDetector, PredictedLandmark, decode_heatmaps, landmark_from_code};
+pub use detector::{
+    DetectorError, LandmarkDetector, PredictedLandmark, decode_heatmaps, landmark_from_code,
+};
 pub use evidence::{ALL_CEPH_EVIDENCE, CephEvidence};
 pub use export::{export_markdown, export_pdf_bytes};
 pub use landmarks::{ALL_LANDMARKS, LandmarkId, LandmarkInfo};
