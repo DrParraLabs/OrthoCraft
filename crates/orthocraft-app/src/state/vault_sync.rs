@@ -126,8 +126,10 @@ impl AppState {
                         || snap.ceph_image_path.is_some()
                         || !snap.ceph_landmarks.is_empty()
                         || !snap.photos.is_empty();
-                    let safe_to_persist = self.active_visit_id.is_some()
-                        || (has_any_data && self.visits_cache.is_empty());
+                    let visit_is_loaded = self.active_visit_id.is_some()
+                        && self.active_visit_id == self.loaded_visit_id;
+                    let safe_to_persist =
+                        visit_is_loaded || (has_any_data && self.visits_cache.is_empty());
                     if safe_to_persist {
                         self.ensure_vault_open();
                         self.persist_active_patient_snapshot(pid, &snap);
@@ -139,7 +141,9 @@ impl AppState {
     }
 
     fn persist_active_patient_snapshot(&mut self, pid: i64, snap: &VisitSnapshot) {
-        if let Some(vid) = self.active_visit_id {
+        if let Some(vid) = self.active_visit_id
+            && self.loaded_visit_id == Some(vid)
+        {
             if let Some(ref vault) = self.vault {
                 let _ = vault.save_visit_snapshot(vid, snap);
             }
@@ -152,6 +156,7 @@ impl AppState {
             };
             if let Ok(vid) = vault.create_visit(pid, &label, "2026-12-26", snap) {
                 self.active_visit_id = Some(vid);
+                self.loaded_visit_id = Some(vid);
                 self.refresh_patients_list();
             }
         }
@@ -169,6 +174,7 @@ impl AppState {
             if let Ok(list) = vault.list_patients() {
                 self.patients_cache = list;
             }
+            self.loaded_visit_id = self.active_visit_id;
             if let Some(pid) = self.active_patient_id
                 && let Ok(vlist) = vault.list_visits(pid)
             {
@@ -253,6 +259,7 @@ impl AppState {
                     .load_photo_into_slot(ctx, slot, p, Some(edit.clone()));
             }
         }
+        self.loaded_visit_id = self.active_visit_id;
         if let Some(pid) = self.active_patient_id
             && let Ok(json) = serde_json::to_string(&self.build_visit_snapshot())
         {

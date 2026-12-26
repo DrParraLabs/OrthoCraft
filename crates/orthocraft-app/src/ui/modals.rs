@@ -92,6 +92,7 @@ impl OrthoCraftApp {
                     if let Some(pid) = select_pid {
                         self.state.active_patient_id = Some(pid);
                         self.state.active_visit_id = None;
+                        self.state.loaded_visit_id = None;
                         self.state.refresh_patients_list();
                     }
                     if let Some(pid) = delete_pid {
@@ -104,11 +105,15 @@ impl OrthoCraftApp {
                         if self.state.active_patient_id.is_some() {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("Trabajar con paciente →").clicked() {
-                                    // Automatically load the patient's latest visit if none is loaded yet!
-                                    if self.state.active_visit_id.is_none()
-                                        && let Some(latest) = self.state.visits_cache.first()
+                                    // Always restore the selected (or latest) visit if it isn't loaded yet!
+                                    let target_vid = self
+                                        .state
+                                        .active_visit_id
+                                        .or_else(|| self.state.visits_cache.first().map(|v| v.id));
+                                    if let Some(vid) = target_vid
+                                        && self.state.loaded_visit_id != Some(vid)
                                     {
-                                        load_visit_id = Some(latest.id);
+                                        load_visit_id = Some(vid);
                                     } else {
                                         self.state.show_welcome = false;
                                         close_window = true;
@@ -137,6 +142,7 @@ impl OrthoCraftApp {
                                         && let Ok(vid) = vault.create_visit(pid, label, "2026-12-26", &snap)
                                     {
                                         self.state.active_visit_id = Some(vid);
+                                        self.state.loaded_visit_id = Some(vid);
                                         self.state.status_message = Some(format!("Visita '{label}' guardada localmente."));
                                         self.state.refresh_patients_list();
                                     }
