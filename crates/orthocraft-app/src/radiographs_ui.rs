@@ -540,7 +540,7 @@ fn draw_panoramic_side_panel(ui: &mut Ui, state: &mut RadiographsUiState) {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "Modelo: liodon-ai/dental-panoramic-detector (CC-BY-NC-4.0 · uso educativo/investigación). Confirmar siempre con evaluación clínica.",
+                    "Modelo: liodon-ai/dental-panoramic-detector (CC-BY-NC-4.0 · dentición permanente/adultos; en dentición mixta los gérmenes en desarrollo pueden generar falsos positivos). Confirmar siempre con evaluación clínica.",
                 )
                 .size(10.0)
                 .color(TEXT_MUTED),
