@@ -393,7 +393,7 @@ impl AlignmentSimulation {
             let m_bl = 0.5 * (p_b + p_l);
 
             // Crown center = midpoint combining M-D contact chord and full V-P/V-L chord
-            let axis_center = 0.5 * (m_contact + m_bl);
+            let mut axis_center = 0.5 * (m_contact + m_bl);
 
             let mut lab_n_sum = DVec3::ZERO;
             for &vi in vis {
@@ -418,18 +418,33 @@ impl AlignmentSimulation {
                 outward
             };
 
-            // Perpendicular axis launched from the combined M-D / V-P-L intersection center
+            // Initial perpendicular axis launched from the M-D / V-P-L intersection center
             let mut v_perp = n_lab.cross(t_md).normalize_or_zero();
             if v_perp.dot(n_occ) < 0.0 {
                 v_perp = -v_perp;
             }
-            let e_vert = if v_perp.length_squared() > 0.5 && v_perp.dot(n_occ) > 0.78 {
+            let init_vert = if v_perp.length_squared() > 0.5 && v_perp.dot(n_occ) > 0.78 {
                 v_perp
             } else if v_perp.length_squared() > 0.5 && v_perp.dot(n_occ) > 0.45 {
                 (v_perp * 0.4 + n_occ * 0.6).normalize()
             } else {
                 n_occ
             };
+
+            // Refine vertical midline (especially for incisors & canines) by fitting the
+            // bilateral symmetry axis across 16 horizontal slices of the labial crown silhouette:
+            //   x_mid(y) = 0.5 * (x_min(y) + x_max(y))  =>  OLS line x = x0 + m * y
+            // This ensures cutting the crown along the vertical line splits it symmetrically
+            // from cervical margin all the way to the incisal edge.
+            let (e_vert, sym_shift_md) = refine_bilateral_symmetry_axis(
+                &mesh.positions,
+                vis,
+                axis_center,
+                t_md,
+                init_vert,
+                n_occ,
+            );
+            axis_center += t_md * sym_shift_md;
 
             // Typical anatomical distance from mid-crown center to root apex (Wheeler's Dental Anatomy)
             let norm = andrews_norm_for_fdi(fdi);
@@ -928,6 +943,124 @@ impl AlignmentSimulation {
     pub fn max_upright_deg(&self) -> f64 {
         self.plans.iter().map(|p| p.upright_deg).fold(0.0, f64::max)
     }
+}
+
+/// Refines a tooth crown's vertical midline by bisecting its labial silhouette into
+/// symmetrical mesial/distal halves across 16 horizontal slices (from 12% cervical to 88% incisal).
+/// Returns `(refined_vertical_axis, horizontal_shift_along_t_md_mm)`.
+fn refine_bilateral_symmetry_axis(
+    positions: &[DVec3],
+    vis: &[usize],
+    center: DVec3,
+    t_md: DVec3,
+    init_vert: DVec3,
+    n_occ: DVec3,
+) -> (DVec3, f64) {
+    let mut y_min = f64::INFINITY;
+    let mut y_max = f64::NEG_INFINITY;
+    for &vi in vis {
+        let y = (positions[vi] - center).dot(init_vert);
+        if y < y_min {
+            y_min = y;
+        }
+        if y > y_max {
+            y_max = y;
+        }
+    }
+    let y_span = y_max - y_min;
+    if y_span < 2.0 {
+        return (init_vert, 0.0);
+    }
+
+    const SLICES: usize = 16;
+    let y_lo = y_min + y_span * 0.12;
+    let y_hi = y_max - y_span * 0.12;
+    let slice_h = (y_hi - y_lo) / (SLICES as f64);
+    if slice_h <= 1e-6 {
+        return (init_vert, 0.0);
+    }
+
+    let mut min_x = [f64::INFINITY; SLICES];
+    let mut max_x = [f64::NEG_INFINITY; SLICES];
+    let mut cnt = [0usize; SLICES];
+
+    for &vi in vis {
+        let d = positions[vi] - center;
+        let y = d.dot(init_vert);
+        if y < y_lo || y > y_hi {
+            continue;
+        }
+        let s = (((y - y_lo) / slice_h) as usize).min(SLICES - 1);
+        let x = d.dot(t_md);
+        if x < min_x[s] {
+            min_x[s] = x;
+        }
+        if x > max_x[s] {
+            max_x[s] = x;
+        }
+        cnt[s] += 1;
+    }
+
+    // Collect midpoints `(y_k, x_mid_k)` of well-populated slices
+    let mut pts: Vec<(f64, f64)> = Vec::with_capacity(SLICES);
+    for s in 0..SLICES {
+        if cnt[s] >= 6 && min_x[s].is_finite() && max_x[s].is_finite() {
+            let y_k = y_lo + (s as f64 + 0.5) * slice_h;
+            let x_mid = 0.5 * (min_x[s] + max_x[s]);
+            pts.push((y_k, x_mid));
+        }
+    }
+    if pts.len() < 4 {
+        return (init_vert, 0.0);
+    }
+
+    // OLS fit: x_mid(y) = x0 + slope * y
+    let (x0, slope) = fit_line_2d(&pts);
+
+    // One robust IRLS-style trim pass to reject stray gingival margin notches
+    let mut residuals: Vec<f64> = pts
+        .iter()
+        .map(|&(y, x)| (x - (x0 + slope * y)).abs())
+        .collect();
+    residuals.sort_by(|a, b| a.total_cmp(b));
+    let med_res = residuals[residuals.len() / 2].max(0.15);
+    let inliers: Vec<(f64, f64)> = pts
+        .into_iter()
+        .filter(|&(y, x)| (x - (x0 + slope * y)).abs() <= med_res * 2.5)
+        .collect();
+    let (x0_r, slope_r) = if inliers.len() >= 4 {
+        fit_line_2d(&inliers)
+    } else {
+        (x0, slope)
+    };
+
+    // Clamp slope to max ~18 degrees adjustment inside the labial plane
+    let max_slope = 18.0_f64.to_radians().tan();
+    let clamped_slope = slope_r.clamp(-max_slope, max_slope);
+    let refined = (init_vert + t_md * clamped_slope).normalize_or_zero();
+    let shift_mm = x0_r.clamp(-1.8, 1.8);
+
+    if refined.length_squared() > 0.5 && refined.dot(n_occ) > 0.65 {
+        (refined, shift_mm)
+    } else {
+        (init_vert, shift_mm)
+    }
+}
+
+fn fit_line_2d(pts: &[(f64, f64)]) -> (f64, f64) {
+    let n = pts.len() as f64;
+    let mean_y = pts.iter().map(|&(y, _)| y).sum::<f64>() / n;
+    let mean_x = pts.iter().map(|&(_, x)| x).sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for &(y, x) in pts {
+        let dy = y - mean_y;
+        num += dy * (x - mean_x);
+        den += dy * dy;
+    }
+    let slope = if den > 1e-9 { num / den } else { 0.0 };
+    let x0 = mean_x - slope * mean_y;
+    (x0, slope)
 }
 
 /// Normative crown angulation (tip), inclination (torque), and mean root length per FDI tooth.
