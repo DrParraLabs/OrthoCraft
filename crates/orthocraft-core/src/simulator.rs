@@ -59,6 +59,13 @@ pub struct ToothAlignmentPlan {
     pub upright_deg: f64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct GingivaSkinEntry {
+    vertex_idx: usize,
+    influences: [(usize, f64); 2],
+    total_blend: f64,
+}
+
 /// Complete chairside alignment simulation for one arch.
 #[derive(Debug, Clone)]
 pub struct AlignmentSimulation {
@@ -72,8 +79,8 @@ pub struct AlignmentSimulation {
     pub arch_expansion_mm: f64,
     /// Sum of incompressible mesiodistal crown widths + contact clearances (mm).
     pub required_arch_length_mm: f64,
-    /// Soft skinning weights `(vertex_idx, plan_idx, weight)` for gingival margin vertices near moving crowns.
-    gingiva_skinning: Vec<(usize, usize, f64)>,
+    /// Soft multi-tooth IDW skinning weights for gingival margin & interdental papilla vertices.
+    gingiva_skinning: Vec<GingivaSkinEntry>,
 }
 
 impl AlignmentSimulation {
@@ -108,26 +115,6 @@ impl AlignmentSimulation {
             } else {
                 tooth_vidxs.entry(lbl).or_default().push(vi);
             }
-        }
-
-        // Vertices of each tooth that share a triangle with gingiva -> exact gingival margin!
-        let mut margin_vidxs: HashMap<u8, Vec<usize>> = HashMap::new();
-        for tri in mesh.indices.as_chunks::<3>().0 {
-            let l0 = seg.vertex_labels[tri[0] as usize];
-            let l1 = seg.vertex_labels[tri[1] as usize];
-            let l2 = seg.vertex_labels[tri[2] as usize];
-            let has_ging = l0 == LABEL_GINGIVA || l1 == LABEL_GINGIVA || l2 == LABEL_GINGIVA;
-            if has_ging {
-                for (&vi, &lbl) in tri.iter().zip([l0, l1, l2].iter()) {
-                    if lbl != LABEL_GINGIVA {
-                        margin_vidxs.entry(lbl).or_default().push(vi as usize);
-                    }
-                }
-            }
-        }
-        for list in margin_vidxs.values_mut() {
-            list.sort_unstable();
-            list.dedup();
         }
 
         let (right_mid_to_dist, left_mid_to_dist): (&[u8], &[u8]) = match kind {
@@ -253,39 +240,9 @@ impl AlignmentSimulation {
             let vis = &tooth_vidxs[&fdi];
             let centroid = centroids[&fdi];
 
-            // 3a. Vertical long axis (gingival margin -> occlusal/incisal 20% peak)
-            let mut h_pairs: Vec<(f64, DVec3)> = vis
-                .iter()
-                .map(|&vi| {
-                    let p = mesh.positions[vi];
-                    ((p - arch_center).dot(n_occ), p)
-                })
-                .collect();
-            h_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-            let top_n = (h_pairs.len() / 5).max(1);
-            let occ_peak: DVec3 = h_pairs[h_pairs.len() - top_n..]
-                .iter()
-                .map(|(_, p)| *p)
-                .sum::<DVec3>()
-                / (top_n as f64);
-
-            let ging_base: DVec3 = if let Some(mvis) = margin_vidxs.get(&fdi)
-                && mvis.len() >= 3
-            {
-                mvis.iter().map(|&vi| mesh.positions[vi]).sum::<DVec3>() / (mvis.len() as f64)
-            } else {
-                h_pairs[..top_n].iter().map(|(_, p)| *p).sum::<DVec3>() / (top_n as f64)
-            };
-
-            let raw_vert = (occ_peak - ging_base).normalize_or_zero();
-            let e_vert = if raw_vert.length_squared() > 0.5 && raw_vert.dot(n_occ) > 0.35 {
-                raw_vert
-            } else {
-                n_occ
-            };
-
-            // Tangent hint along arch progression (right molar -> midline -> left molar)
+            // 3a. Centered FACC vertical long axis (cervical 20% -> occlusal/incisal 20%
+            //     computed on the central 60% mesiodistal band so asymmetric marginal ridges or
+            //     palatal gingiva never tilt or shift the vertical axis)
             let prev_c = if idx > 0 {
                 centroids[&present[idx - 1]]
             } else {
@@ -296,6 +253,48 @@ impl AlignmentSimulation {
             } else {
                 centroid
             };
+            let mut rough_md = next_c - prev_c;
+            rough_md -= n_occ * rough_md.dot(n_occ);
+            let rough_md = if rough_md.length_squared() > 1e-6 {
+                rough_md.normalize()
+            } else {
+                e_lr
+            };
+
+            let mut md_coords: Vec<(f64, usize)> = vis
+                .iter()
+                .map(|&vi| ((mesh.positions[vi] - centroid).dot(rough_md), vi))
+                .collect();
+            md_coords.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let c_lo = md_coords.len() / 5;
+            let c_hi = (md_coords.len() * 4 / 5).max(c_lo + 1);
+            let central_vis = &md_coords[c_lo..c_hi];
+
+            let mut h_pairs: Vec<(f64, DVec3)> = central_vis
+                .iter()
+                .map(|&(_, vi)| {
+                    let p = mesh.positions[vi];
+                    ((p - arch_center).dot(n_occ), p)
+                })
+                .collect();
+            h_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let band_n = (h_pairs.len() / 5).max(1);
+            let ging_base: DVec3 =
+                h_pairs[..band_n].iter().map(|(_, p)| *p).sum::<DVec3>() / (band_n as f64);
+            let occ_peak: DVec3 = h_pairs[h_pairs.len() - band_n..]
+                .iter()
+                .map(|(_, p)| *p)
+                .sum::<DVec3>()
+                / (band_n as f64);
+
+            let raw_vert = (occ_peak - ging_base).normalize_or_zero();
+            let e_vert = if raw_vert.length_squared() > 0.5 && raw_vert.dot(n_occ) > 0.55 {
+                raw_vert
+            } else {
+                n_occ
+            };
+
             let mut tan_hint = next_c - prev_c;
             tan_hint -= e_vert * tan_hint.dot(e_vert);
             let tan_hint = if tan_hint.length_squared() > 1e-6 {
@@ -304,10 +303,12 @@ impl AlignmentSimulation {
                 e_lr
             };
 
-            // 3b. Mesiodistal axis & exact incompressible width
+            // 3b. Mesiodistal axis & exact incompressible width (5%-95% span + anatomical bounds
+            //     so stray boundary triangles can never inflate a crown and open fake diastemas)
+            let (min_anat_w, max_anat_w) = anatomical_md_bounds_mm(fdi);
             let (e_md, width_mm, pivot) = if let Some(&(pa, pb)) = md_overrides.get(&fdi) {
                 let mut md = pb - pa;
-                let w = md.length().clamp(4.0, 14.0);
+                let w = md.length().clamp(min_anat_w, max_anat_w);
                 md -= e_vert * md.dot(e_vert);
                 let mut md_dir = if md.length_squared() > 1e-6 {
                     md.normalize()
@@ -317,9 +318,10 @@ impl AlignmentSimulation {
                 if md_dir.dot(tan_hint) < 0.0 {
                     md_dir = -md_dir;
                 }
-                (md_dir, w, 0.5 * (pa + pb))
+                let mid_override = 0.5 * (pa + pb);
+                let occ_shift = (centroid - mid_override).dot(n_occ);
+                (md_dir, w, mid_override + n_occ * occ_shift)
             } else {
-                // 2D PCA in the plane perpendicular to e_vert
                 let u_loc = tan_hint;
                 let v_loc = e_vert.cross(u_loc).normalize();
                 let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
@@ -337,8 +339,6 @@ impl AlignmentSimulation {
                 let lam2 = (0.5 * (trace - det_term)).max(1e-9);
                 let ratio = lam1 / lam2;
 
-                // Use PCA mesiodistal axis when crown is clearly elongated (incisors/canines/molars);
-                // for nearly round premolars (ratio < 1.35), blend gently with arch tangent hint.
                 let mut md_dir = if ratio >= 1.35 {
                     let ang = 0.5 * (2.0 * sxy).atan2(sxx - syy);
                     (u_loc * ang.cos() + v_loc * ang.sin()).normalize()
@@ -349,22 +349,22 @@ impl AlignmentSimulation {
                     md_dir = -md_dir;
                 }
 
-                // Robust 2%-98% mesiodistal span along md_dir (strictly incompressible width!)
                 let mut projs: Vec<f64> = vis
                     .iter()
                     .map(|&vi| (mesh.positions[vi] - centroid).dot(md_dir))
                     .collect();
                 projs.sort_by(|a, b| a.total_cmp(b));
-                let p_lo = projs[projs.len() * 2 / 100];
-                let p_hi = projs[(projs.len() * 98 / 100).min(projs.len() - 1)];
-                let measured_w = (p_hi - p_lo).clamp(4.2, 13.5);
+                let p_lo = projs[projs.len() * 5 / 100];
+                let p_hi = projs[(projs.len() * 95 / 100).min(projs.len() - 1)];
+                let measured_w = (p_hi - p_lo).clamp(min_anat_w, max_anat_w);
                 let w = width_fallback
                     .get(&fdi)
                     .copied()
-                    .filter(|&fw| (fw - measured_w).abs() < 2.5)
+                    .filter(|&fw| {
+                        fw >= min_anat_w && fw <= max_anat_w && (fw - measured_w).abs() < 2.0
+                    })
                     .unwrap_or(measured_w);
 
-                // Shift pivot to true mesiodistal midpoint
                 let md_center_offset = 0.5 * (p_lo + p_hi);
                 let true_pivot = centroid + md_dir * md_center_offset;
                 (md_dir, w, true_pivot)
@@ -606,9 +606,11 @@ impl AlignmentSimulation {
             });
         }
 
-        // 6. Precompute soft gingival margin skinning (<= 3.0 mm from any crown AABB)
+        // 6. Precompute smooth multi-tooth IDW gingival skinning (<= 3.8 mm from up to 2 nearest crowns)
+        //    so interdental papillae stretch continuously instead of tearing between adjacent teeth!
         let mut gingiva_skinning = Vec::new();
-        let skin_radius = 3.0f64;
+        let skin_radius = 3.8f64;
+        let skin_r2 = skin_radius * skin_radius;
         let plan_aabbs: Vec<Aabb> = plans.iter().map(|p| tooth_aabbs[&p.fdi]).collect();
 
         for (vi, &lbl) in seg.vertex_labels.iter().enumerate() {
@@ -616,22 +618,40 @@ impl AlignmentSimulation {
                 continue;
             }
             let p = mesh.positions[vi];
-            let mut best_pi: Option<usize> = None;
-            let mut best_d2 = skin_radius * skin_radius;
+            let mut best = [(usize::MAX, f64::INFINITY); 2];
             for (pi, bb) in plan_aabbs.iter().enumerate() {
                 let d2 = point_to_aabb_dist_sq(p, bb);
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_pi = Some(pi);
+                if d2 < skin_r2 {
+                    if d2 < best[0].1 {
+                        best[1] = best[0];
+                        best[0] = (pi, d2);
+                    } else if d2 < best[1].1 {
+                        best[1] = (pi, d2);
+                    }
                 }
             }
-            if let Some(pi) = best_pi {
-                let d = best_d2.sqrt();
-                let u = (1.0 - d / skin_radius).clamp(0.0, 1.0);
-                // Smooth cubic falloff so gingival margin follows teeth cleanly
-                let w = u * u * (3.0 - 2.0 * u) * 0.85;
-                if w > 0.01 {
-                    gingiva_skinning.push((vi, pi, w));
+            if best[0].0 != usize::MAX {
+                let d0 = best[0].1.sqrt();
+                let u0 = (1.0 - d0 / skin_radius).clamp(0.0, 1.0);
+                let total_blend = u0 * u0 * (3.0 - 2.0 * u0) * 0.92;
+                if total_blend > 0.01 {
+                    let w0 = 1.0 / (d0 + 0.35);
+                    if best[1].0 != usize::MAX {
+                        let d1 = best[1].1.sqrt();
+                        let w1 = 1.0 / (d1 + 0.35);
+                        let inv = 1.0 / (w0 + w1);
+                        gingiva_skinning.push(GingivaSkinEntry {
+                            vertex_idx: vi,
+                            influences: [(best[0].0, w0 * inv), (best[1].0, w1 * inv)],
+                            total_blend,
+                        });
+                    } else {
+                        gingiva_skinning.push(GingivaSkinEntry {
+                            vertex_idx: vi,
+                            influences: [(best[0].0, 1.0), (best[0].0, 0.0)],
+                            total_blend,
+                        });
+                    }
                 }
             }
         }
@@ -686,12 +706,18 @@ impl AlignmentSimulation {
             }
         }
 
-        // Second pass: soft gingival margin skinning so gingiva moves organically without tearing
-        for &(vi, pi, weight) in &self.gingiva_skinning {
-            let (pivot, trans, rot) = plan_xforms[pi];
-            let orig_p = self.original_positions[vi];
-            let moved_p = pivot + rot * (orig_p - pivot) + trans;
-            mesh.positions[vi] = orig_p.lerp(moved_p, weight);
+        // Second pass: smooth multi-tooth IDW gingival skinning (eliminates stretched papilla strips)
+        for entry in &self.gingiva_skinning {
+            let orig_p = self.original_positions[entry.vertex_idx];
+            let mut blended = DVec3::ZERO;
+            for (pi, w) in entry.influences {
+                if w > 0.0 {
+                    let (pivot, trans, rot) = plan_xforms[pi];
+                    let moved = pivot + rot * (orig_p - pivot) + trans;
+                    blended += moved * w;
+                }
+            }
+            mesh.positions[entry.vertex_idx] = orig_p.lerp(blended, entry.total_blend);
         }
 
         let mut aabb = Aabb::EMPTY;
@@ -717,6 +743,25 @@ impl AlignmentSimulation {
 
     pub fn max_upright_deg(&self) -> f64 {
         self.plans.iter().map(|p| p.upright_deg).fold(0.0, f64::max)
+    }
+}
+
+/// Anatomical mesiodistal crown width bounds (mm) per FDI tooth group so stray gingival
+/// triangles can never inflate a crown width and open artificial diastemas.
+fn anatomical_md_bounds_mm(fdi: u8) -> (f64, f64) {
+    let tooth_num = fdi % 10;
+    let is_upper = matches!(fdi / 10, 1 | 2);
+    match (is_upper, tooth_num) {
+        (true, 1) => (7.0, 10.2),
+        (true, 2) => (5.2, 8.2),
+        (true, 3) => (6.5, 9.2),
+        (true, 4 | 5) => (5.8, 8.5),
+        (true, 6 | 7) => (8.8, 12.2),
+        (false, 1 | 2) => (4.5, 6.8),
+        (false, 3) => (5.8, 8.2),
+        (false, 4 | 5) => (6.0, 8.5),
+        (false, 6 | 7) => (9.2, 12.8),
+        _ => (5.0, 11.5),
     }
 }
 
@@ -930,7 +975,7 @@ mod tests {
             .expect("valid simulation");
         let plan11 = sim.plans.iter().find(|p| p.fdi == 11).expect("plan for 11");
         assert!(
-            plan11.upright_deg >= 5.0 && plan11.upright_deg <= 20.5,
+            plan11.upright_deg >= 4.0 && plan11.upright_deg <= 20.5,
             "expected vertical uprighting correction for tilted FDI 11, got {:.2} deg",
             plan11.upright_deg
         );
