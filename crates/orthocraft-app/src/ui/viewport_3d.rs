@@ -485,15 +485,44 @@ impl OrthoCraftApp {
                 if self.state.sim_show_vertical_axes {
                     let t = (self.state.sim_progress as f64).clamp(0.0, 1.0);
                     let smooth_t = t * t * (3.0 - 2.0 * t);
+                    let purple = Color32::from_rgb(192, 132, 252);
                     for plan in &sim.plans {
                         let rot = glam::DQuat::IDENTITY.slerp(plan.target_rotation, smooth_t);
-                        let center = plan.pivot + plan.target_translation * smooth_t;
+                        let trans = plan.target_translation * smooth_t;
+                        let xform = |pt: DVec3| plan.pivot + rot * (pt - plan.pivot) + trans;
+
+                        let pm = xform(plan.contact_m);
+                        let pd = xform(plan.contact_d);
+                        let pb = xform(plan.buccal_pt);
+                        let pl = xform(plan.lingual_pt);
+                        let center = xform(plan.pivot);
+                        let root = xform(plan.root_apex_est);
                         let axis = (rot * plan.vertical_axis).normalize_or_zero();
-                        let p_ging = center - axis * 3.8;
-                        let p_occ = center + axis * 4.2;
-                        if let (Some(a), Some(b)) = (project(p_ging), project(p_occ)) {
-                            painter.line_segment([a, b], Stroke::new(2.0, ACCENT_TEAL));
-                            painter.circle_filled(b, 2.8, ACCENT_TEAL);
+                        let occ_tip = center + axis * 4.0;
+
+                        // 1. Mesial–Distal contact chord (amber)
+                        if let (Some(a), Some(b)) = (project(pm), project(pd)) {
+                            painter.line_segment([a, b], Stroke::new(1.5, ACCENT_AMBER));
+                            painter.circle_filled(a, 2.5, ACCENT_AMBER);
+                            painter.circle_filled(b, 2.5, ACCENT_AMBER);
+                        }
+                        // 2. Vestibular–Palatal/Lingual chord (purple)
+                        if let (Some(a), Some(b)) = (project(pb), project(pl)) {
+                            painter.line_segment([a, b], Stroke::new(1.5, purple));
+                            painter.circle_filled(a, 2.5, purple);
+                            painter.circle_filled(b, 2.5, purple);
+                        }
+                        // 3. Long axis from estimated root apex through intersection center to occlusal tip
+                        if let (Some(r), Some(c), Some(o)) =
+                            (project(root), project(center), project(occ_tip))
+                        {
+                            painter.line_segment([r, o], Stroke::new(2.0, ACCENT_TEAL));
+                            // Intersection center (crown / root reference)
+                            painter.circle_filled(c, 3.2, Color32::WHITE);
+                            // Estimated root apex
+                            painter.circle_filled(r, 3.4, ACCENT_ROSE);
+                            painter.circle_stroke(r, 4.8, Stroke::new(1.0, Color32::WHITE));
+                            painter.circle_filled(o, 2.6, ACCENT_TEAL);
                         }
                     }
                 }

@@ -42,8 +42,16 @@ impl ArchForm {
 #[derive(Debug, Clone)]
 pub struct ToothAlignmentPlan {
     pub fdi: u8,
-    /// Contact-height mesiodistal center of the crown.
+    /// Intersection center of the M-D and V-P/V-L mid-crown chords.
     pub pivot: DVec3,
+    /// Leveled mesial & distal contact reference points.
+    pub contact_m: DVec3,
+    pub contact_d: DVec3,
+    /// Leveled buccal (vestibular) & palatal/lingual reference points at mid-crown height.
+    pub buccal_pt: DVec3,
+    pub lingual_pt: DVec3,
+    /// Estimated root apex along `-vertical_axis` inside the alveolar process (for visual verification).
+    pub root_apex_est: DVec3,
     /// Detected unit vertical (gingival -> occlusal/incisal) long axis of this crown.
     pub vertical_axis: DVec3,
     /// Detected unit mesiodistal axis perpendicular to `vertical_axis`.
@@ -228,6 +236,11 @@ impl AlignmentSimulation {
         struct ToothLocal {
             fdi: u8,
             pivot: DVec3,
+            contact_m: DVec3,
+            contact_d: DVec3,
+            buccal_pt: DVec3,
+            lingual_pt: DVec3,
+            root_apex_est: DVec3,
             e_vert: DVec3,
             e_md: DVec3,
             width_mm: f64,
@@ -319,11 +332,42 @@ impl AlignmentSimulation {
                 }
             };
 
-            // Outward buccal/labial normal of the crown (pointing away from arch interior)
+            // Outward buccal/vestibular normal of the crown (pointing away from arch interior)
             let mut outward = t_md.cross(n_occ).normalize_or_zero();
             if outward.dot(centroid - arch_center) < 0.0 {
                 outward = -outward;
             }
+
+            // Find the most vestibular (P_B) and most palatal/lingual (P_L) points in the SAME
+            // mid-crown band, leveled to the exact same height `h_contact`
+            let b_lo = h_all.len() * 35 / 100;
+            let b_hi = (h_all.len() * 75 / 100).max(b_lo + 1);
+            let mid_band = &h_all[b_lo..b_hi];
+            let mut bl_pairs: Vec<(f64, DVec3)> = mid_band
+                .iter()
+                .map(|&(_, vi)| {
+                    let p = mesh.positions[vi];
+                    ((p - centroid).dot(outward), p)
+                })
+                .collect();
+            bl_pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let bl_end_n = (bl_pairs.len() / 10).max(1);
+            let p_l_raw: DVec3 =
+                bl_pairs[..bl_end_n].iter().map(|(_, p)| *p).sum::<DVec3>() / (bl_end_n as f64);
+            let p_b_raw: DVec3 = bl_pairs[bl_pairs.len() - bl_end_n..]
+                .iter()
+                .map(|(_, p)| *p)
+                .sum::<DVec3>()
+                / (bl_end_n as f64);
+
+            let p_l = p_l_raw + n_occ * (h_contact - (p_l_raw - arch_center).dot(n_occ));
+            let p_b = p_b_raw + n_occ * (h_contact - (p_b_raw - arch_center).dot(n_occ));
+            let m_bl = 0.5 * (p_b + p_l);
+
+            // Crown center = exact midpoint/intersection combining both M-D and V-P/V-L bisectors
+            // (in the leveled plane at height h_contact)
+            let axis_center = 0.5 * (m_contact + m_bl);
+
             let mut lab_n_sum = DVec3::ZERO;
             for &vi in vis {
                 let vn = mesh.normals[vi];
@@ -337,7 +381,7 @@ impl AlignmentSimulation {
                 outward
             };
 
-            // Perpendicular axis launched from midpoint M (follows crown torque/tip cleanly)
+            // Perpendicular axis launched from the combined M-D / V-P-L intersection center
             let mut v_perp = n_lab.cross(t_md).normalize_or_zero();
             if v_perp.dot(n_occ) < 0.0 {
                 v_perp = -v_perp;
@@ -350,6 +394,16 @@ impl AlignmentSimulation {
                 n_occ
             };
 
+            // Typical anatomical distance from mid-crown center to root apex (mm)
+            let root_len_mm = match fdi % 10 {
+                1 => 12.5,
+                2 => 12.0,
+                3 => 15.0,
+                4 | 5 => 13.0,
+                _ => 12.0,
+            };
+            let root_apex_est = axis_center - e_vert * root_len_mm;
+
             let mut tan_hint = next_c - prev_c;
             tan_hint -= e_vert * tan_hint.dot(e_vert);
             let tan_hint = if tan_hint.length_squared() > 1e-6 {
@@ -358,14 +412,14 @@ impl AlignmentSimulation {
                 e_lr
             };
 
-            // 3b. Exact incompressible mesiodistal width & pivot at contact midpoint M
+            // 3b. Exact incompressible mesiodistal width & pivot at intersection center
             let (e_md, width_mm, pivot) = if let Some(&(pa, pb)) = md_overrides.get(&fdi) {
                 let w = (pb - pa).length().clamp(min_anat_w, max_anat_w);
                 let mut md_dir = t_md;
                 if md_dir.dot(tan_hint) < 0.0 {
                     md_dir = -md_dir;
                 }
-                (md_dir, w, m_contact)
+                (md_dir, w, axis_center)
             } else {
                 let u_loc = tan_hint;
                 let v_loc = e_vert.cross(u_loc).normalize();
@@ -419,7 +473,7 @@ impl AlignmentSimulation {
                     })
                     .unwrap_or(measured_w);
 
-                (md_dir, w, m_contact)
+                (md_dir, w, axis_center)
             };
 
             locals.insert(
@@ -427,6 +481,11 @@ impl AlignmentSimulation {
                 ToothLocal {
                     fdi,
                     pivot,
+                    contact_m: p_m,
+                    contact_d: p_d,
+                    buccal_pt: p_b,
+                    lingual_pt: p_l,
+                    root_apex_est,
                     e_vert,
                     e_md,
                     width_mm,
@@ -660,6 +719,11 @@ impl AlignmentSimulation {
             plans.push(ToothAlignmentPlan {
                 fdi: loc.fdi,
                 pivot: loc.pivot,
+                contact_m: loc.contact_m,
+                contact_d: loc.contact_d,
+                buccal_pt: loc.buccal_pt,
+                lingual_pt: loc.lingual_pt,
+                root_apex_est: loc.root_apex_est,
                 vertical_axis: loc.e_vert,
                 mesiodistal_axis: loc.e_md,
                 width_mm: loc.width_mm,
