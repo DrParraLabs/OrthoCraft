@@ -296,9 +296,11 @@ impl OrthoCraftApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
-                    RichText::new("Órbita: Arrastrar Izq · Pan: Der/Shift · Zoom: Rueda")
-                        .size(11.0)
-                        .color(TEXT_MUTED),
+                    RichText::new(
+                        "Órbita: Arrastrar Izq · Pan: 2 dedos/Der/Shift · Zoom: Pellizcar/Rueda",
+                    )
+                    .size(11.0)
+                    .color(TEXT_MUTED),
                 );
             });
         });

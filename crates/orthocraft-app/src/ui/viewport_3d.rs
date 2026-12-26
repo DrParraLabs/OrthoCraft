@@ -95,13 +95,16 @@ impl OrthoCraftApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
 
-            // Handle 3D camera interaction
+            // Handle 3D camera interaction:
+            // - Left-click + drag: Orbit (rotate model)
+            // - Right-click / Middle-click / Shift + drag: Pan (translate model)
             if response.dragged_by(egui::PointerButton::Primary) && !shift {
                 let delta = response.drag_delta();
                 self.state
                     .camera
                     .orbit(-delta.x as f64 * 0.0075, delta.y as f64 * 0.0075);
             } else if response.dragged_by(egui::PointerButton::Secondary)
+                || response.dragged_by(egui::PointerButton::Middle)
                 || (response.dragged_by(egui::PointerButton::Primary) && shift)
             {
                 let delta = response.drag_delta();
@@ -110,13 +113,37 @@ impl OrthoCraftApp {
         }
 
         if response.hovered() {
-            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-            if scroll.abs() > 0.0 {
-                let factor = (-scroll * 0.0025).exp() as f64;
-                self.state.camera.zoom(factor);
-            }
+            let (scroll_delta, pinch, modifiers, has_line_wheel) = ui.input(|i| {
+                let line_wheel = i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Line,
+                            ..
+                        }
+                    )
+                });
+                (
+                    i.smooth_scroll_delta,
+                    i.zoom_delta(),
+                    i.modifiers,
+                    line_wheel,
+                )
+            });
+
             if (pinch - 1.0).abs() > 1e-4 {
                 self.state.camera.zoom((1.0 / pinch) as f64);
+            } else if scroll_delta.length_sq() > 0.0 {
+                // Physical mouse wheel (Line units) or Cmd/Ctrl+scroll -> Zoom
+                // Trackpad 2-finger slide (Point units) -> Pan (arrastrar modelo)
+                if has_line_wheel || modifiers.command || modifiers.ctrl {
+                    let factor = (-scroll_delta.y * 0.0025).exp() as f64;
+                    self.state.camera.zoom(factor);
+                } else {
+                    self.state
+                        .camera
+                        .pan(scroll_delta.x as f64, scroll_delta.y as f64);
+                }
             }
         }
 
