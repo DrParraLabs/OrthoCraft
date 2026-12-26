@@ -19,7 +19,7 @@
 
 ## Core Principles
 
-- **100% Local & Privacy-First**: Runs entirely on your machine. No cloud uploads, no telemetry, and **no patient data written to disk by default** (all models, radiographs, and photos stay in memory unless you explicitly save a visit in the opt-in local SQLite vault).
+- **100% Local & Privacy-First**: Runs entirely on your machine with no cloud uploads and no telemetry. In **Quick Analysis** (no active patient), everything stays in memory with zero patient files written to disk. When a case is created or selected for a patient, OrthoCraft stores that patient's records (visits, STLs, segmentation cache, radiographs, landmarks, calibrations, clinical photos/edits, and 3D metrics) in a local SQLite + media vault on disk, including automatic saving of work in progress. No patient data ever leaves this machine.
 - **Double-Precision Geometry (`f64`)**: All mesh operations, BVH raycasting, 3D caliper distances, Kabsch/ICP registration, and orthodontic calculations run in `f64` for numerical stability, converting to `f32` only for GPU rendering.
 - **Native GPU Performance**: Built with `eframe` / `egui` and a native `wgpu` renderer (Metal on macOS Apple Silicon, Vulkan on Linux/Windows, DX12 on Windows) capable of orbiting 1.4M+ triangle intraoral scans smoothly.
 - **Unidirectional Headless Architecture (`GUI = CLI = MCP`)**: Geometry, orthodontic math, cephalometry, and SQLite persistence live in headless Rust crates with zero UI/GPU dependencies—invocable identically from the desktop app, CLI, or stdio MCP server (for scripts and AI agents).
@@ -59,7 +59,7 @@
 
 ### 6. Clinical Photography (`Fotografías`) & Local Patient Vault (`Pacientes`)
 - **8-View Orthodontic Photo Grid**: 3 extraorals + 5 intraorals with non-destructive mirror flip (H/V), 90° rotation, brightness/contrast, horizon/occlusal alignment grid, and **4×2 Clinical Collage PNG export**.
-- **Opt-In Local SQLite Vault (`orthocraft-vault`)**: Save and restore complete patient visits (STLs, 3D/2D measurements, cephalometry landmarks, and photo edits) locally in `~/Library/Application Support/OrthoCraft/vault.db`.
+- **Local Patient Vault (`orthocraft-vault`)**: When a patient is active, imported STLs, radiographs, clinical photos, segmentation caches, cephalometry landmarks/calibrations, and 3D metrics are automatically saved locally in `~/Library/Application Support/OrthoCraft/` (`vault.db` + `patients/patient_<id>/`). Deleting a patient removes both their database record and local media folder.
 
 ---
 

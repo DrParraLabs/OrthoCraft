@@ -169,7 +169,7 @@ impl OrthoCraftApp {
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
-                        "Base de datos 100% local en tu Mac. Si trabajas sin seleccionar paciente, OrthoCraft no guarda nada en disco.",
+                        "Base de datos 100% local en tu Mac (nunca sube datos a la nube). Al trabajar con un paciente activo, sus archivos y avances se guardan automáticamente en disco; sin paciente seleccionado (Análisis Rápido), todo queda en memoria.",
                     )
                     .size(11.5)
                     .color(TEXT_MUTED),
@@ -354,7 +354,7 @@ impl OrthoCraftApp {
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
-                        "OrthoCraft corre 100% local en memoria. Los modelos IA son opcionales y se guardan en tu carpeta local de aplicación (nunca se suben imágenes ni STL a la nube).",
+                        "OrthoCraft corre 100% local en tu equipo (nunca se suben imágenes ni STL a la nube). Los modelos IA son opcionales y se guardan en tu carpeta local de aplicación.",
                     )
                     .size(11.5)
                     .color(TEXT_MUTED),
@@ -741,7 +741,7 @@ impl OrthoCraftApp {
                 .state
                 .status_message
                 .as_deref()
-                .unwrap_or("Procesamiento 100% local en memoria · Arrastra archivos .STL al visor");
+                .unwrap_or("Procesamiento 100% local · Arrastra archivos .STL al visor");
             ui.label(RichText::new(msg).size(11.5).color(TEXT_MUTED));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

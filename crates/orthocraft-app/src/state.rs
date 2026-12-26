@@ -98,7 +98,7 @@ pub enum UndoAction3D {
 pub const UPPER_BOLTON_12: [u8; 12] = [16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26];
 pub const LOWER_BOLTON_12: [u8; 12] = [46, 45, 44, 43, 42, 41, 31, 32, 33, 34, 35, 36];
 
-/// Complete in-memory application state (no patient data persisted to disk).
+/// Complete application state (in-memory in Quick Analysis; auto-saved locally when a patient is active).
 pub struct AppState {
     pub workspace_mode: WorkspaceMode,
     pub wgpu_state: Option<RenderState>,

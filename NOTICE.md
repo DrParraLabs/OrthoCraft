@@ -7,7 +7,7 @@
 - It has **no** regulatory clearance or certification (no CE mark, no FDA 510(k), no ISP/local health-authority approval).
 - It is provided strictly for **research, educational, and non-commercial prototyping purposes**.
 - **Do NOT use OrthoCraft for clinical diagnosis, treatment planning, or patient-care decisions** without independent verification by a qualified clinician using certified clinical instruments.
-- By default, all processing runs **100% locally in memory**; OrthoCraft does not upload data to external servers or persist patient records to disk.
+- All processing runs **100% locally on this machine**; OrthoCraft never uploads data to external servers. When a case is created for a patient, OrthoCraft stores that patient's records (visits, images, landmarks, calibrations, photo edits, and 3D metrics) in a local vault on this computer's disk, including automatic saving of work in progress for the active patient. No patient data leaves this machine.
 
 ## Third-Party Model & Dataset Attributions
 

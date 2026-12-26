@@ -1,6 +1,8 @@
 //! `orthocraft-vault` — Local-only, opt-in SQLite case & patient storage.
 //!
-//! Nothing is written to disk unless the clinician explicitly creates/saves a case.
+//! Nothing is written to disk in Quick Analysis (no active patient). Once a patient case
+//! is created/selected, visits, clinical media (STL, radiographs, photos), segmentation cache,
+//! and work-in-progress edits are stored locally on disk (never uploaded to external servers).
 //! Stores patients, clinical visits (Inicial / Control / Final), 3D/2D analysis snapshots,
 //! and non-destructive clinical photography edits (8 standard orthodontic views).
 
