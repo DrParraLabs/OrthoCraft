@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use crate::ceph_ui::CephUiState;
 use crate::photos_ui::PhotosUiState;
+use crate::radiographs_ui::RadiographsUiState;
 use egui_wgpu::RenderState;
 use glam::{DMat4, DVec3};
 use orthocraft_core::{
@@ -115,6 +116,7 @@ pub struct AppState {
     pub camera: OrbitCamera,
     pub tool_mode: ToolMode,
     pub ceph_ui: CephUiState,
+    pub radiographs_ui: RadiographsUiState,
     pub photos_ui: PhotosUiState,
     pub undo_3d_stack: Vec<UndoAction3D>,
 
@@ -247,6 +249,7 @@ impl AppState {
             camera: OrbitCamera::default(),
             tool_mode: ToolMode::Navigate,
             ceph_ui,
+            radiographs_ui: RadiographsUiState::default(),
             photos_ui: PhotosUiState::default(),
             undo_3d_stack: Vec::new(),
             vault: None,

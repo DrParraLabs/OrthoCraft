@@ -42,9 +42,20 @@ pub struct RawFolderThumb {
     pub size: [usize; 2],
 }
 
+pub enum PhotoUndoAction {
+    SlotState {
+        slot: PhotoSlot,
+        prev: Option<PhotoEditRecord>,
+    },
+    AllSlots(HashMap<PhotoSlot, PhotoEditRecord>),
+    SlotsSwapped(PhotoSlot, PhotoSlot),
+}
+
 pub struct PhotosUiState {
     pub selected_slot: PhotoSlot,
     pub photos: HashMap<PhotoSlot, LoadedPhoto>,
+    pub undo_stack: Vec<PhotoUndoAction>,
+    last_slider_undo_at: Option<std::time::Instant>,
     pub show_alignment_grid: bool,
     pub folder_path: Option<PathBuf>,
     pub folder_thumbs: Vec<FolderThumb>,
@@ -74,6 +85,8 @@ impl Default for PhotosUiState {
         Self {
             selected_slot: PhotoSlot::ExtraoralFrontalSmile,
             photos: HashMap::new(),
+            undo_stack: Vec::new(),
+            last_slider_undo_at: None,
             show_alignment_grid: true,
             folder_path: None,
             folder_thumbs: Vec::new(),
@@ -414,10 +427,118 @@ impl PhotosUiState {
         }
     }
 
+    pub fn push_undo(&mut self, action: PhotoUndoAction) {
+        self.undo_stack.push(action);
+        if self.undo_stack.len() > 40 {
+            self.undo_stack.remove(0);
+        }
+    }
+
+    pub fn push_slot_undo(&mut self, slot: PhotoSlot) {
+        let prev = self.photos.get(&slot).map(|p| p.edit.clone());
+        self.push_undo(PhotoUndoAction::SlotState { slot, prev });
+    }
+
+    pub fn push_slider_undo_debounced(&mut self, slot: PhotoSlot, prev: PhotoEditRecord) {
+        let now = std::time::Instant::now();
+        let should_push = self
+            .last_slider_undo_at
+            .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(600));
+        self.last_slider_undo_at = Some(now);
+        if should_push {
+            self.push_undo(PhotoUndoAction::SlotState {
+                slot,
+                prev: Some(prev),
+            });
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn undo(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.undo_stack.pop() else {
+            return;
+        };
+        match action {
+            PhotoUndoAction::SlotState { slot, prev } => {
+                match prev {
+                    Some(edit) => {
+                        let same_path = self
+                            .photos
+                            .get(&slot)
+                            .is_some_and(|p| p.edit.path == edit.path);
+                        if same_path {
+                            if let Some(p) = self.photos.get_mut(&slot) {
+                                p.edit = edit;
+                            }
+                            self.refresh_slot_texture(ctx, slot);
+                            if self.fs_crop_mode {
+                                refresh_fs_uncropped_preview(ctx, self, slot);
+                            }
+                        } else {
+                            let p = PathBuf::from(&edit.path);
+                            self.load_photo_into_slot(ctx, slot, &p, Some(edit));
+                        }
+                        self.selected_slot = slot;
+                    }
+                    None => {
+                        self.photos.remove(&slot);
+                        if self.fullscreen_slot == Some(slot) {
+                            self.fullscreen_slot = None;
+                        }
+                    }
+                }
+                self.status = Some("Deshacer aplicado en Fotografías.".into());
+            }
+            PhotoUndoAction::AllSlots(prev_map) => {
+                let to_remove: Vec<PhotoSlot> = self
+                    .photos
+                    .keys()
+                    .copied()
+                    .filter(|s| !prev_map.contains_key(s))
+                    .collect();
+                for s in to_remove {
+                    self.photos.remove(&s);
+                }
+                for (slot, edit) in prev_map {
+                    let same_path = self
+                        .photos
+                        .get(&slot)
+                        .is_some_and(|p| p.edit.path == edit.path);
+                    if same_path {
+                        if let Some(p) = self.photos.get_mut(&slot) {
+                            p.edit = edit;
+                        }
+                        self.refresh_slot_texture(ctx, slot);
+                    } else {
+                        let p = PathBuf::from(&edit.path);
+                        self.load_photo_into_slot(ctx, slot, &p, Some(edit));
+                    }
+                }
+                self.status = Some("Deshacer aplicado en todas las fotografías.".into());
+            }
+            PhotoUndoAction::SlotsSwapped(a, b) => {
+                let pa = self.photos.remove(&a);
+                let pb = self.photos.remove(&b);
+                if let Some(p) = pa {
+                    self.photos.insert(b, p);
+                }
+                if let Some(p) = pb {
+                    self.photos.insert(a, p);
+                }
+                self.selected_slot = a;
+                self.status = Some("Intercambio de vistas deshecho.".into());
+            }
+        }
+    }
+
     pub fn swap_slots(&mut self, a: PhotoSlot, b: PhotoSlot) {
         if a == b {
             return;
         }
+        self.push_undo(PhotoUndoAction::SlotsSwapped(a, b));
         let pa = self.photos.remove(&a);
         let pb = self.photos.remove(&b);
         if let Some(p) = pa {
@@ -969,6 +1090,7 @@ pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
                             )
                             .pick_file()
                     {
+                        state.push_slot_undo(slot);
                         state.load_photo_into_slot(ui.ctx(), slot, &path, None);
                     }
                     if has_photo
@@ -977,15 +1099,18 @@ pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
                             .on_hover_text("Elimina la fotografía de esta vista")
                             .clicked()
                     {
+                        state.push_slot_undo(slot);
                         state.photos.remove(&slot);
                         state.status = Some(format!("{} eliminada.", slot.label()));
                     }
                     if !state.photos.is_empty()
                         && ui
                             .small_button("Borrar todas")
-                            .on_hover_text("Elimina las fotografías de las 8 vistas")
+                            .on_hover_text("Elimina las fotografías de las 9 vistas")
                             .clicked()
                     {
+                        let snapshot = state.export_records();
+                        state.push_undo(PhotoUndoAction::AllSlots(snapshot));
                         state.photos.clear();
                         state.status = Some("Todas las fotografías fueron eliminadas.".into());
                     }
@@ -1043,8 +1168,10 @@ pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
 
         // 2. Ajustes no destructivos
         let mut changed = false;
+        let mut changed_via_slider = false;
         let mut run_prepare_slot = false;
         let mut run_prepare_all = false;
+        let prev_slot_edit = state.photos.get(&slot).map(|p| p.edit.clone());
         inspector_section(
             ui,
             "photos_sec_edits",
@@ -1121,18 +1248,21 @@ pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
                         .changed()
                     {
                         changed = true;
+                        changed_via_slider = true;
                     }
                     if ui
                         .add(egui::Slider::new(&mut photo.edit.brightness, -0.4..=0.4).text("Brillo"))
                         .changed()
                     {
                         changed = true;
+                        changed_via_slider = true;
                     }
                     if ui
                         .add(egui::Slider::new(&mut photo.edit.contrast, 0.5..=1.8).text("Contraste"))
                         .changed()
                     {
                         changed = true;
+                        changed_via_slider = true;
                     }
 
                     ui.horizontal(|ui| {
@@ -1159,10 +1289,23 @@ pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
             },
         );
         if run_prepare_slot {
+            state.push_slot_undo(slot);
             state.prepare_slot_clinical(ui.ctx(), slot);
         } else if run_prepare_all {
+            let snap = state.export_records();
+            state.push_undo(PhotoUndoAction::AllSlots(snap));
             state.prepare_all_clinical(ui.ctx());
         } else if changed {
+            if let Some(prev) = prev_slot_edit {
+                if changed_via_slider {
+                    state.push_slider_undo_debounced(slot, prev);
+                } else {
+                    state.push_undo(PhotoUndoAction::SlotState {
+                        slot,
+                        prev: Some(prev),
+                    });
+                }
+            }
             state.refresh_slot_texture(ui.ctx(), slot);
         }
 
@@ -1354,6 +1497,7 @@ pub fn draw_photos_workspace(ui: &mut Ui, state: &mut PhotosUiState) {
         let swap_hovered = swap_resp.hovered();
 
         if del_clicked {
+            state.push_slot_undo(*slot);
             state.photos.remove(slot);
             state.status = Some(format!("{} eliminada.", slot.label()));
         } else if swap_clicked {
@@ -1991,9 +2135,11 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
 
     // Bottom floating editing toolbar (Rotate by degrees, 90°, Mirror H/V, Interactive Crop, Grid)
     let mut edited_photo = false;
+    let mut edited_via_slider = false;
     let mut enter_crop = false;
     let mut apply_crop = false;
     let mut clear_crop = false;
+    let fs_prev_edit = state.photos.get(&slot).map(|p| p.edit.clone());
     egui::Area::new(egui::Id::unique("photo_fs_toolbar"))
         .order(egui::Order::Tooltip)
         .pivot(egui::Align2::CENTER_BOTTOM)
@@ -2018,6 +2164,7 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
                                 .changed()
                             {
                                 edited_photo = true;
+                                edited_via_slider = true;
                             }
                             if ui.button("↻ 90°").clicked() {
                                 photo.edit.rotate_90_steps = (photo.edit.rotate_90_steps + 1) % 4;
@@ -2084,6 +2231,7 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
         state.fs_crop_drag_mode = None;
         refresh_fs_uncropped_preview(ctx, state, slot);
     } else if apply_crop {
+        state.push_slot_undo(slot);
         if let Some(photo) = state.photos.get_mut(&slot) {
             photo.edit.crop_rect = Some(state.fs_crop_draft);
         }
@@ -2091,11 +2239,22 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
         state.fs_crop_drag_mode = None;
         state.refresh_slot_texture(ctx, slot);
     } else if clear_crop {
+        state.push_slot_undo(slot);
         if let Some(photo) = state.photos.get_mut(&slot) {
             photo.edit.crop_rect = None;
         }
         state.refresh_slot_texture(ctx, slot);
     } else if edited_photo {
+        if let Some(prev) = fs_prev_edit {
+            if edited_via_slider {
+                state.push_slider_undo_debounced(slot, prev);
+            } else {
+                state.push_undo(PhotoUndoAction::SlotState {
+                    slot,
+                    prev: Some(prev),
+                });
+            }
+        }
         state.refresh_slot_texture(ctx, slot);
         if state.fs_crop_mode {
             refresh_fs_uncropped_preview(ctx, state, slot);
@@ -2315,6 +2474,7 @@ fn draw_folder_picker_modal(
     }
 
     if let Some(path) = picked_path {
+        state.push_slot_undo(target_slot);
         state.load_photo_into_slot(ctx, target_slot, &path, None);
         if state.picker_auto_prepare {
             state.prepare_slot_clinical(ctx, target_slot);

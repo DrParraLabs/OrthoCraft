@@ -6,6 +6,7 @@ mod clip_prototypes;
 #[cfg(feature = "photo-ai")]
 mod photo_ai;
 mod photos_ui;
+mod radiographs_ui;
 mod state;
 mod theme;
 mod ui;

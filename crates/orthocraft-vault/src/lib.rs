@@ -306,6 +306,10 @@ pub struct VisitSnapshot {
     pub ceph_image_path: Option<String>,
     pub ceph_pixels_per_mm: Option<f64>,
     pub ceph_landmarks: HashMap<String, [f64; 2]>,
+    #[serde(default)]
+    pub panoramic_image_path: Option<String>,
+    #[serde(default)]
+    pub frontal_pa_image_path: Option<String>,
     pub photos: HashMap<PhotoSlot, PhotoEditRecord>,
     /// All imported session photos (portable relative paths to encrypted `.enc` blobs) so the
     /// folder Mini-Visor (`⇄`) stays available after reopening the patient visit.

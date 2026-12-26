@@ -7,8 +7,8 @@ use egui_wgpu::RenderState;
 use orthocraft_core::ArchKind;
 use orthocraft_ortho::{BoltonDiagnosis, CrowdingSeverity};
 
-use crate::ceph_ui::{draw_ceph_side_panel, draw_ceph_workspace};
 use crate::photos_ui::{draw_photos_side_panel, draw_photos_workspace};
+use crate::radiographs_ui::{draw_radiographs_side_panel, draw_radiographs_workspace};
 use crate::state::{AppState, SegmentationSource, ToolMode, UndoAction3D, WorkspaceMode};
 use crate::theme::{
     ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED,
@@ -31,6 +31,7 @@ impl eframe::App for OrthoCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.state.ceph_ui.poll_background_tasks();
+        self.state.radiographs_ui.poll_background_tasks(&ctx);
         self.state.photos_ui.poll_background_tasks(&ctx);
         self.state.poll_background_segmentation(&ctx);
         self.state.sync_active_patient_media_and_autosave();
@@ -79,7 +80,11 @@ impl eframe::App for OrthoCraftApp {
             .frame(egui::Frame::side_top_panel(&panel_style).inner_margin(egui::Margin::same(12)))
             .show(ui, |ui| match self.state.workspace_mode {
                 WorkspaceMode::Models3D => self.draw_side_panel(ui),
-                WorkspaceMode::Cephalometry2D => draw_ceph_side_panel(ui, &mut self.state.ceph_ui),
+                WorkspaceMode::Cephalometry2D => draw_radiographs_side_panel(
+                    ui,
+                    &mut self.state.radiographs_ui,
+                    &mut self.state.ceph_ui,
+                ),
                 WorkspaceMode::ClinicalPhotos => {
                     draw_photos_side_panel(ui, &mut self.state.photos_ui)
                 }
@@ -89,7 +94,11 @@ impl eframe::App for OrthoCraftApp {
             .frame(egui::Frame::NONE.fill(Color32::from_rgb(17, 19, 24)))
             .show(ui, |ui| match self.state.workspace_mode {
                 WorkspaceMode::Models3D => self.draw_viewport(ui),
-                WorkspaceMode::Cephalometry2D => draw_ceph_workspace(ui, &mut self.state.ceph_ui),
+                WorkspaceMode::Cephalometry2D => draw_radiographs_workspace(
+                    ui,
+                    &mut self.state.radiographs_ui,
+                    &mut self.state.ceph_ui,
+                ),
                 WorkspaceMode::ClinicalPhotos => {
                     draw_photos_workspace(ui, &mut self.state.photos_ui)
                 }
@@ -114,7 +123,7 @@ impl OrthoCraftApp {
                 match self.state.workspace_mode {
                     WorkspaceMode::Models3D => self.state.undo_3d(),
                     WorkspaceMode::Cephalometry2D => self.state.ceph_ui.undo(),
-                    WorkspaceMode::ClinicalPhotos => {}
+                    WorkspaceMode::ClinicalPhotos => self.state.photos_ui.undo(ctx),
                 }
             }
             if i.key_pressed(egui::Key::M) {
@@ -178,16 +187,7 @@ impl OrthoCraftApp {
 
             ui.separator();
 
-            // Workspace mode switcher in clinical diagnostic order: Ceph -> Photos -> 3D Models
-            if ui
-                .selectable_label(
-                    self.state.workspace_mode == WorkspaceMode::Cephalometry2D,
-                    "Cefalometría 2D",
-                )
-                .clicked()
-            {
-                self.state.workspace_mode = WorkspaceMode::Cephalometry2D;
-            }
+            // Workspace mode switcher: Fotografías -> Radiografías -> Modelos 3D
             if ui
                 .selectable_label(
                     self.state.workspace_mode == WorkspaceMode::ClinicalPhotos,
@@ -196,6 +196,15 @@ impl OrthoCraftApp {
                 .clicked()
             {
                 self.state.workspace_mode = WorkspaceMode::ClinicalPhotos;
+            }
+            if ui
+                .selectable_label(
+                    self.state.workspace_mode == WorkspaceMode::Cephalometry2D,
+                    "Radiografías",
+                )
+                .clicked()
+            {
+                self.state.workspace_mode = WorkspaceMode::Cephalometry2D;
             }
             if ui
                 .selectable_label(
@@ -229,7 +238,7 @@ impl OrthoCraftApp {
             let can_undo = match self.state.workspace_mode {
                 WorkspaceMode::Models3D => self.state.can_undo_3d(),
                 WorkspaceMode::Cephalometry2D => self.state.ceph_ui.can_undo(),
-                WorkspaceMode::ClinicalPhotos => false,
+                WorkspaceMode::ClinicalPhotos => self.state.photos_ui.can_undo(),
             };
             let undo_label = if cfg!(target_os = "macos") {
                 "Deshacer (⌘Z)"
@@ -243,7 +252,7 @@ impl OrthoCraftApp {
                 match self.state.workspace_mode {
                     WorkspaceMode::Models3D => self.state.undo_3d(),
                     WorkspaceMode::Cephalometry2D => self.state.ceph_ui.undo(),
-                    WorkspaceMode::ClinicalPhotos => {}
+                    WorkspaceMode::ClinicalPhotos => self.state.photos_ui.undo(ui.ctx()),
                 }
             }
 

@@ -45,3 +45,5 @@ Every default numerical constant and algorithm in OrthoCraft is traced to its pr
   - Author: `opencv/face_detection_yunet` (OpenCV Zoo / libfacedetection, Wu W, Peng H, Yu S. *YuNet: A Tiny Millisecond-level Face Detector*, Machine Intelligence Research 2023). License: **MIT**.
 - **CLIP ViT-B/32 (`Xenova/clip-vit-base-patch32`, `vision_model_int8.onnx`)**
   - Radford A, Kim JW, Hallacy C, et al. *Learning Transferable Visual Models From Natural Language Supervision*. ICML 2021. ONNX INT8 export by `Xenova/clip-vit-base-patch32`. License: **MIT**.
+- **Dental Panoramic Detector (`liodon-ai/dental-panoramic-detector`, `best.onnx`)**
+  - Author: `liodon-ai/dental-panoramic-detector` (Hugging Face), YOLO11n trained on DENTEX + OralXrays (9,928 panoramic radiographs: caries, periapical lesions, impacted teeth). License: **CC-BY-NC-4.0** (non-commercial use only).

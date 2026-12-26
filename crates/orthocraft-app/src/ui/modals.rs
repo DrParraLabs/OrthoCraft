@@ -353,7 +353,7 @@ impl OrthoCraftApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(470.0, 360.0))
+            .fixed_size(Vec2::new(470.0, 430.0))
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
@@ -451,12 +451,37 @@ impl OrthoCraftApp {
                             });
                         });
                         ui.label(
-                            RichText::new("Selección de 8 vistas, nivelación de ojos y recorte · OpenCV YuNet + OpenAI CLIP (MIT)")
+                            RichText::new("Selección de 9 vistas, nivelación de ojos y recorte · OpenCV YuNet + OpenAI CLIP (MIT)")
                                 .size(10.5)
                                 .color(TEXT_MUTED),
                         );
                     });
                 }
+
+                // 4. Panoramic Dental Screening (liodon-ai/dental-panoramic-detector, CC-BY-NC-4.0)
+                ui.add_space(6.0);
+                let pano_ready = self.state.radiographs_ui.is_pano_ai_ready();
+                let pano_dl = self.state.radiographs_ui.pano_model_dl_rx.is_some();
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("4. Panorámica — Detector IA (~10.6 MB)").strong().size(12.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pano_ready {
+                                ui.label(RichText::new("✓ Instalado").strong().color(ACCENT_EMERALD));
+                            } else if ui
+                                .add_enabled(!pano_dl, egui::Button::new(if pano_dl { "Descargando…" } else { "Descargar" }))
+                                .clicked()
+                            {
+                                self.state.radiographs_ui.start_pano_model_download(ctx);
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new("Screening de caries, lesión periapical e impactados · liodon-ai (CC-BY-NC-4.0)")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -563,17 +588,17 @@ impl OrthoCraftApp {
                         );
                         ui.add_space(10.0);
                         if ui
-                            .add_sized([230.0, 28.0], egui::Button::new("1. Cefalometría 2D"))
-                            .clicked()
-                        {
-                            self.state.workspace_mode = WorkspaceMode::Cephalometry2D;
-                            self.state.show_welcome = false;
-                        }
-                        if ui
-                            .add_sized([230.0, 28.0], egui::Button::new("2. Fotografías Clínicas"))
+                            .add_sized([230.0, 28.0], egui::Button::new("1. Fotografías Clínicas"))
                             .clicked()
                         {
                             self.state.workspace_mode = WorkspaceMode::ClinicalPhotos;
+                            self.state.show_welcome = false;
+                        }
+                        if ui
+                            .add_sized([230.0, 28.0], egui::Button::new("2. Radiografías (2D)"))
+                            .clicked()
+                        {
+                            self.state.workspace_mode = WorkspaceMode::Cephalometry2D;
                             self.state.show_welcome = false;
                         }
                         if ui

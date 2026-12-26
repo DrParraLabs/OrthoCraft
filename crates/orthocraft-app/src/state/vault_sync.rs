@@ -257,6 +257,37 @@ impl AppState {
             }
         }
 
+        // 2b. Archive Panoramic & Frontal PA radiographs (encrypted into patients/patient_<id>/radiographs/)
+        for rx_path_opt in [
+            &mut self.radiographs_ui.panoramic.image_path,
+            &mut self.radiographs_ui.frontal_pa.image_path,
+        ] {
+            if let Some(ref p_str) = *rx_path_opt {
+                let src = Path::new(p_str);
+                let needs_encrypt =
+                    crypto.is_some() && src.extension().and_then(|e| e.to_str()) != Some("enc");
+                if src.exists() && (!src.starts_with(&patient_dir) || needs_encrypt) {
+                    if let Some(ref c) = crypto {
+                        if let Ok(bytes) = read_image_bytes_supporting_heic(src)
+                            && let Ok(dest) = store_patient_media_bytes_encrypted(
+                                &root,
+                                c,
+                                pid,
+                                "radiographs",
+                                &bytes,
+                            )
+                        {
+                            *rx_path_opt = Some(dest.display().to_string());
+                            changed = true;
+                        }
+                    } else if let Ok(dest) = store_patient_media(&root, pid, "radiographs", src) {
+                        *rx_path_opt = Some(dest.display().to_string());
+                        changed = true;
+                    }
+                }
+            }
+        }
+
         // 3. Archive Clinical Photos (encrypted XChaCha20-Poly1305 blobs)
         for photo in self.photos_ui.photos.values_mut() {
             let src = Path::new(&photo.edit.path);
@@ -328,6 +359,8 @@ impl AppState {
                     let has_any_data = snap.upper_stl_path.is_some()
                         || snap.lower_stl_path.is_some()
                         || snap.ceph_image_path.is_some()
+                        || snap.panoramic_image_path.is_some()
+                        || snap.frontal_pa_image_path.is_some()
                         || !snap.ceph_landmarks.is_empty()
                         || !snap.photos.is_empty();
                     let visit_is_loaded = self.active_visit_id.is_some()
@@ -429,6 +462,18 @@ impl AppState {
                 .map(|p| to_vault_relative_path(&root, Path::new(p))),
             ceph_pixels_per_mm: self.ceph_ui.calibration.map(|c| c.pixels_per_mm),
             ceph_landmarks,
+            panoramic_image_path: self
+                .radiographs_ui
+                .panoramic
+                .image_path
+                .as_deref()
+                .map(|p| to_vault_relative_path(&root, Path::new(p))),
+            frontal_pa_image_path: self
+                .radiographs_ui
+                .frontal_pa
+                .image_path
+                .as_deref()
+                .map(|p| to_vault_relative_path(&root, Path::new(p))),
             photos,
             photo_pool: self
                 .photos_ui
@@ -495,6 +540,47 @@ impl AppState {
         for (code, pt) in snap.ceph_landmarks {
             if let Some(id) = landmark_from_code(&code) {
                 self.ceph_ui.points.insert(id, pt);
+            }
+        }
+
+        // Restore Panoramic & Frontal PA radiographs directly into RAM
+        self.radiographs_ui.panoramic.clear();
+        self.radiographs_ui.pano_detections.clear();
+        if let Some(ref p) = snap.panoramic_image_path {
+            let resolved = resolve_vault_path(&root, p);
+            if resolved.exists()
+                && let Ok(bytes) = read_patient_media_bytes(
+                    &resolved,
+                    crypto.as_ref(),
+                    self.active_patient_id,
+                    "radiographs",
+                )
+            {
+                let _ = self.radiographs_ui.panoramic.load_from_bytes(
+                    ctx,
+                    "rx_panoramic",
+                    &resolved.display().to_string(),
+                    &bytes,
+                );
+            }
+        }
+        self.radiographs_ui.frontal_pa.clear();
+        if let Some(ref p) = snap.frontal_pa_image_path {
+            let resolved = resolve_vault_path(&root, p);
+            if resolved.exists()
+                && let Ok(bytes) = read_patient_media_bytes(
+                    &resolved,
+                    crypto.as_ref(),
+                    self.active_patient_id,
+                    "radiographs",
+                )
+            {
+                let _ = self.radiographs_ui.frontal_pa.load_from_bytes(
+                    ctx,
+                    "rx_frontal_pa",
+                    &resolved.display().to_string(),
+                    &bytes,
+                );
             }
         }
 
