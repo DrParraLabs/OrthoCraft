@@ -95,20 +95,20 @@ impl OrthoCraftApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
 
-            // Handle 3D camera interaction:
-            // - Left-click + drag: Orbit (rotate model)
-            // - Right-click / Middle-click / Shift + drag: Pan (translate model)
+            // Handle 3D camera interaction (macOS trackpad ergonomics):
+            // - Left-click / 3-finger drag: Pan (arrastrar modelo)
+            // - 2-finger slide / Right-click / Middle-click / Shift+drag: Orbit (rotar modelo)
             if response.dragged_by(egui::PointerButton::Primary) && !shift {
                 let delta = response.drag_delta();
-                self.state
-                    .camera
-                    .orbit(-delta.x as f64 * 0.0075, delta.y as f64 * 0.0075);
+                self.state.camera.pan(delta.x as f64, delta.y as f64);
             } else if response.dragged_by(egui::PointerButton::Secondary)
                 || response.dragged_by(egui::PointerButton::Middle)
                 || (response.dragged_by(egui::PointerButton::Primary) && shift)
             {
                 let delta = response.drag_delta();
-                self.state.camera.pan(delta.x as f64, delta.y as f64);
+                self.state
+                    .camera
+                    .orbit(-delta.x as f64 * 0.0075, delta.y as f64 * 0.0075);
             }
         }
 
@@ -135,14 +135,15 @@ impl OrthoCraftApp {
                 self.state.camera.zoom((1.0 / pinch) as f64);
             } else if scroll_delta.length_sq() > 0.0 {
                 // Physical mouse wheel (Line units) or Cmd/Ctrl+scroll -> Zoom
-                // Trackpad 2-finger slide (Point units) -> Pan (arrastrar modelo)
+                // Trackpad 2-finger slide (Point units) -> Orbit (rotar modelo)
                 if has_line_wheel || modifiers.command || modifiers.ctrl {
                     let factor = (-scroll_delta.y * 0.0025).exp() as f64;
                     self.state.camera.zoom(factor);
                 } else {
-                    self.state
-                        .camera
-                        .pan(scroll_delta.x as f64, scroll_delta.y as f64);
+                    self.state.camera.orbit(
+                        -scroll_delta.x as f64 * 0.0075,
+                        -scroll_delta.y as f64 * 0.0075,
+                    );
                 }
             }
         }
