@@ -17,7 +17,7 @@
 
 ---
 
-## Preview Status (`v0.1.0`)
+## Preview Status (`v0.1.1`)
 
 - **Platforms**: Actively tested on **macOS (Apple Silicon `arm64`, Metal)**. **Windows** and **Linux** are built and verified continuously in GitHub Actions CI (`fmt`, `clippy -D warnings`, `cargo test --workspace`), with native OS keychain backends configured per platform (`macOS Keychain`, `Windows Credential Manager`, `Linux Secret Service`) and Recovery Key fallback when no keyring daemon is available.
 - **ONNX Runtime**: Optional local AI inference (`CEPHA29`, `iMeshSegNet`, `YuNet`, `CLIP`) currently uses `ort 2.0.0-rc.15` (release candidate) and will migrate to `ort 2.0` stable upon release.
@@ -56,7 +56,7 @@
 
 ### 4. Crown Segmentation (`Coronas`) & Chairside Outcome Simulator (`Simulador`)
 - **Native ONNX Segmentation (`iMeshSegNet`)**: Supports 17-class `iMeshSegNet` `.onnx` models locally via ONNX Runtime (`ort`) with adjacency smoothing and a 3D **FDI Correction Brush** (plus a fast geometric fallback for quick demos).
-- **Chairside Outcome Simulator**: Fits an ideal arch curve (**Ovoide**, **Cuadrada**, **Triangular**), computes per-crown alignment plans (derotation + arch alignment + occlusal leveling), and animates **Antes (0%) ↔ Después (100%)** in real time with natural tooth shading.
+- **Chairside Outcome Simulator**: Fits an ideal arch curve (**Ovoide**, **Cuadrada**, **Triangular**), computes per-crown rigid alignment plans (incompressible mesiodistal width + automatic arch expansion + vertical axis uprighting + derotation + occlusal leveling), supports optional **3D anatomical crown+root template matching** (University of Dundee CC-BY atlas via Trimmed ICP) with translucent 3D roots, and animates **Antes (0%) ↔ Después (100%)** in real time with natural tooth shading.
 
 ### 5. 2D Cephalometry (`Cefalometría 2D`)
 - **In-Memory Radiograph Viewer**: Drag & drop PNG/JPG lateral cephalograms with organic trackpad pinch-to-zoom (cursor-anchored), 2-finger pan, and direct landmark dragging (including macOS 3-finger drag).
@@ -92,7 +92,7 @@ crates/
 
 ## Installation (Build from Source)
 
-> **Why build from source in `v0.1.0-preview`?**  
+> **Why build from source in `v0.1.1-preview`?**  
 > Pre-built unsigned binaries trigger **macOS Gatekeeper** and **Windows SmartScreen** warnings until notarized releases are published. Compiling locally with Rust takes ~2–3 minutes on the first run and runs natively with zero Gatekeeper warnings.
 
 ### macOS (Apple Silicon & Intel)

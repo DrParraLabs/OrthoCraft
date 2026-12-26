@@ -2659,7 +2659,7 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs",
  "eframe",
@@ -2680,7 +2680,7 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-ceph"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "ort",
@@ -2688,7 +2688,7 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "orthocraft-ceph",
@@ -2699,7 +2699,7 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "glam",
  "ort",
@@ -2709,11 +2709,11 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-ortho"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "orthocraft-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "egui",
@@ -2724,7 +2724,7 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-vault"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
