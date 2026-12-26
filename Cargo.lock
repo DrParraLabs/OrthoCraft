@@ -2363,6 +2363,7 @@ dependencies = [
  "orthocraft-render",
  "orthocraft-vault",
  "rfd",
+ "serde_json",
  "ureq",
 ]
 

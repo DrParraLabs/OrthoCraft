@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::ceph_ui::CephUiState;
 use crate::photos_ui::PhotosUiState;
@@ -115,6 +117,8 @@ pub struct AppState {
     pub visits_cache: Vec<VisitRecord>,
     pub active_patient_id: Option<i64>,
     pub active_visit_id: Option<i64>,
+    pub last_saved_snapshot_hash: Option<u64>,
+    pub last_autosave_check: Instant,
     pub new_patient_name: String,
     pub new_patient_age: String,
     pub new_patient_notes: String,
@@ -222,6 +226,8 @@ impl AppState {
             visits_cache: Vec::new(),
             active_patient_id: None,
             active_visit_id: None,
+            last_saved_snapshot_hash: None,
+            last_autosave_check: Instant::now(),
             new_patient_name: String::new(),
             new_patient_age: String::new(),
             new_patient_notes: String::new(),
@@ -1199,22 +1205,60 @@ impl AppState {
         if changed {
             self.ensure_vault_open();
             let snap = self.build_visit_snapshot();
-            if let Some(vid) = self.active_visit_id {
-                if let Some(ref vault) = self.vault {
-                    let _ = vault.save_visit_snapshot(vid, &snap);
-                }
-            } else if let Some(ref vault) = self.vault {
-                // Attach to existing latest visit or create "Inicial" automatically
-                if let Some(latest) = self.visits_cache.first() {
-                    let vid = latest.id;
-                    let _ = vault.save_visit_snapshot(vid, &snap);
-                    self.active_visit_id = Some(vid);
-                } else if let Ok(vid) = vault.create_visit(pid, "Inicial", "2026-12-26", &snap) {
-                    self.active_visit_id = Some(vid);
-                }
-            }
+            self.persist_active_patient_snapshot(pid, &snap);
             self.refresh_patients_list();
             self.status_message = Some("Archivos guardados en la ficha local del paciente.".into());
+            return;
+        }
+
+        // Periodically auto-save cephalometry landmarks/calibration, photo edits, and 3D metrics
+        // whenever they change for an active patient (~every 800 ms, zero disk writes in Quick Analysis).
+        if self.last_autosave_check.elapsed() >= Duration::from_millis(800) {
+            self.last_autosave_check = Instant::now();
+            let snap = self.build_visit_snapshot();
+            if let Ok(json) = serde_json::to_string(&snap) {
+                let mut h = DefaultHasher::new();
+                pid.hash(&mut h);
+                self.active_visit_id.hash(&mut h);
+                json.hash(&mut h);
+                let sig = h.finish();
+                if self.last_saved_snapshot_hash != Some(sig) {
+                    let has_any_data = snap.upper_stl_path.is_some()
+                        || snap.lower_stl_path.is_some()
+                        || snap.ceph_image_path.is_some()
+                        || !snap.ceph_landmarks.is_empty()
+                        || !snap.photos.is_empty();
+                    if has_any_data {
+                        self.ensure_vault_open();
+                        self.persist_active_patient_snapshot(pid, &snap);
+                        self.last_saved_snapshot_hash = Some(sig);
+                    }
+                }
+            }
+        }
+    }
+
+    fn persist_active_patient_snapshot(&mut self, pid: i64, snap: &VisitSnapshot) {
+        if let Some(vid) = self.active_visit_id {
+            if let Some(ref vault) = self.vault {
+                let _ = vault.save_visit_snapshot(vid, snap);
+            }
+        } else if let Some(ref vault) = self.vault {
+            if let Some(latest) = self.visits_cache.first() {
+                let vid = latest.id;
+                let _ = vault.save_visit_snapshot(vid, snap);
+                self.active_visit_id = Some(vid);
+            } else if let Ok(vid) = vault.create_visit(pid, "Inicial", "2026-12-26", snap) {
+                self.active_visit_id = Some(vid);
+                self.refresh_patients_list();
+            }
+        }
+        if let Ok(json) = serde_json::to_string(snap) {
+            let mut h = DefaultHasher::new();
+            pid.hash(&mut h);
+            self.active_visit_id.hash(&mut h);
+            json.hash(&mut h);
+            self.last_saved_snapshot_hash = Some(h.finish());
         }
     }
 
@@ -1306,6 +1350,15 @@ impl AppState {
                 self.photos_ui
                     .load_photo_into_slot(ctx, slot, p, Some(edit.clone()));
             }
+        }
+        if let Some(pid) = self.active_patient_id
+            && let Ok(json) = serde_json::to_string(&self.build_visit_snapshot())
+        {
+            let mut h = DefaultHasher::new();
+            pid.hash(&mut h);
+            self.active_visit_id.hash(&mut h);
+            json.hash(&mut h);
+            self.last_saved_snapshot_hash = Some(h.finish());
         }
         self.status_message = Some("Visita clínica restaurada desde el vault local.".into());
     }
