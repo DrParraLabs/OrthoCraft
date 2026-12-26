@@ -14,6 +14,7 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::VaultError;
 
@@ -32,10 +33,11 @@ pub struct VaultHeader {
     pub key_fingerprint: String,
 }
 
-/// Holds the 256-bit vault Master Key in memory (never stored in plaintext on disk).
+/// Holds the 256-bit vault Master Key in memory (never stored in plaintext on disk,
+/// zeroed automatically on drop via `Zeroizing`).
 #[derive(Clone)]
 pub struct VaultCrypto {
-    master_key: [u8; 32],
+    master_key: Zeroizing<[u8; 32]>,
     fingerprint: String,
 }
 
@@ -52,7 +54,7 @@ impl VaultCrypto {
     pub fn from_raw_key(master_key: [u8; 32]) -> Self {
         let fingerprint = compute_fingerprint(&master_key);
         Self {
-            master_key,
+            master_key: Zeroizing::new(master_key),
             fingerprint,
         }
     }
@@ -79,7 +81,7 @@ impl VaultCrypto {
             }
             return Ok((
                 Self {
-                    master_key: key,
+                    master_key: Zeroizing::new(key),
                     fingerprint: fp,
                 },
                 None,
@@ -101,14 +103,15 @@ impl VaultCrypto {
         std::fs::create_dir_all(vault_root)?;
         let header_path = vault_root.join(HEADER_FILENAME);
 
-        let mut master_key = [0u8; 32];
-        OsRng.fill_bytes(&mut master_key);
+        let mut master_key = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *master_key);
         let recovery_key = generate_recovery_key();
+        let canonical = normalize_recovery_key(&recovery_key);
 
         let mut salt = [0u8; 16];
         OsRng.fill_bytes(&mut salt);
-        let kek = derive_kek(&recovery_key, &salt)?;
-        let wrapped = encrypt_raw(&kek, &master_key, b"orthocraft-master-key-v1")?;
+        let kek = derive_kek(&canonical, &salt)?;
+        let wrapped = encrypt_raw(&kek, &*master_key, b"orthocraft-master-key-v1")?;
 
         let fingerprint = compute_fingerprint(&master_key);
         let header = VaultHeader {
@@ -160,7 +163,7 @@ impl VaultCrypto {
         if raw.len() != 32 {
             return Err(VaultError::DecryptionFailed);
         }
-        let mut master_key = [0u8; 32];
+        let mut master_key = Zeroizing::new([0u8; 32]);
         master_key.copy_from_slice(&raw);
 
         let fingerprint = compute_fingerprint(&master_key);
@@ -259,14 +262,41 @@ fn generate_recovery_key() -> String {
     out
 }
 
-fn normalize_recovery_key(input: &str) -> String {
-    input.trim().to_ascii_uppercase()
+/// Normalizes user-typed Recovery Keys into the canonical `OC-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`
+/// form used by Argon2id KDF derivation:
+/// - strips all whitespace and hyphens
+/// - converts to ASCII uppercase
+/// - accepts keys with or without the leading `"OC"` prefix
+pub fn normalize_recovery_key(input: &str) -> String {
+    let stripped: String = input
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+
+    let payload = if stripped.len() == 26 && stripped.starts_with("OC") {
+        &stripped[2..]
+    } else if stripped.len() == 24 {
+        stripped.as_str()
+    } else {
+        return input.trim().to_ascii_uppercase();
+    };
+
+    let mut canonical = String::with_capacity(32);
+    canonical.push_str("OC");
+    for (i, ch) in payload.chars().enumerate() {
+        if i % 4 == 0 {
+            canonical.push('-');
+        }
+        canonical.push(ch);
+    }
+    canonical
 }
 
-fn derive_kek(recovery_key: &str, salt: &[u8]) -> Result<[u8; 32], VaultError> {
-    let mut out = [0u8; 32];
+fn derive_kek(recovery_key: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, VaultError> {
+    let mut out = Zeroizing::new([0u8; 32]);
     Argon2::default()
-        .hash_password_into(recovery_key.as_bytes(), salt, &mut out)
+        .hash_password_into(recovery_key.as_bytes(), salt, &mut *out)
         .map_err(|_| VaultError::DecryptionFailed)?;
     Ok(out)
 }
@@ -339,4 +369,89 @@ fn load_key_from_keychain() -> Option<[u8; 32]> {
     let mut key = [0u8; 32];
     key.copy_from_slice(&raw);
     Some(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_key_normalization_accepts_flexible_user_typing() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("orthocraft_rk_norm_{unique}"));
+
+        let (created, rk) = VaultCrypto::create_header_only(&dir).unwrap();
+        let no_dashes = rk.replace('-', "");
+        let no_prefix = rk.trim_start_matches("OC-").replace('-', "");
+        let spaced_lower = format!(
+            "  oc  {}  ",
+            no_prefix
+                .as_bytes()
+                .chunks(4)
+                .map(|c| std::str::from_utf8(c).unwrap().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join("  ")
+        );
+
+        for variant in [
+            rk.as_str(),
+            &rk.to_ascii_lowercase(),
+            &no_dashes,
+            &no_dashes.to_ascii_lowercase(),
+            &no_prefix,
+            &no_prefix.to_ascii_lowercase(),
+            &spaced_lower,
+        ] {
+            let unlocked = VaultCrypto::unwrap_header_only(&dir, variant)
+                .unwrap_or_else(|_| panic!("failed to unlock with variant: {variant:?}"));
+            assert_eq!(unlocked.fingerprint(), created.fingerprint());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preexisting_canonical_header_fixture_remains_compatible() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("orthocraft_rk_fixture_{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Fixture created with the exact original v1 format (canonical hyphenated key, fixed salt & master key)
+        let canonical_key = "OC-ABCD-EFGH-JKMN-PQRS-TVWX-2345";
+        let master_key = [0x5Au8; 32];
+        let salt = [0x11u8; 16];
+        let mut legacy_kek = [0u8; 32];
+        Argon2::default()
+            .hash_password_into(canonical_key.as_bytes(), &salt, &mut legacy_kek)
+            .unwrap();
+        let wrapped = encrypt_raw(&legacy_kek, &master_key, b"orthocraft-master-key-v1").unwrap();
+        let expected_fp = compute_fingerprint(&master_key);
+
+        let fixture_json = serde_json::json!({
+            "version": 1,
+            "kdf_salt_b64": B64.encode(salt),
+            "wrapped_master_key_b64": B64.encode(wrapped),
+            "key_fingerprint": expected_fp
+        });
+        std::fs::write(
+            dir.join(HEADER_FILENAME),
+            serde_json::to_vec_pretty(&fixture_json).unwrap(),
+        )
+        .unwrap();
+
+        // Must unlock with original canonical key AND with relaxed user input
+        let u1 = VaultCrypto::unwrap_header_only(&dir, canonical_key).unwrap();
+        assert_eq!(u1.fingerprint(), expected_fp);
+
+        let u2 = VaultCrypto::unwrap_header_only(&dir, "abcd efgh jkmnpqrs tvwx2345").unwrap();
+        assert_eq!(u2.fingerprint(), expected_fp);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
