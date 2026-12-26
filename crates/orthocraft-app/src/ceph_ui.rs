@@ -230,6 +230,15 @@ impl CephUiState {
                 return;
             }
         };
+        self.load_image_from_bytes(ctx, &path.display().to_string(), raw_bytes);
+    }
+
+    pub fn load_image_from_bytes(
+        &mut self,
+        ctx: &egui::Context,
+        path_str: &str,
+        raw_bytes: Vec<u8>,
+    ) {
         match image::load_from_memory(&raw_bytes) {
             Ok(dyn_img) => {
                 let rgba = dyn_img.to_rgba8();
@@ -239,8 +248,8 @@ impl CephUiState {
                 self.texture = Some(tex);
                 self.image_bytes = Some(raw_bytes);
                 self.image_size = size;
-                self.image_path = Some(path.display().to_string());
-                self.image_name = path
+                self.image_path = Some(path_str.to_string());
+                self.image_name = Path::new(path_str)
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(str::to_string);

@@ -308,6 +308,7 @@ impl AppState {
                         || self.arch(msg.kind).is_some_and(|a| a.using_vertex_colors);
 
                     let active_pid = self.active_patient_id;
+                    let crypto = self.vault.as_ref().and_then(|v| v.crypto()).cloned();
                     if let Some(wgpu_state) = self.wgpu_state.clone()
                         && let Some(arch) = self.arch_mut(msg.kind)
                     {
@@ -328,6 +329,7 @@ impl AppState {
                             };
                             let _ = save_arch_segmentation_cache(
                                 &Self::vault_root_dir(),
+                                crypto.as_ref(),
                                 pid,
                                 arch_key,
                                 &seg.triangle_labels,
@@ -396,6 +398,7 @@ impl AppState {
             return;
         };
         let active_pid = self.active_patient_id;
+        let crypto = self.vault.as_ref().and_then(|v| v.crypto()).cloned();
         let Some(arch) = self.arch_mut(kind) else {
             return;
         };
@@ -410,6 +413,7 @@ impl AppState {
             };
             let _ = save_arch_segmentation_cache(
                 &Self::vault_root_dir(),
+                crypto.as_ref(),
                 pid,
                 arch_key,
                 &seg.triangle_labels,

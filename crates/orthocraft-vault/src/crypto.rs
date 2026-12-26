@@ -1,0 +1,342 @@
+//! Zero-Knowledge authenticated encryption for `orthocraft-vault`:
+//! - `XChaCha20-Poly1305` (256-bit key, 192-bit random nonce, AEAD tag) for all blobs & records
+//! - `Argon2id` key derivation for wrapping the Master Key with a human-readable Recovery Key
+//! - `macOS Keychain` (`keyring` crate) for transparent local device unlock
+
+use std::path::Path;
+
+use argon2::Argon2;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::VaultError;
+
+const ENC_MAGIC: &[u8; 8] = b"OCENC001";
+const ENC_TEXT_PREFIX: &str = "OCENC1:";
+const KEYCHAIN_SERVICE: &str = "org.orthocraft.vault";
+const KEYCHAIN_ACCOUNT: &str = "master-key-v1";
+const HEADER_FILENAME: &str = "vault.header.json";
+const RECOVERY_ALPHABET: &[u8; 32] = b"ABCDEFGHJKMNPQRSTVWXYZ2345678901";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VaultHeader {
+    pub version: u32,
+    pub kdf_salt_b64: String,
+    pub wrapped_master_key_b64: String,
+    pub key_fingerprint: String,
+}
+
+/// Holds the 256-bit vault Master Key in memory (never stored in plaintext on disk).
+#[derive(Clone)]
+pub struct VaultCrypto {
+    master_key: [u8; 32],
+    fingerprint: String,
+}
+
+impl std::fmt::Debug for VaultCrypto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultCrypto")
+            .field("fingerprint", &self.fingerprint)
+            .finish()
+    }
+}
+
+impl VaultCrypto {
+    /// Constructs a `VaultCrypto` directly from a 32-byte key (for tests & recovery).
+    pub fn from_raw_key(master_key: [u8; 32]) -> Self {
+        let fingerprint = compute_fingerprint(&master_key);
+        Self {
+            master_key,
+            fingerprint,
+        }
+    }
+
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// Initializes a new encrypted vault or unlocks an existing one via the OS Keychain.
+    ///
+    /// Returns `(crypto, Some(recovery_key))` ONLY on initial creation so the UI can display
+    /// the Recovery Key once to the clinician. On subsequent opens, returns `(crypto, None)`.
+    pub fn init_or_unlock(vault_root: &Path) -> Result<(Self, Option<String>), VaultError> {
+        std::fs::create_dir_all(vault_root)?;
+        let header_path = vault_root.join(HEADER_FILENAME);
+
+        if header_path.exists() {
+            let header_json = std::fs::read_to_string(&header_path)?;
+            let header: VaultHeader = serde_json::from_str(&header_json)?;
+            let key = load_key_from_keychain().ok_or(VaultError::RecoveryKeyRequired)?;
+            let fp = compute_fingerprint(&key);
+            if fp != header.key_fingerprint {
+                return Err(VaultError::RecoveryKeyRequired);
+            }
+            return Ok((
+                Self {
+                    master_key: key,
+                    fingerprint: fp,
+                },
+                None,
+            ));
+        }
+
+        // First-time initialization: generate 256-bit Master Key + 128-bit Recovery Key
+        let (crypto, recovery_key) = Self::create_header_only(vault_root)?;
+
+        // Store Master Key in OS Keychain (macOS Keychain / Credential Manager)
+        let _ = store_key_in_keychain(&crypto.master_key);
+
+        Ok((crypto, Some(recovery_key)))
+    }
+
+    /// Creates a new `vault.header.json` and returns `(VaultCrypto, recovery_key)` without
+    /// touching the OS Keychain (useful for headless workflows and isolated unit tests).
+    pub fn create_header_only(vault_root: &Path) -> Result<(Self, String), VaultError> {
+        std::fs::create_dir_all(vault_root)?;
+        let header_path = vault_root.join(HEADER_FILENAME);
+
+        let mut master_key = [0u8; 32];
+        OsRng.fill_bytes(&mut master_key);
+        let recovery_key = generate_recovery_key();
+
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        let kek = derive_kek(&recovery_key, &salt)?;
+        let wrapped = encrypt_raw(&kek, &master_key, b"orthocraft-master-key-v1")?;
+
+        let fingerprint = compute_fingerprint(&master_key);
+        let header = VaultHeader {
+            version: 1,
+            kdf_salt_b64: B64.encode(salt),
+            wrapped_master_key_b64: B64.encode(wrapped),
+            key_fingerprint: fingerprint.clone(),
+        };
+
+        let header_bytes = serde_json::to_vec_pretty(&header)?;
+        write_atomic(&header_path, &header_bytes)?;
+
+        Ok((
+            Self {
+                master_key,
+                fingerprint,
+            },
+            recovery_key,
+        ))
+    }
+
+    /// Unlocks an existing vault using the clinician's Recovery Key (e.g., on a second Mac)
+    /// and caches the unwrapped Master Key in the local OS Keychain.
+    pub fn unlock_with_recovery_key(
+        vault_root: &Path,
+        recovery_key: &str,
+    ) -> Result<Self, VaultError> {
+        let crypto = Self::unwrap_header_only(vault_root, recovery_key)?;
+        let _ = store_key_in_keychain(&crypto.master_key);
+        Ok(crypto)
+    }
+
+    /// Unwraps `vault.header.json` using a Recovery Key without modifying the OS Keychain.
+    pub fn unwrap_header_only(vault_root: &Path, recovery_key: &str) -> Result<Self, VaultError> {
+        let header_path = vault_root.join(HEADER_FILENAME);
+        let header_json = std::fs::read_to_string(&header_path)?;
+        let header: VaultHeader = serde_json::from_str(&header_json)?;
+
+        let salt = B64
+            .decode(header.kdf_salt_b64.trim())
+            .map_err(|_| VaultError::DecryptionFailed)?;
+        let wrapped = B64
+            .decode(header.wrapped_master_key_b64.trim())
+            .map_err(|_| VaultError::DecryptionFailed)?;
+
+        let normalized = normalize_recovery_key(recovery_key);
+        let kek = derive_kek(&normalized, &salt)?;
+        let raw = decrypt_raw(&kek, &wrapped, b"orthocraft-master-key-v1")?;
+        if raw.len() != 32 {
+            return Err(VaultError::DecryptionFailed);
+        }
+        let mut master_key = [0u8; 32];
+        master_key.copy_from_slice(&raw);
+
+        let fingerprint = compute_fingerprint(&master_key);
+        if fingerprint != header.key_fingerprint {
+            return Err(VaultError::DecryptionFailed);
+        }
+
+        Ok(Self {
+            master_key,
+            fingerprint,
+        })
+    }
+
+    /// Encrypts binary bytes with XChaCha20-Poly1305 (`OCENC001` + 24B nonce + ciphertext + 16B tag).
+    pub fn encrypt_bytes(&self, plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, VaultError> {
+        encrypt_raw(&self.master_key, plaintext, aad)
+    }
+
+    /// Decrypts `OCENC001` bytes with XChaCha20-Poly1305. Fails on any tampering or wrong key.
+    pub fn decrypt_bytes(&self, data: &[u8], aad: &[u8]) -> Result<Vec<u8>, VaultError> {
+        decrypt_raw(&self.master_key, data, aad)
+    }
+
+    /// Encrypts a UTF-8 string into an `"OCENC1:<base64>"` token for SQLite storage.
+    pub fn encrypt_string(&self, plaintext: &str, aad: &[u8]) -> Result<String, VaultError> {
+        let enc = self.encrypt_bytes(plaintext.as_bytes(), aad)?;
+        Ok(format!("{ENC_TEXT_PREFIX}{}", B64.encode(enc)))
+    }
+
+    /// Decrypts an `"OCENC1:<base64>"` string, or returns legacy plaintext unchanged for
+    /// seamless backward-compatible migration of pre-encryption vaults.
+    pub fn decrypt_string_compat(&self, stored: &str, aad: &[u8]) -> Result<String, VaultError> {
+        let Some(b64) = stored.strip_prefix(ENC_TEXT_PREFIX) else {
+            return Ok(stored.to_string());
+        };
+        let raw = B64.decode(b64).map_err(|_| VaultError::DecryptionFailed)?;
+        let plain = self.decrypt_bytes(&raw, aad)?;
+        String::from_utf8(plain).map_err(|_| VaultError::DecryptionFailed)
+    }
+
+    /// Encrypts `plaintext` and writes atomically to `dest` (`tmp` → `rename`).
+    pub fn write_encrypted_file(
+        &self,
+        dest: &Path,
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<(), VaultError> {
+        let enc = self.encrypt_bytes(plaintext, aad)?;
+        write_atomic(dest, &enc)
+    }
+
+    /// Reads a file into RAM, decrypting transparently if it starts with `OCENC001`
+    /// (or returning raw bytes for legacy unencrypted files).
+    pub fn read_file_compat(&self, path: &Path, aad: &[u8]) -> Result<Vec<u8>, VaultError> {
+        let data = std::fs::read(path)?;
+        if is_encrypted_bytes(&data) {
+            self.decrypt_bytes(&data, aad)
+        } else {
+            Ok(data)
+        }
+    }
+}
+
+pub fn is_encrypted_bytes(data: &[u8]) -> bool {
+    data.len() >= 8 + 24 + 16 && &data[0..8] == ENC_MAGIC
+}
+
+pub fn sha256_hex_prefix(data: &[u8], hex_chars: usize) -> String {
+    let digest = Sha256::digest(data);
+    let mut s = String::with_capacity(hex_chars);
+    for b in digest {
+        if s.len() >= hex_chars {
+            break;
+        }
+        s.push_str(&format!("{b:02x}"));
+    }
+    s.truncate(hex_chars);
+    s
+}
+
+fn compute_fingerprint(key: &[u8; 32]) -> String {
+    sha256_hex_prefix(key, 12)
+}
+
+fn generate_recovery_key() -> String {
+    // 24 characters from 32-symbol alphabet = 120 bits of entropy, formatted as OC-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX
+    let mut raw = [0u8; 24];
+    OsRng.fill_bytes(&mut raw);
+    let mut out = String::from("OC");
+    for (i, b) in raw.iter().enumerate() {
+        if i % 4 == 0 {
+            out.push('-');
+        }
+        out.push(RECOVERY_ALPHABET[(b & 31) as usize] as char);
+    }
+    out
+}
+
+fn normalize_recovery_key(input: &str) -> String {
+    input.trim().to_ascii_uppercase()
+}
+
+fn derive_kek(recovery_key: &str, salt: &[u8]) -> Result<[u8; 32], VaultError> {
+    let mut out = [0u8; 32];
+    Argon2::default()
+        .hash_password_into(recovery_key.as_bytes(), salt, &mut out)
+        .map_err(|_| VaultError::DecryptionFailed)?;
+    Ok(out)
+}
+
+fn encrypt_raw(key: &[u8; 32], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>, VaultError> {
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let mut nonce_bytes = [0u8; 24];
+    OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = XNonce::from_slice(&nonce_bytes);
+
+    let ct = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
+        .map_err(|_| VaultError::EncryptionFailed)?;
+
+    let mut out = Vec::with_capacity(8 + 24 + ct.len());
+    out.extend_from_slice(ENC_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+fn decrypt_raw(key: &[u8; 32], data: &[u8], aad: &[u8]) -> Result<Vec<u8>, VaultError> {
+    if !is_encrypted_bytes(data) {
+        return Err(VaultError::DecryptionFailed);
+    }
+    let cipher = XChaCha20Poly1305::new(key.into());
+    let nonce = XNonce::from_slice(&data[8..32]);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: &data[32..],
+                aad,
+            },
+        )
+        .map_err(|_| VaultError::DecryptionFailed)
+}
+
+fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), VaultError> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+fn store_key_in_keychain(key: &[u8; 32]) -> Result<(), String> {
+    let entry =
+        keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).map_err(|e| e.to_string())?;
+    entry
+        .set_password(&B64.encode(key))
+        .map_err(|e| e.to_string())
+}
+
+fn load_key_from_keychain() -> Option<[u8; 32]> {
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).ok()?;
+    let b64 = entry.get_password().ok()?;
+    let raw = B64.decode(b64.trim()).ok()?;
+    if raw.len() != 32 {
+        return None;
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&raw);
+    Some(key)
+}

@@ -6,7 +6,12 @@ use std::time::{Duration, Instant};
 
 use orthocraft_ceph::{CephCalibration, landmark_from_code};
 use orthocraft_core::ArchKind;
-use orthocraft_vault::{PatientVault, VisitSnapshot, delete_patient_media, store_patient_media};
+use orthocraft_vault::{
+    PatientVault, VaultCrypto, VaultError, VisitSnapshot, delete_patient_media,
+    read_patient_media_bytes, store_patient_media, store_patient_media_bytes_encrypted,
+};
+
+use crate::photos_ui::read_image_bytes_supporting_heic;
 
 use super::AppState;
 
@@ -21,14 +26,55 @@ impl AppState {
         if self.vault.is_some() {
             return;
         }
-        let db_path = Self::vault_root_dir().join("vault.db");
-        match PatientVault::open_file(&db_path) {
-            Ok(v) => {
-                self.vault = Some(v);
-                self.refresh_patients_list();
+        let root = Self::vault_root_dir();
+        let db_path = root.join("vault.db");
+        match VaultCrypto::init_or_unlock(&root) {
+            Ok((crypto, recovery_key_opt)) => {
+                match PatientVault::open_encrypted_file(&db_path, crypto) {
+                    Ok(v) => {
+                        self.vault = Some(v);
+                        self.vault_needs_recovery_key = false;
+                        if let Some(rk) = recovery_key_opt {
+                            self.vault_recovery_key_created = Some(rk);
+                        }
+                        self.refresh_patients_list();
+                    }
+                    Err(e) => {
+                        self.status_message = Some(format!("No se pudo abrir vault cifrado: {e}"));
+                    }
+                }
+            }
+            Err(VaultError::RecoveryKeyRequired) => {
+                self.vault_needs_recovery_key = true;
+                self.status_message = Some(
+                    "Ingresa tu Clave de Recuperación para desbloquear el vault cifrado.".into(),
+                );
             }
             Err(e) => {
-                self.status_message = Some(format!("No se pudo abrir vault local: {e}"));
+                self.status_message = Some(format!("Error inicializando cifrado del vault: {e}"));
+            }
+        }
+    }
+
+    pub fn unlock_vault_with_recovery_key(&mut self) {
+        let root = Self::vault_root_dir();
+        let db_path = root.join("vault.db");
+        match VaultCrypto::unlock_with_recovery_key(&root, &self.vault_recovery_input) {
+            Ok(crypto) => match PatientVault::open_encrypted_file(&db_path, crypto) {
+                Ok(v) => {
+                    self.vault = Some(v);
+                    self.vault_needs_recovery_key = false;
+                    self.vault_recovery_input.clear();
+                    self.refresh_patients_list();
+                    self.status_message = Some("Vault cifrado desbloqueado correctamente.".into());
+                }
+                Err(e) => {
+                    self.status_message = Some(format!("Error abriendo vault: {e}"));
+                }
+            },
+            Err(_) => {
+                self.status_message =
+                    Some("Clave de Recuperación incorrecta. Verifica los caracteres.".into());
             }
         }
     }
@@ -56,46 +102,76 @@ impl AppState {
         };
         let root = Self::vault_root_dir();
         let patient_dir = root.join("patients").join(format!("patient_{pid}"));
+        let crypto = self.vault.as_ref().and_then(|v| v.crypto()).cloned();
         let mut changed = false;
 
-        // 1. Archive Upper & Lower STLs
+        // 1. Archive Upper & Lower STLs (encrypted when vault crypto is active)
         for arch_opt in [&mut self.upper, &mut self.lower] {
             if let Some(arch) = arch_opt.as_mut()
                 && let Some(ref p_str) = arch.source_path
             {
                 let src = Path::new(p_str);
-                if src.exists()
-                    && !src.starts_with(&patient_dir)
-                    && let Ok(dest) = store_patient_media(&root, pid, "stl", src)
-                {
-                    arch.source_path = Some(dest.display().to_string());
+                let needs_encrypt =
+                    crypto.is_some() && src.extension().and_then(|e| e.to_str()) != Some("enc");
+                if src.exists() && (!src.starts_with(&patient_dir) || needs_encrypt) {
+                    if let Some(ref c) = crypto {
+                        if let Ok(bytes) = std::fs::read(src)
+                            && let Ok(dest) =
+                                store_patient_media_bytes_encrypted(&root, c, pid, "stl", &bytes)
+                        {
+                            arch.source_path = Some(dest.display().to_string());
+                            changed = true;
+                        }
+                    } else if let Ok(dest) = store_patient_media(&root, pid, "stl", src) {
+                        arch.source_path = Some(dest.display().to_string());
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // 2. Archive 2D Cephalometry radiograph (HEIC decoded before encrypting -> zero /tmp on restore!)
+        if let Some(ref p_str) = self.ceph_ui.image_path {
+            let src = Path::new(p_str);
+            let needs_encrypt =
+                crypto.is_some() && src.extension().and_then(|e| e.to_str()) != Some("enc");
+            if src.exists() && (!src.starts_with(&patient_dir) || needs_encrypt) {
+                if let Some(ref c) = crypto {
+                    if let Ok(bytes) = read_image_bytes_supporting_heic(src)
+                        && let Ok(dest) =
+                            store_patient_media_bytes_encrypted(&root, c, pid, "ceph", &bytes)
+                    {
+                        self.ceph_ui.image_path = Some(dest.display().to_string());
+                        changed = true;
+                    }
+                } else if let Ok(dest) = store_patient_media(&root, pid, "ceph", src) {
+                    self.ceph_ui.image_path = Some(dest.display().to_string());
                     changed = true;
                 }
             }
         }
 
-        // 2. Archive 2D Cephalometry radiograph
-        if let Some(ref p_str) = self.ceph_ui.image_path {
-            let src = Path::new(p_str);
-            if src.exists()
-                && !src.starts_with(&patient_dir)
-                && let Ok(dest) = store_patient_media(&root, pid, "ceph", src)
-            {
-                self.ceph_ui.image_path = Some(dest.display().to_string());
-                changed = true;
-            }
-        }
-
-        // 3. Archive Clinical Photos
+        // 3. Archive Clinical Photos (encrypted XChaCha20-Poly1305 blobs)
         for photo in self.photos_ui.photos.values_mut() {
             let src = Path::new(&photo.edit.path);
+            let needs_encrypt =
+                crypto.is_some() && src.extension().and_then(|e| e.to_str()) != Some("enc");
             if !photo.edit.path.is_empty()
                 && src.exists()
-                && !src.starts_with(&patient_dir)
-                && let Ok(dest) = store_patient_media(&root, pid, "photos", src)
+                && (!src.starts_with(&patient_dir) || needs_encrypt)
             {
-                photo.edit.path = dest.display().to_string();
-                changed = true;
+                if let Some(ref c) = crypto {
+                    if let Ok(bytes) = read_image_bytes_supporting_heic(src)
+                        && let Ok(dest) =
+                            store_patient_media_bytes_encrypted(&root, c, pid, "photos", &bytes)
+                    {
+                        photo.edit.path = dest.display().to_string();
+                        changed = true;
+                    }
+                } else if let Ok(dest) = store_patient_media(&root, pid, "photos", src) {
+                    photo.edit.path = dest.display().to_string();
+                    changed = true;
+                }
             }
         }
 
@@ -235,10 +311,21 @@ impl AppState {
         self.bolton.upper_overall_12_mm = snap.bolton_u12;
         self.bolton.lower_overall_12_mm = snap.bolton_l12;
 
+        let crypto = self.vault.as_ref().and_then(|v| v.crypto()).cloned();
         if let Some(ref p) = snap.ceph_image_path
             && Path::new(p).exists()
+            && let Ok(bytes) = read_patient_media_bytes(
+                Path::new(p),
+                crypto.as_ref(),
+                self.active_patient_id,
+                "ceph",
+            )
         {
-            self.ceph_ui.load_image_from_path(ctx, Path::new(p));
+            if Path::new(p).extension().and_then(|e| e.to_str()) == Some("enc") {
+                self.ceph_ui.load_image_from_bytes(ctx, p, bytes);
+            } else {
+                self.ceph_ui.load_image_from_path(ctx, Path::new(p));
+            }
         }
         self.ceph_ui.calibration = snap.ceph_pixels_per_mm.map(|px| CephCalibration {
             pixels_per_mm: px,
@@ -255,8 +342,25 @@ impl AppState {
         for (slot, edit) in snap.photos {
             let p = Path::new(&edit.path);
             if p.exists() {
-                self.photos_ui
-                    .load_photo_into_slot(ctx, slot, p, Some(edit.clone()));
+                if p.extension().and_then(|e| e.to_str()) == Some("enc") {
+                    if let Ok(bytes) = read_patient_media_bytes(
+                        p,
+                        crypto.as_ref(),
+                        self.active_patient_id,
+                        "photos",
+                    ) {
+                        self.photos_ui.load_photo_from_bytes_into_slot(
+                            ctx,
+                            slot,
+                            &edit.path,
+                            &bytes,
+                            Some(edit.clone()),
+                        );
+                    }
+                } else {
+                    self.photos_ui
+                        .load_photo_into_slot(ctx, slot, p, Some(edit.clone()));
+                }
             }
         }
         self.loaded_visit_id = self.active_visit_id;

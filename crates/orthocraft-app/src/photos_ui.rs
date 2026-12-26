@@ -363,9 +363,31 @@ impl PhotosUiState {
         path: &Path,
         edit_override: Option<PhotoEditRecord>,
     ) {
-        let loaded_img = read_image_bytes_supporting_heic(path)
-            .and_then(|bytes| image::load_from_memory(&bytes).map_err(|e| e.to_string()));
-        match loaded_img {
+        match read_image_bytes_supporting_heic(path) {
+            Ok(bytes) => {
+                self.load_photo_from_bytes_into_slot(
+                    ctx,
+                    slot,
+                    &path.display().to_string(),
+                    &bytes,
+                    edit_override,
+                );
+            }
+            Err(err) => {
+                self.status = Some(format!("Error cargando foto: {err}"));
+            }
+        }
+    }
+
+    pub fn load_photo_from_bytes_into_slot(
+        &mut self,
+        ctx: &egui::Context,
+        slot: PhotoSlot,
+        path_str: &str,
+        bytes: &[u8],
+        edit_override: Option<PhotoEditRecord>,
+    ) {
+        match image::load_from_memory(bytes) {
             Ok(img) => {
                 // Keep in-memory working copy capped at 1600px max side for snappy live editing
                 let working = if img.width().max(img.height()) > 1600 {
@@ -374,7 +396,7 @@ impl PhotosUiState {
                     img
                 };
                 let mut edit = edit_override.unwrap_or_default();
-                edit.path = path.display().to_string();
+                edit.path = path_str.to_string();
                 let rendered = apply_photo_edits(&working, &edit);
                 let size = [rendered.width() as usize, rendered.height() as usize];
                 let color_img = ColorImage::from_rgba_unmultiplied(size, rendered.as_raw());

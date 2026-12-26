@@ -12,14 +12,17 @@ use egui_wgpu::RenderState;
 use glam::{DMat4, DVec3};
 use orthocraft_core::{
     Aabb, AlignmentSimulation, ArchAnalysisOverlay, ArchForm, ArchKind, IcpResult, LABEL_GINGIVA,
-    MeshBvh, MeshSegmentation, Ray, RaycastHit, TriangleMesh, demo, load_stl_from_path,
+    MeshBvh, MeshSegmentation, Ray, RaycastHit, TriangleMesh, demo, load_stl_from_bytes,
 };
 use orthocraft_ortho::{ArchDiscrepancyInput, BoltonInput, PointMeasurement, TransverseWidths};
 use orthocraft_render::{
     ArchRenderState, CameraPreset, MeshGpuHandle, OrbitCamera, UpAxis,
     renderer::{remove_mesh, upload_mesh, upload_mesh_with_colors},
 };
-use orthocraft_vault::{PatientRecord, PatientVault, VisitRecord, load_arch_segmentation_cache};
+use orthocraft_vault::{
+    PatientRecord, PatientVault, VisitRecord, load_arch_segmentation_cache,
+    read_patient_media_bytes,
+};
 
 /// Engine that produced the current crown segmentation on an arch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,8 +116,11 @@ pub struct AppState {
     pub photos_ui: PhotosUiState,
     pub undo_3d_stack: Vec<UndoAction3D>,
 
-    // Local opt-in SQLite Patient Vault
+    // Local opt-in SQLite Patient Vault (encrypted with XChaCha20-Poly1305 + macOS Keychain)
     pub vault: Option<PatientVault>,
+    pub vault_recovery_key_created: Option<String>,
+    pub vault_needs_recovery_key: bool,
+    pub vault_recovery_input: String,
     pub show_patients_window: bool,
     pub patients_cache: Vec<PatientRecord>,
     pub visits_cache: Vec<VisitRecord>,
@@ -225,6 +231,9 @@ impl AppState {
             photos_ui: PhotosUiState::default(),
             undo_3d_stack: Vec::new(),
             vault: None,
+            vault_recovery_key_created: None,
+            vault_needs_recovery_key: false,
+            vault_recovery_input: String::new(),
             show_patients_window: false,
             patients_cache: Vec::new(),
             visits_cache: Vec::new(),
@@ -294,7 +303,20 @@ impl AppState {
     }
 
     pub fn load_arch_from_path(&mut self, kind: ArchKind, path: &Path) {
-        match load_stl_from_path(path) {
+        let crypto = self.vault.as_ref().and_then(|v| v.crypto());
+        let raw_bytes = match read_patient_media_bytes(path, crypto, self.active_patient_id, "stl")
+        {
+            Ok(b) => b,
+            Err(err) => {
+                self.status_message = Some(format!("Error leyendo STL: {err}"));
+                return;
+            }
+        };
+        let mesh_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("model.stl");
+        match load_stl_from_bytes(mesh_name, &raw_bytes) {
             Ok(mesh) => {
                 self.set_arch_mesh(kind, mesh);
                 if let Some(arch) = self.arch_mut(kind) {
@@ -308,9 +330,15 @@ impl AppState {
                     ArchKind::Upper => "upper",
                     ArchKind::Lower => "lower",
                 };
+                let crypto = self.vault.as_ref().and_then(|v| v.crypto());
                 if let Some(pid) = self.active_patient_id
-                    && let Some(cached_labels) =
-                        load_arch_segmentation_cache(&Self::vault_root_dir(), pid, arch_key, tris)
+                    && let Some(cached_labels) = load_arch_segmentation_cache(
+                        &Self::vault_root_dir(),
+                        crypto,
+                        pid,
+                        arch_key,
+                        tris,
+                    )
                 {
                     let (seg, overlay) = {
                         let Some(arch) = self.arch(kind) else { return };

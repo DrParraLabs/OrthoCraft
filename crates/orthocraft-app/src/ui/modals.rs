@@ -19,13 +19,78 @@ impl OrthoCraftApp {
             .default_size(Vec2::new(740.0, 450.0))
             .min_size(Vec2::new(680.0, 380.0))
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Base de datos 100% local en tu Mac (nunca sube datos a la nube). Al trabajar con un paciente activo, sus archivos y avances se guardan automáticamente en disco; sin paciente seleccionado (Análisis Rápido), todo queda en memoria.",
-                    )
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-                );
+                ui.horizontal(|ui| {
+                    if let Some(ref vault) = self.state.vault
+                        && let Some(c) = vault.crypto()
+                    {
+                        ui.label(
+                            RichText::new(format!(
+                                "Cifrado local activo (XChaCha20-Poly1305 · Keychain · ID {})",
+                                c.fingerprint()
+                            ))
+                            .size(11.0)
+                            .color(ACCENT_EMERALD),
+                        );
+                    } else if self.state.vault_needs_recovery_key {
+                        ui.label(
+                            RichText::new("Vault cifrado bloqueado — ingresa tu Clave de Recuperación")
+                                .size(11.0)
+                                .color(ACCENT_AMBER),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Base de datos 100% local (nunca sube datos a la nube). Sin paciente seleccionado (Análisis Rápido), todo queda en memoria.",
+                            )
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                });
+
+                if let Some(rk) = self.state.vault_recovery_key_created.clone() {
+                    ui.add_space(4.0);
+                    card_frame(ui, |ui| {
+                        ui.label(
+                            RichText::new("Guarda tu Clave de Recuperación (se muestra una sola vez):")
+                                .strong()
+                                .size(11.5)
+                                .color(ACCENT_AMBER),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(&rk).monospace().strong().size(12.5).color(Color32::WHITE));
+                            if ui.small_button("Copiar").clicked() {
+                                ui.ctx().copy_text(rk.clone());
+                                self.state.status_message = Some("Clave de Recuperación copiada al portapapeles.".into());
+                            }
+                            if ui.small_button("Ya la guardé").clicked() {
+                                self.state.vault_recovery_key_created = None;
+                            }
+                        });
+                        ui.label(
+                            RichText::new("En este Mac se desbloquea automáticamente vía Keychain. Usa esta clave si abres tu vault en otro equipo.")
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                }
+
+                if self.state.vault_needs_recovery_key {
+                    ui.add_space(6.0);
+                    card_frame(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.state.vault_recovery_input)
+                                    .hint_text("OC-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX")
+                                    .desired_width(320.0),
+                            );
+                            if ui.button("Desbloquear Vault").clicked() {
+                                self.state.unlock_vault_with_recovery_key();
+                            }
+                        });
+                    });
+                    return;
+                }
                 ui.separator();
 
                 ui.columns(2, |cols| {

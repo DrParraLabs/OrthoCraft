@@ -6,8 +6,61 @@
 //! Stores patients, clinical visits (Inicial / Control / Final), 3D/2D analysis snapshots,
 //! and non-destructive clinical photography edits (8 standard orthodontic views).
 
+pub mod crypto;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub use crypto::{VaultCrypto, is_encrypted_bytes, sha256_hex_prefix};
+
+/// Stores raw clinical media bytes encrypted with `XChaCha20-Poly1305` inside
+/// `<vault_root>/patients/patient_<id>/<subdir>/<sha256_prefix>.enc`.
+/// Even the original filename is hidden on disk.
+pub fn store_patient_media_bytes_encrypted(
+    vault_root: &Path,
+    crypto: &VaultCrypto,
+    patient_id: i64,
+    subdir: &str,
+    plaintext_bytes: &[u8],
+) -> Result<PathBuf, VaultError> {
+    let dest_dir = vault_root
+        .join("patients")
+        .join(format!("patient_{patient_id}"))
+        .join(subdir);
+    std::fs::create_dir_all(&dest_dir)?;
+    let hash = sha256_hex_prefix(plaintext_bytes, 16);
+    let dest = dest_dir.join(format!("{hash}.enc"));
+    if !dest.exists() {
+        let aad = format!("patient:{patient_id}:{subdir}");
+        crypto.write_encrypted_file(&dest, plaintext_bytes, aad.as_bytes())?;
+    }
+    Ok(dest)
+}
+
+/// Reads a clinical media file into RAM, transparently decrypting `OCENC001` `.enc` blobs
+/// if `crypto` is provided, or returning raw bytes for legacy unencrypted files.
+pub fn read_patient_media_bytes(
+    path: &Path,
+    crypto: Option<&VaultCrypto>,
+    patient_id: Option<i64>,
+    subdir: &str,
+) -> Result<Vec<u8>, VaultError> {
+    let data = std::fs::read(path)?;
+    if is_encrypted_bytes(&data) {
+        let c = crypto.ok_or(VaultError::RecoveryKeyRequired)?;
+        let aad = match patient_id {
+            Some(pid) => format!("patient:{pid}:{subdir}"),
+            None => String::new(),
+        };
+        c.decrypt_bytes(&data, aad.as_bytes())
+    } else {
+        Ok(data)
+    }
+}
 
 /// Copies a clinical media file (STL, lateral cephalogram, or photograph) into the
 /// patient's local vault directory (`<vault_root>/patients/patient_<id>/<subdir>/<filename>`).
@@ -48,10 +101,11 @@ pub fn delete_patient_media(vault_root: &Path, patient_id: i64) {
 
 const SEG_CACHE_MAGIC: &[u8; 8] = b"OCSEG001";
 
-/// Saves per-triangle FDI segmentation labels for a patient's arch so `iMeshSegNet`
-/// does not need to re-run when reopening the patient visit.
+/// Saves per-triangle FDI segmentation labels for a patient's arch (encrypted when `crypto` is active)
+/// so `iMeshSegNet` does not need to re-run when reopening the patient visit.
 pub fn save_arch_segmentation_cache(
     vault_root: &Path,
+    crypto: Option<&VaultCrypto>,
     patient_id: i64,
     arch_key: &str,
     triangle_labels: &[u8],
@@ -66,13 +120,19 @@ pub fn save_arch_segmentation_cache(
     buf.extend_from_slice(SEG_CACHE_MAGIC);
     buf.extend_from_slice(&(triangle_labels.len() as u64).to_le_bytes());
     buf.extend_from_slice(triangle_labels);
-    std::fs::write(&dest, buf)?;
+    if let Some(c) = crypto {
+        let aad = format!("patient:{patient_id}:seg:{arch_key}");
+        c.write_encrypted_file(&dest, &buf, aad.as_bytes())?;
+    } else {
+        std::fs::write(&dest, buf)?;
+    }
     Ok(dest)
 }
 
-/// Loads cached per-triangle FDI segmentation labels if present and matching `expected_triangles`.
+/// Loads cached per-triangle FDI segmentation labels (decrypting transparently if encrypted).
 pub fn load_arch_segmentation_cache(
     vault_root: &Path,
+    crypto: Option<&VaultCrypto>,
     patient_id: i64,
     arch_key: &str,
     expected_triangles: usize,
@@ -82,7 +142,13 @@ pub fn load_arch_segmentation_cache(
         .join(format!("patient_{patient_id}"))
         .join("stl")
         .join(format!("{arch_key}.seg.bin"));
-    let data = std::fs::read(&path).ok()?;
+    let raw = std::fs::read(&path).ok()?;
+    let data = if is_encrypted_bytes(&raw) {
+        let aad = format!("patient:{patient_id}:seg:{arch_key}");
+        crypto?.decrypt_bytes(&raw, aad.as_bytes()).ok()?
+    } else {
+        raw
+    };
     if data.len() < 16 || &data[0..8] != SEG_CACHE_MAGIC {
         return None;
     }
@@ -93,10 +159,6 @@ pub fn load_arch_segmentation_cache(
     Some(data[16..].to_vec())
 }
 
-use rusqlite::{Connection, params};
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-
 #[derive(Debug, Error)]
 pub enum VaultError {
     #[error("Error de base de datos SQLite: {0}")]
@@ -105,6 +167,12 @@ pub enum VaultError {
     Json(#[from] serde_json::Error),
     #[error("Error I/O creando carpeta del vault: {0}")]
     Io(#[from] std::io::Error),
+    #[error("Error cifrando datos del vault")]
+    EncryptionFailed,
+    #[error("Error descifrando datos del vault (clave incorrecta o archivo alterado)")]
+    DecryptionFailed,
+    #[error("Se requiere la Clave de Recuperación para desbloquear este vault cifrado")]
+    RecoveryKeyRequired,
 }
 
 /// Standard 9-view clinical orthodontic photography slots (4 extraoral + 5 intraoral cross).
@@ -233,27 +301,93 @@ pub struct VisitSnapshot {
     pub photos: HashMap<PhotoSlot, PhotoEditRecord>,
 }
 
-/// Local SQLite patient & visit vault.
+/// Local SQLite patient & visit vault (with transparent XChaCha20-Poly1305 encryption at rest).
 pub struct PatientVault {
     conn: Connection,
+    crypto: Option<VaultCrypto>,
 }
 
 impl PatientVault {
     pub fn open_file(path: &Path) -> Result<Self, VaultError> {
+        Self::open_file_with_crypto(path, None)
+    }
+
+    pub fn open_encrypted_file(path: &Path, crypto: VaultCrypto) -> Result<Self, VaultError> {
+        let vault = Self::open_file_with_crypto(path, Some(crypto))?;
+        vault.migrate_plaintext_rows()?;
+        Ok(vault)
+    }
+
+    fn open_file_with_crypto(path: &Path, crypto: Option<VaultCrypto>) -> Result<Self, VaultError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        let vault = Self { conn };
+        let vault = Self { conn, crypto };
         vault.init_schema()?;
         Ok(vault)
     }
 
     pub fn open_in_memory() -> Result<Self, VaultError> {
         let conn = Connection::open_in_memory()?;
-        let vault = Self { conn };
+        let vault = Self { conn, crypto: None };
         vault.init_schema()?;
         Ok(vault)
+    }
+
+    pub fn open_in_memory_encrypted(crypto: VaultCrypto) -> Result<Self, VaultError> {
+        let conn = Connection::open_in_memory()?;
+        let vault = Self {
+            conn,
+            crypto: Some(crypto),
+        };
+        vault.init_schema()?;
+        Ok(vault)
+    }
+
+    pub fn crypto(&self) -> Option<&VaultCrypto> {
+        self.crypto.as_ref()
+    }
+
+    /// Transparently re-encrypts any legacy plaintext rows in `patients` and `visits` once unlocked.
+    fn migrate_plaintext_rows(&self) -> Result<(), VaultError> {
+        let Some(ref crypto) = self.crypto else {
+            return Ok(());
+        };
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, code_or_name, notes FROM patients")?;
+        let patients: Vec<(i64, String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (id, name, notes) in patients {
+            if !name.starts_with("OCENC1:") || (!notes.is_empty() && !notes.starts_with("OCENC1:"))
+            {
+                let enc_name = crypto.encrypt_string(&name, b"patient:name")?;
+                let enc_notes = crypto.encrypt_string(&notes, b"patient:notes")?;
+                self.conn.execute(
+                    "UPDATE patients SET code_or_name = ?1, notes = ?2 WHERE id = ?3",
+                    params![enc_name, enc_notes, id],
+                )?;
+            }
+        }
+
+        let mut vstmt = self.conn.prepare("SELECT id, snapshot_json FROM visits")?;
+        let visits: Vec<(i64, String)> = vstmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(vstmt);
+        for (vid, js) in visits {
+            if !js.starts_with("OCENC1:") {
+                let enc_js = crypto.encrypt_string(&js, b"visit:snapshot")?;
+                self.conn.execute(
+                    "UPDATE visits SET snapshot_json = ?1 WHERE id = ?2",
+                    params![enc_js, vid],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn init_schema(&self) -> Result<(), VaultError> {
@@ -282,13 +416,17 @@ impl PatientVault {
         age_years: Option<u8>,
         notes: &str,
     ) -> Result<i64, VaultError> {
+        let name_val = match self.crypto {
+            Some(ref c) => c.encrypt_string(code_or_name.trim(), b"patient:name")?,
+            None => code_or_name.trim().to_string(),
+        };
+        let notes_val = match self.crypto {
+            Some(ref c) => c.encrypt_string(notes.trim(), b"patient:notes")?,
+            None => notes.trim().to_string(),
+        };
         self.conn.execute(
             "INSERT INTO patients (code_or_name, age_years, notes) VALUES (?1, ?2, ?3)",
-            params![
-                code_or_name.trim(),
-                age_years.map(|a| a as i64),
-                notes.trim()
-            ],
+            params![name_val, age_years.map(|a| a as i64), notes_val],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -297,16 +435,29 @@ impl PatientVault {
         let mut stmt = self
             .conn
             .prepare("SELECT id, code_or_name, age_years, notes FROM patients ORDER BY id DESC")?;
-        let rows = stmt.query_map([], |row| {
-            let age: Option<i64> = row.get(2)?;
-            Ok(PatientRecord {
-                id: row.get(0)?,
-                code_or_name: row.get(1)?,
+        let raw_rows: Vec<(i64, String, Option<i64>, String)> = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (id, raw_name, age, raw_notes) in raw_rows {
+            let code_or_name = match self.crypto {
+                Some(ref c) => c.decrypt_string_compat(&raw_name, b"patient:name")?,
+                None => raw_name,
+            };
+            let notes = match self.crypto {
+                Some(ref c) => c.decrypt_string_compat(&raw_notes, b"patient:notes")?,
+                None => raw_notes,
+            };
+            out.push(PatientRecord {
+                id,
+                code_or_name,
                 age_years: age.and_then(|a| u8::try_from(a).ok()),
-                notes: row.get(3)?,
-            })
-        })?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+                notes,
+            });
+        }
+        Ok(out)
     }
 
     pub fn delete_patient(&self, patient_id: i64) -> Result<(), VaultError> {
@@ -327,9 +478,13 @@ impl PatientVault {
         snapshot: &VisitSnapshot,
     ) -> Result<i64, VaultError> {
         let json = serde_json::to_string(snapshot)?;
+        let stored = match self.crypto {
+            Some(ref c) => c.encrypt_string(&json, b"visit:snapshot")?,
+            None => json,
+        };
         self.conn.execute(
             "INSERT INTO visits (patient_id, label, date_iso, snapshot_json) VALUES (?1, ?2, ?3, ?4)",
-            params![patient_id, label.trim(), date_iso.trim(), json],
+            params![patient_id, label.trim(), date_iso.trim(), stored],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -355,19 +510,27 @@ impl PatientVault {
         snapshot: &VisitSnapshot,
     ) -> Result<(), VaultError> {
         let json = serde_json::to_string(snapshot)?;
+        let stored = match self.crypto {
+            Some(ref c) => c.encrypt_string(&json, b"visit:snapshot")?,
+            None => json,
+        };
         self.conn.execute(
             "UPDATE visits SET snapshot_json = ?1 WHERE id = ?2",
-            params![json, visit_id],
+            params![stored, visit_id],
         )?;
         Ok(())
     }
 
     pub fn load_visit_snapshot(&self, visit_id: i64) -> Result<VisitSnapshot, VaultError> {
-        let json: String = self.conn.query_row(
+        let stored: String = self.conn.query_row(
             "SELECT snapshot_json FROM visits WHERE id = ?1",
             params![visit_id],
             |row| row.get(0),
         )?;
+        let json = match self.crypto {
+            Some(ref c) => c.decrypt_string_compat(&stored, b"visit:snapshot")?,
+            None => stored,
+        };
         Ok(serde_json::from_str(&json)?)
     }
 }
@@ -408,5 +571,99 @@ mod tests {
         assert!((loaded.bolton_u6 - 46.0).abs() < 1e-6);
         assert_eq!(loaded.ceph_landmarks.get("PT"), Some(&[245.0, 260.0]));
         assert!(loaded.photos[&PhotoSlot::IntraoralUpperOcclusal].flip_vertical);
+    }
+
+    #[test]
+    fn encrypted_vault_hides_plaintext_and_roundtrips() {
+        let crypto = VaultCrypto::from_raw_key([0x42; 32]);
+        let vault = PatientVault::open_in_memory_encrypted(crypto).unwrap();
+        let pid = vault
+            .create_patient("Paciente Secreto", Some(19), "Apiñamiento severo")
+            .unwrap();
+
+        // Raw SQLite cell MUST be ciphertext, never plaintext
+        let raw_name: String = vault
+            .conn
+            .query_row(
+                "SELECT code_or_name FROM patients WHERE id = ?1",
+                params![pid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(raw_name.starts_with("OCENC1:"));
+        assert!(!raw_name.contains("Paciente"));
+
+        let list = vault.list_patients().unwrap();
+        assert_eq!(list[0].code_or_name, "Paciente Secreto");
+        assert_eq!(list[0].notes, "Apiñamiento severo");
+
+        let snap = VisitSnapshot {
+            bolton_u6: 46.5,
+            ..Default::default()
+        };
+        let vid = vault
+            .create_visit(pid, "Inicial", "2026-12-26", &snap)
+            .unwrap();
+        let raw_snap: String = vault
+            .conn
+            .query_row(
+                "SELECT snapshot_json FROM visits WHERE id = ?1",
+                params![vid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(raw_snap.starts_with("OCENC1:"));
+        assert!(!raw_snap.contains("46.5"));
+
+        let loaded = vault.load_visit_snapshot(vid).unwrap();
+        assert!((loaded.bolton_u6 - 46.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crypto_detects_tampering_and_wrong_aad() {
+        let crypto = VaultCrypto::from_raw_key([0x77; 32]);
+        let mut enc = crypto
+            .encrypt_bytes(b"datos clinicos sensibles", b"patient:1:stl")
+            .unwrap();
+        assert!(is_encrypted_bytes(&enc));
+
+        // Valid decrypt
+        let dec = crypto.decrypt_bytes(&enc, b"patient:1:stl").unwrap();
+        assert_eq!(dec, b"datos clinicos sensibles");
+
+        // Wrong AAD must fail
+        assert!(crypto.decrypt_bytes(&enc, b"patient:2:stl").is_err());
+
+        // Single bit-flip tampering must fail
+        let last = enc.len() - 1;
+        enc[last] ^= 0x01;
+        assert!(crypto.decrypt_bytes(&enc, b"patient:1:stl").is_err());
+    }
+
+    #[test]
+    fn recovery_key_wraps_and_unwraps_header_roundtrip() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("orthocraft_vault_test_{unique}"));
+
+        let (created, recovery_key) = VaultCrypto::create_header_only(&dir).unwrap();
+        assert!(recovery_key.starts_with("OC-"));
+
+        // Case-insensitive + whitespace-tolerant recovery unwrap
+        let noisy_key = format!("  {}  ", recovery_key.to_lowercase());
+        let restored = VaultCrypto::unwrap_header_only(&dir, &noisy_key).unwrap();
+        assert_eq!(created.fingerprint(), restored.fingerprint());
+
+        // Cross-decrypt between created and restored instances
+        let ct = created.encrypt_bytes(b"stl-mesh-data", b"aad").unwrap();
+        let pt = restored.decrypt_bytes(&ct, b"aad").unwrap();
+        assert_eq!(pt, b"stl-mesh-data");
+
+        // Wrong recovery key must fail
+        assert!(VaultCrypto::unwrap_header_only(&dir, "OC-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

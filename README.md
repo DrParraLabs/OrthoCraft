@@ -59,7 +59,7 @@
 
 ### 6. Clinical Photography (`Fotografías`) & Local Patient Vault (`Pacientes`)
 - **8-View Orthodontic Photo Grid**: 3 extraorals + 5 intraorals with non-destructive mirror flip (H/V), 90° rotation, brightness/contrast, horizon/occlusal alignment grid, and **4×2 Clinical Collage PNG export**.
-- **Local Patient Vault (`orthocraft-vault`)**: When a patient is active, imported STLs, radiographs, clinical photos, segmentation caches, cephalometry landmarks/calibrations, and 3D metrics are automatically saved locally in `~/Library/Application Support/OrthoCraft/` (`vault.db` + `patients/patient_<id>/`). Deleting a patient removes both their database record and local media folder.
+- **Local Encrypted Patient Vault (`orthocraft-vault`)**: When a patient is active, imported STLs, radiographs, clinical photos, segmentation caches, cephalometry landmarks/calibrations, and 3D metrics are automatically encrypted at rest (**XChaCha20-Poly1305** AEAD, **Argon2id** Recovery Key wrapping, and transparent **macOS Keychain** unlock) in `~/Library/Application Support/OrthoCraft/` (`vault.db` + `vault.header.json` + `patients/patient_<id>/*.enc`). Deleting a patient removes both their database record and local encrypted media folder.
 
 ---
 
