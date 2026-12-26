@@ -18,13 +18,12 @@ use orthocraft_ortho::{
 };
 use orthocraft_render::{
     ArchRenderState, CameraPreset, MeshGpuHandle, OrbitCamera, UpAxis,
-    renderer::{remove_mesh, upload_mesh, upload_mesh_with_colors},
+    renderer::{remove_mesh, update_mesh_vertices, upload_mesh, upload_mesh_with_colors},
 };
 use orthocraft_vault::{PatientRecord, PatientVault, VisitRecord, VisitSnapshot};
 
 /// In-memory clinical state for a single loaded arch.
 pub struct LoadedArch {
-    pub kind: ArchKind,
     pub source_path: Option<String>,
     pub mesh: TriangleMesh,
     pub bvh: MeshBvh,
@@ -286,7 +285,6 @@ impl AppState {
         };
 
         let loaded = LoadedArch {
-            kind,
             source_path: None,
             mesh,
             bvh,
@@ -814,13 +812,12 @@ impl AppState {
             && let Some(ref seg) = arch.segmentation
         {
             sim.apply_at_progress(&mut arch.mesh, &seg.vertex_labels, progress as f64);
-            remove_mesh(&wgpu_state, arch.gpu_handle);
             if natural {
-                arch.gpu_handle = upload_mesh(&wgpu_state, &arch.mesh);
+                update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, None);
                 arch.using_vertex_colors = false;
             } else {
                 let colors = seg.vertex_colors();
-                arch.gpu_handle = upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
+                update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
                 arch.using_vertex_colors = true;
             }
         }
@@ -1226,9 +1223,8 @@ impl AppState {
             || lower_name.contains("superior")
             || lower_name.contains("max")
             || lower_name.contains("_sup")
+            || self.upper.is_none()
         {
-            ArchKind::Upper
-        } else if self.upper.is_none() {
             ArchKind::Upper
         } else {
             ArchKind::Lower

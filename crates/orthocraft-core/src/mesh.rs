@@ -114,10 +114,8 @@ impl TriangleMesh {
         }
 
         let mut normals = vec![DVec3::ZERO; positions.len()];
-        for tri in indices.chunks_exact(3) {
-            let i0 = tri[0] as usize;
-            let i1 = tri[1] as usize;
-            let i2 = tri[2] as usize;
+        for &[i0, i1, i2] in indices.as_chunks::<3>().0 {
+            let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
             if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
                 continue;
             }

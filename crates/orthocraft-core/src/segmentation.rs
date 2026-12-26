@@ -323,7 +323,8 @@ pub fn sample_mesh_for_segmentation(
     }
 }
 
-/// Propagates labels from sampled face centroids to all triangles in `mesh`, then smooths boundaries.
+/// Propagates labels from sampled face centroids to all triangles in `mesh` using a 3D spatial
+/// hash grid (O(T) instead of O(T * N) on 700k+ triangle intraoral scans), then smooths boundaries.
 pub fn propagate_and_smooth_labels(
     mesh: &TriangleMesh,
     sampled_centroids: &[DVec3],
@@ -335,22 +336,61 @@ pub fn propagate_and_smooth_labels(
         return vec![LABEL_GINGIVA; tri_count];
     }
 
+    // Build 3D uniform spatial hash grid over sampled centroids (2.5 mm cells)
+    const CELL_MM: f64 = 2.5;
+    let inv_cell = 1.0 / CELL_MM;
+    let cell_of = |p: DVec3| -> (i32, i32, i32) {
+        (
+            (p.x * inv_cell).floor() as i32,
+            (p.y * inv_cell).floor() as i32,
+            (p.z * inv_cell).floor() as i32,
+        )
+    };
+
+    let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(sampled_centroids.len());
+    for (idx, &sc) in sampled_centroids.iter().enumerate() {
+        grid.entry(cell_of(sc)).or_default().push(idx);
+    }
+
     let mut labels = vec![LABEL_GINGIVA; tri_count];
     for (t, label_out) in labels.iter_mut().enumerate() {
         let v0 = mesh.positions[mesh.indices[t * 3] as usize];
         let v1 = mesh.positions[mesh.indices[t * 3 + 1] as usize];
         let v2 = mesh.positions[mesh.indices[t * 3 + 2] as usize];
         let c = (v0 + v1 + v2) / 3.0;
+        let (cx, cy, cz) = cell_of(c);
 
         let mut best_d2 = f64::INFINITY;
         let mut best_lbl = LABEL_GINGIVA;
-        for (&sc, &sl) in sampled_centroids.iter().zip(sampled_labels.iter()) {
-            let d2 = (sc - c).length_squared();
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_lbl = sl;
+
+        // Search 3×3×3 neighborhood first
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) {
+                        for &s_idx in bucket {
+                            let d2 = (sampled_centroids[s_idx] - c).length_squared();
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                best_lbl = sampled_labels[s_idx];
+                            }
+                        }
+                    }
+                }
             }
         }
+
+        // Fallback to linear scan only if no sample landed within 3×3×3 cells
+        if !best_d2.is_finite() {
+            for (&sc, &sl) in sampled_centroids.iter().zip(sampled_labels.iter()) {
+                let d2 = (sc - c).length_squared();
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_lbl = sl;
+                }
+            }
+        }
+
         *label_out = best_lbl;
     }
 

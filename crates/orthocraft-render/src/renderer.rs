@@ -66,7 +66,6 @@ struct RendererResources {
     opaque_pipeline: wgpu::RenderPipeline,
     transparent_pipeline: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
-    uniform_bind_group_layout: wgpu::BindGroupLayout,
     blit_bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     uniform_buffer: wgpu::Buffer,
@@ -277,7 +276,6 @@ impl RendererResources {
             opaque_pipeline,
             transparent_pipeline,
             blit_pipeline,
-            uniform_bind_group_layout,
             blit_bind_group_layout,
             sampler,
             uniform_buffer,
@@ -397,7 +395,7 @@ pub fn upload_mesh_with_colors(
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("OrthoCraft Mesh VB"),
             contents: bytemuck::cast_slice(&vertices),
-            usage: wgpu::BufferUsages::VERTEX,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         });
 
     let index_buffer = render_state
@@ -425,6 +423,41 @@ pub fn upload_mesh_with_colors(
         },
     );
     handle
+}
+
+/// Updates an existing mesh's GPU vertex buffer in place without reallocating GPU memory.
+/// Ideal for real-time 60 FPS chairside simulation scrubbing on 700k+ triangle meshes.
+pub fn update_mesh_vertices(
+    render_state: &RenderState,
+    handle: MeshGpuHandle,
+    mesh: &TriangleMesh,
+    vertex_colors: Option<&[[f32; 3]]>,
+) -> bool {
+    let vertices: Vec<GpuVertex> = mesh
+        .positions
+        .iter()
+        .zip(mesh.normals.iter())
+        .enumerate()
+        .map(|(i, (p, n))| GpuVertex {
+            position: [p.x as f32, p.y as f32, p.z as f32],
+            normal: [n.x as f32, n.y as f32, n.z as f32],
+            color: vertex_colors
+                .and_then(|c| c.get(i).copied())
+                .unwrap_or([1.0, 1.0, 1.0]),
+        })
+        .collect();
+
+    let renderer = render_state.renderer.read();
+    let Some(res) = renderer.callback_resources.get::<RendererResources>() else {
+        return false;
+    };
+    let Some(gpu_mesh) = res.meshes.get(&handle) else {
+        return false;
+    };
+    render_state
+        .queue
+        .write_buffer(&gpu_mesh.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+    true
 }
 
 /// Frees a previously uploaded mesh from GPU memory.

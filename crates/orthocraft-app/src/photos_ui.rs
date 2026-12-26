@@ -5,7 +5,7 @@ use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, TextureHandle,
     TextureOptions, Ui, Vec2,
 };
-use image::{DynamicImage, GenericImageView, Rgba, RgbaImage, imageops};
+use image::{DynamicImage, Rgba, RgbaImage, imageops};
 use orthocraft_vault::{ALL_PHOTO_SLOTS, PhotoEditRecord, PhotoSlot};
 
 use crate::theme::{ACCENT_EMERALD, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED};
@@ -152,9 +152,9 @@ fn apply_photo_edits(src: &DynamicImage, edit: &PhotoEditRecord) -> RgbaImage {
         let b_shift = edit.brightness * 255.0;
         let c = edit.contrast;
         for px in rgba.pixels_mut() {
-            for ch in 0..3 {
-                let v = ((px.0[ch] as f32 - 128.0) * c + 128.0 + b_shift).clamp(0.0, 255.0);
-                px.0[ch] = v as u8;
+            for ch in px.0.iter_mut().take(3) {
+                let v = ((*ch as f32 - 128.0) * c + 128.0 + b_shift).clamp(0.0, 255.0);
+                *ch = v as u8;
             }
         }
     }
