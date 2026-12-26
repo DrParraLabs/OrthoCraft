@@ -11,8 +11,9 @@ use crate::photos_ui::PhotosUiState;
 use egui_wgpu::RenderState;
 use glam::{DMat4, DVec3};
 use orthocraft_core::{
-    Aabb, AlignmentSimulation, ArchAnalysisOverlay, ArchForm, ArchKind, IcpResult, LABEL_GINGIVA,
-    MeshBvh, MeshSegmentation, Ray, RaycastHit, TriangleMesh, demo, load_stl_from_bytes,
+    Aabb, AlignmentSimulation, ArchAnalysisOverlay, ArchForm, ArchKind, BaseBuildConfig,
+    BaseBuildReport, BaseStyle, IcpResult, LABEL_GINGIVA, MeshBvh, MeshSegmentation, Ray,
+    RaycastHit, TriangleMesh, build_printable_base, demo, load_stl_from_bytes, save_binary_stl,
 };
 use orthocraft_ortho::{ArchDiscrepancyInput, BoltonInput, PointMeasurement, TransverseWidths};
 use orthocraft_render::{
@@ -53,6 +54,7 @@ pub struct LoadedArch {
     pub segmentation: Option<MeshSegmentation>,
     pub seg_source: Option<SegmentationSource>,
     pub analysis_overlay: Option<ArchAnalysisOverlay>,
+    pub original_mesh_before_base: Option<TriangleMesh>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,6 +199,20 @@ pub struct AppState {
     pub sim_upper: Option<AlignmentSimulation>,
     pub sim_lower: Option<AlignmentSimulation>,
 
+    // 3D-Printable Orthodontic Model Bases (Zócalos 3D)
+    pub base_target_arch: ArchKind,
+    pub base_style: BaseStyle,
+    pub base_height_mm: f64,
+    pub base_gingival_trim_mm: f64,
+    pub base_posterior_trim_mm: f64,
+    pub base_flip_side: bool,
+    pub base_hollow: bool,
+    pub base_wall_mm: f64,
+    pub base_emboss_text: String,
+    pub base_emboss_depth_mm: f64,
+    pub base_report_upper: Option<BaseBuildReport>,
+    pub base_report_lower: Option<BaseBuildReport>,
+
     // Welcome screen & First-run AI model setup modal
     pub show_welcome: bool,
     pub show_model_setup: bool,
@@ -294,6 +310,18 @@ impl AppState {
             sim_stages: 12,
             sim_upper: None,
             sim_lower: None,
+            base_target_arch: ArchKind::Upper,
+            base_style: BaseStyle::Horseshoe,
+            base_height_mm: 5.0,
+            base_gingival_trim_mm: 0.0,
+            base_posterior_trim_mm: 2.0,
+            base_flip_side: false,
+            base_hollow: false,
+            base_wall_mm: 2.5,
+            base_emboss_text: String::new(),
+            base_emboss_depth_mm: 0.6,
+            base_report_upper: None,
+            base_report_lower: None,
             show_welcome: true,
             show_model_setup: false,
             logo_texture: None,
@@ -418,8 +446,14 @@ impl AppState {
         let generation = self.seg_generation_counter;
         // Clear any stale simulation & crown endpoints belonging to this replaced arch
         match kind {
-            ArchKind::Upper => self.sim_upper = None,
-            ArchKind::Lower => self.sim_lower = None,
+            ArchKind::Upper => {
+                self.sim_upper = None;
+                self.base_report_upper = None;
+            }
+            ArchKind::Lower => {
+                self.sim_lower = None;
+                self.base_report_lower = None;
+            }
         }
         self.manual_crowns.retain(|(a, _, _, _)| *a != kind);
 
@@ -436,12 +470,123 @@ impl AppState {
             segmentation: None,
             seg_source: None,
             analysis_overlay: None,
+            original_mesh_before_base: None,
         };
 
         *self.arch_mut(kind) = Some(loaded);
         self.auto_detect_up_axis();
         self.camera.set_preset(CameraPreset::Frontal);
         self.fit_camera();
+    }
+
+    /// Generates a watertight 3D-printable model base for the selected arch, preserving the
+    /// untouched original mesh so the clinician can tweak parameters or restore in 1 click.
+    pub fn generate_printable_base(&mut self, kind: ArchKind) {
+        let Some(wgpu_state) = self.wgpu_state.clone() else {
+            return;
+        };
+        let z_up = matches!(self.camera.up_axis, UpAxis::ZUp);
+        let cfg = BaseBuildConfig {
+            arch: kind,
+            style: self.base_style,
+            z_up,
+            flip_base_side: self.base_flip_side,
+            base_height_mm: self.base_height_mm,
+            gingival_trim_mm: self.base_gingival_trim_mm,
+            posterior_trim_mm: self.base_posterior_trim_mm,
+            hollow: self.base_hollow,
+            wall_thickness_mm: self.base_wall_mm,
+            emboss_text: self.base_emboss_text.clone(),
+            emboss_depth_mm: self.base_emboss_depth_mm,
+            keep_largest_component: true,
+        };
+
+        let source_mesh = {
+            let Some(arch) = self.arch_mut(kind) else {
+                self.status_message = Some(format!("Carga primero el STL de {}.", kind.label()));
+                return;
+            };
+            if arch.original_mesh_before_base.is_none() {
+                arch.original_mesh_before_base = Some(arch.mesh.clone());
+            }
+            arch.original_mesh_before_base.clone().unwrap()
+        };
+
+        match build_printable_base(&source_mesh, &cfg) {
+            Ok((new_mesh, report)) => {
+                let new_bvh = MeshBvh::build(&new_mesh);
+                let new_handle = upload_mesh(&wgpu_state, &new_mesh);
+                if let Some(arch) = self.arch_mut(kind) {
+                    remove_mesh(&wgpu_state, arch.gpu_handle);
+                    arch.mesh = new_mesh;
+                    arch.bvh = new_bvh;
+                    arch.gpu_handle = new_handle;
+                    arch.using_vertex_colors = false;
+                }
+                let wt = if report.is_watertight() {
+                    "Estanco ✓"
+                } else {
+                    "Revisar bordes"
+                };
+                self.status_message = Some(format!(
+                    "Zócalo {} generado ({wt} · {:.1} mL · {} triángulos).",
+                    kind.label(),
+                    report.estimated_volume_cm3,
+                    report.triangle_count
+                ));
+                match kind {
+                    ArchKind::Upper => self.base_report_upper = Some(report),
+                    ArchKind::Lower => self.base_report_lower = Some(report),
+                }
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Error generando zócalo 3D: {err}"));
+            }
+        }
+    }
+
+    /// Restores the original un-based intraoral STL scan for the selected arch.
+    pub fn restore_original_mesh_before_base(&mut self, kind: ArchKind) {
+        let Some(wgpu_state) = self.wgpu_state.clone() else {
+            return;
+        };
+        if let Some(arch) = self.arch_mut(kind)
+            && let Some(orig) = arch.original_mesh_before_base.take()
+        {
+            let bvh = MeshBvh::build(&orig);
+            let handle = upload_mesh(&wgpu_state, &orig);
+            remove_mesh(&wgpu_state, arch.gpu_handle);
+            arch.mesh = orig;
+            arch.bvh = bvh;
+            arch.gpu_handle = handle;
+            arch.using_vertex_colors = false;
+            match kind {
+                ArchKind::Upper => self.base_report_upper = None,
+                ArchKind::Lower => self.base_report_lower = None,
+            }
+            self.status_message = Some(format!("STL original restaurado ({}).", kind.label()));
+        }
+    }
+
+    /// Exports the current arch mesh (including generated base) to a binary `.stl` file.
+    pub fn export_arch_stl(&mut self, kind: ArchKind, dest: &Path) {
+        let Some(arch) = self.arch(kind) else {
+            return;
+        };
+        match save_binary_stl(&arch.mesh, dest) {
+            Ok(()) => {
+                self.status_message = Some(format!(
+                    "STL exportado ({} triángulos): {}",
+                    arch.mesh.triangle_count(),
+                    dest.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("modelo.stl")
+                ));
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Error exportando STL: {err}"));
+            }
+        }
     }
 
     /// Detects whether the loaded intraoral scan(s) use Y-Up (Medit/iTero) or Z-Up (3Shape/CAD).

@@ -176,6 +176,43 @@ fn parse_ascii_stl(name: &str, bytes: &[u8]) -> Result<TriangleMesh, MeshError> 
     TriangleMesh::from_indexed(name, builder.positions, builder.indices)
 }
 
+/// Serializes a `TriangleMesh` into standard binary STL bytes (80-byte header + u32 triangle count
+/// + 50 bytes per triangle with computed facet normals).
+pub fn write_binary_stl_bytes(mesh: &TriangleMesh) -> Vec<u8> {
+    let tri_count = mesh.triangle_count();
+    let mut out = Vec::with_capacity(84 + tri_count * 50);
+
+    let mut header = [0u8; 80];
+    let tag = b"OrthoCraft Binary STL (f64 geometry)";
+    let copy_len = tag.len().min(80);
+    header[..copy_len].copy_from_slice(&tag[..copy_len]);
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&(tri_count as u32).to_le_bytes());
+
+    for tri in mesh.indices.as_chunks::<3>().0 {
+        let a = mesh.positions[tri[0] as usize];
+        let b = mesh.positions[tri[1] as usize];
+        let c = mesh.positions[tri[2] as usize];
+        let n = (b - a).cross(c - a).normalize_or_zero();
+
+        for v in [n, a, b, c] {
+            out.extend_from_slice(&(v.x as f32).to_le_bytes());
+            out.extend_from_slice(&(v.y as f32).to_le_bytes());
+            out.extend_from_slice(&(v.z as f32).to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+
+    out
+}
+
+/// Writes a `TriangleMesh` to disk as a standard binary `.stl` file.
+pub fn save_binary_stl(mesh: &TriangleMesh, path: &Path) -> Result<(), MeshError> {
+    let bytes = write_binary_stl_bytes(mesh);
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,5 +248,27 @@ endsolid test
         let mesh = load_stl_from_bytes("bin.stl", &buf).expect("valid binary STL");
         assert_eq!(mesh.triangle_count(), 1);
         assert!((mesh.aabb.max.y - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn binary_stl_write_and_read_roundtrip() {
+        let orig = TriangleMesh::from_indexed(
+            "quad",
+            vec![
+                DVec3::new(0.0, 0.0, 0.0),
+                DVec3::new(10.0, 0.0, 0.0),
+                DVec3::new(10.0, 5.0, 0.0),
+                DVec3::new(0.0, 5.0, 0.0),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+        )
+        .unwrap();
+        let bytes = write_binary_stl_bytes(&orig);
+        assert_eq!(bytes.len(), 84 + 2 * 50);
+        let reloaded = load_stl_from_bytes("quad.stl", &bytes).unwrap();
+        assert_eq!(reloaded.triangle_count(), 2);
+        assert_eq!(reloaded.vertex_count(), 4);
+        assert!((reloaded.aabb.max.x - 10.0).abs() < 1e-5);
+        assert!((reloaded.aabb.max.y - 5.0).abs() < 1e-5);
     }
 }

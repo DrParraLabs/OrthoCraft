@@ -4,6 +4,7 @@
 //! bounding volumes, and ray-mesh intersections to ensure clinical accuracy on
 //! intraoral scans without floating-point precision loss.
 
+pub mod base_builder;
 pub mod bvh;
 pub mod demo;
 pub mod mesh;
@@ -14,6 +15,7 @@ pub mod segmentation;
 pub mod simulator;
 pub mod stl;
 
+pub use base_builder::{BaseBuildConfig, BaseBuildReport, BaseStyle, build_printable_base};
 pub use bvh::{MeshBvh, Ray, RaycastHit};
 pub use mesh::{Aabb, ArchKind, MeshError, TriangleMesh};
 #[cfg(feature = "onnx")]
@@ -29,4 +31,4 @@ pub use segmentation::{
     smooth_triangle_labels,
 };
 pub use simulator::{AlignmentSimulation, ArchForm, ToothAlignmentPlan};
-pub use stl::{load_stl_from_bytes, load_stl_from_path};
+pub use stl::{load_stl_from_bytes, load_stl_from_path, save_binary_stl, write_binary_stl_bytes};

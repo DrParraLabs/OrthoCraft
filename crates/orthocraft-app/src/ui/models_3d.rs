@@ -1,5 +1,5 @@
 use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Ui};
-use orthocraft_core::{ArchForm, ArchKind, LABEL_GINGIVA, LOWER_FDI_14, UPPER_FDI_14};
+use orthocraft_core::{ArchForm, ArchKind, BaseStyle, LABEL_GINGIVA, LOWER_FDI_14, UPPER_FDI_14};
 use orthocraft_ortho::MeasurementLinkTarget;
 
 use crate::state::{
@@ -1054,5 +1054,217 @@ impl OrthoCraftApp {
                 );
             });
         }
+    }
+
+    pub(super) fn draw_base_builder_tab(&mut self, ui: &mut Ui) {
+        let kind = self.state.base_target_arch;
+        let has_arch = self.state.arch(kind).is_some();
+        let has_original_backup = self
+            .state
+            .arch(kind)
+            .is_some_and(|a| a.original_mesh_before_base.is_some());
+
+        card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Arcada:").size(11.5).color(TEXT_MUTED));
+                ui.radio_value(
+                    &mut self.state.base_target_arch,
+                    ArchKind::Upper,
+                    "Superior",
+                );
+                ui.radio_value(
+                    &mut self.state.base_target_arch,
+                    ArchKind::Lower,
+                    "Inferior",
+                );
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Estilo:").size(11.5).color(TEXT_MUTED));
+                egui::ComboBox::from_id_salt("base_style_combo")
+                    .selected_text(self.state.base_style.label())
+                    .width(185.0)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_value(
+                                &mut self.state.base_style,
+                                BaseStyle::Horseshoe,
+                                BaseStyle::Horseshoe.label(),
+                            )
+                            .clicked()
+                        {
+                            self.state.base_height_mm = 5.0;
+                        }
+                        if ui
+                            .selectable_value(
+                                &mut self.state.base_style,
+                                BaseStyle::Study,
+                                BaseStyle::Study.label(),
+                            )
+                            .clicked()
+                        {
+                            self.state.base_height_mm = 12.0;
+                        }
+                    });
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Altura base:").size(11.5));
+                ui.add(
+                    egui::Slider::new(&mut self.state.base_height_mm, 2.0..=25.0)
+                        .suffix(" mm")
+                        .step_by(0.5),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Recorte gingival:").size(11.5));
+                ui.add(
+                    egui::Slider::new(&mut self.state.base_gingival_trim_mm, 0.0..=10.0)
+                        .suffix(" mm")
+                        .step_by(0.5),
+                );
+            });
+            if self.state.base_style == BaseStyle::Study {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Recorte posterior:").size(11.5));
+                    ui.add(
+                        egui::Slider::new(&mut self.state.base_posterior_trim_mm, 0.5..=12.0)
+                            .suffix(" mm")
+                            .step_by(0.5),
+                    );
+                });
+            }
+
+            ui.checkbox(
+                &mut self.state.base_flip_side,
+                "Invertir lado de extrusión (si el STL está invertido)",
+            );
+
+            ui.separator();
+
+            ui.checkbox(
+                &mut self.state.base_hollow,
+                "Vaciado interno (ahorro de resina SLA/DLP)",
+            );
+            if self.state.base_hollow {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Espesor pared:").size(11.5).color(TEXT_MUTED));
+                    ui.add(
+                        egui::Slider::new(&mut self.state.base_wall_mm, 1.5..=4.5)
+                            .suffix(" mm")
+                            .step_by(0.1),
+                    );
+                });
+            }
+
+            ui.separator();
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Grabado 3D:").size(11.5));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.state.base_emboss_text)
+                        .hint_text("Ej. P01 SUP (opcional)")
+                        .desired_width(145.0),
+                );
+                if let Some(pid) = self.state.active_patient_id
+                    && let Some(p) = self.state.patients_cache.iter().find(|p| p.id == pid)
+                    && ui
+                        .small_button("Auto")
+                        .on_hover_text("Rellena con código de paciente + SUP/INF")
+                        .clicked()
+                {
+                    let tag = match kind {
+                        ArchKind::Upper => "SUP",
+                        ArchKind::Lower => "INF",
+                    };
+                    let short: String = p.code_or_name.chars().take(12).collect();
+                    self.state.base_emboss_text = format!("{short} {tag}");
+                }
+            });
+            if !self.state.base_emboss_text.trim().is_empty() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Relieve texto:").size(11.5).color(TEXT_MUTED));
+                    ui.add(
+                        egui::Slider::new(&mut self.state.base_emboss_depth_mm, 0.3..=1.5)
+                            .suffix(" mm")
+                            .step_by(0.1),
+                    );
+                });
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(has_arch, egui::Button::new("Generar Zócalo 3D"))
+                    .clicked()
+                {
+                    self.state.generate_printable_base(kind);
+                }
+                if has_original_backup && ui.small_button("Restaurar STL").clicked() {
+                    self.state.restore_original_mesh_before_base(kind);
+                }
+            });
+
+            let report = match kind {
+                ArchKind::Upper => self.state.base_report_upper.clone(),
+                ArchKind::Lower => self.state.base_report_lower.clone(),
+            };
+            if let Some(rep) = report {
+                ui.add_space(6.0);
+                let (wt_txt, wt_col) = if rep.is_watertight() {
+                    (
+                        "✓ Malla estanca (0 bordes abiertos · lista para laminar)",
+                        ACCENT_EMERALD,
+                    )
+                } else {
+                    (
+                        "⚠ Bordes abiertos detectados (revisar en slicer)",
+                        ACCENT_AMBER,
+                    )
+                };
+                ui.label(RichText::new(wt_txt).size(11.0).color(wt_col));
+                ui.label(
+                    RichText::new(format!(
+                        "Dim: {:.1} × {:.1} × {:.1} mm · Vol: {:.1} mL · {}",
+                        rep.dimensions_mm[0],
+                        rep.dimensions_mm[1],
+                        rep.dimensions_mm[2],
+                        rep.estimated_volume_cm3,
+                        if rep.is_hollow {
+                            "Hueco (resina)"
+                        } else {
+                            "Sólido"
+                        }
+                    ))
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+                );
+                if rep.removed_island_triangles > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Limpieza: {} triángulos flotantes descartados.",
+                            rep.removed_island_triangles
+                        ))
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                    );
+                }
+                ui.add_space(4.0);
+                let default_name = match kind {
+                    ArchKind::Upper => "Modelo_Superior_Zocalo.stl",
+                    ArchKind::Lower => "Modelo_Inferior_Zocalo.stl",
+                };
+                if ui.button("Exportar STL imprimible…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .set_file_name(default_name)
+                        .add_filter("STL Binario", &["stl"])
+                        .save_file()
+                {
+                    self.state.export_arch_stl(kind, &path);
+                }
+            }
+        });
     }
 }

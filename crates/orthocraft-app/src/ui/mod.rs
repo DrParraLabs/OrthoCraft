@@ -450,6 +450,34 @@ impl OrthoCraftApp {
                     self.draw_registration_icp_tab(ui);
                 },
             );
+
+            // 7. Zócalos 3D (Impresión)
+            let active_base_rep = match self.state.base_target_arch {
+                orthocraft_core::ArchKind::Upper => self.state.base_report_upper.as_ref(),
+                orthocraft_core::ArchKind::Lower => self.state.base_report_lower.as_ref(),
+            };
+            let (base_badge, base_col) = if let Some(rep) = active_base_rep {
+                if rep.is_watertight() {
+                    (
+                        format!("✓ {:.1} mL", rep.estimated_volume_cm3),
+                        ACCENT_EMERALD,
+                    )
+                } else {
+                    (format!("{} bordes", rep.open_boundary_edges), ACCENT_AMBER)
+                }
+            } else {
+                ("STL 3D".to_string(), TEXT_MUTED)
+            };
+            inspector_section(
+                ui,
+                "m3d_sec_bases",
+                "Zócalos 3D (Impresión)",
+                Some((&base_badge, base_col)),
+                false,
+                |ui| {
+                    self.draw_base_builder_tab(ui);
+                },
+            );
         });
     }
 }
