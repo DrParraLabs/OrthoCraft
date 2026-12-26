@@ -503,21 +503,23 @@ impl AlignmentSimulation {
                     md_dir = -md_dir;
                 }
 
-                let mut projs: Vec<f64> = vis
-                    .iter()
-                    .map(|&vi| (mesh.positions[vi] - centroid).dot(md_dir))
-                    .collect();
-                projs.sort_by(|a, b| a.total_cmp(b));
-                let p_lo = projs[projs.len() * 5 / 100];
-                let p_hi = projs[(projs.len() * 95 / 100).min(projs.len() - 1)];
-                let measured_w = (p_hi - p_lo).clamp(min_anat_w, max_anat_w);
-                let w = width_fallback
-                    .get(&fdi)
-                    .copied()
-                    .filter(|&fw| {
-                        fw >= min_anat_w && fw <= max_anat_w && (fw - measured_w).abs() < 2.0
-                    })
-                    .unwrap_or(measured_w);
+                // Use the actual leveled mesial-to-distal contact chord width (P_M -> P_D)
+                // so adjacent teeth touch tightly without leaving artificial diastemas!
+                let contact_w = (p_d - p_m).length();
+                let measured_w = if contact_w > min_anat_w * 0.7 {
+                    contact_w.clamp(min_anat_w, max_anat_w)
+                } else {
+                    let mut projs: Vec<f64> = vis
+                        .iter()
+                        .map(|&vi| (mesh.positions[vi] - centroid).dot(md_dir))
+                        .collect();
+                    projs.sort_by(|a, b| a.total_cmp(b));
+                    let p_lo = projs[projs.len() * 5 / 100];
+                    let p_hi = projs[(projs.len() * 95 / 100).min(projs.len() - 1)];
+                    (p_hi - p_lo).clamp(min_anat_w, max_anat_w)
+                };
+                let w = measured_w;
+                let _ = &width_fallback;
 
                 (md_dir, w, axis_center)
             };
@@ -563,7 +565,7 @@ impl AlignmentSimulation {
         let base_half_w = ((lr_max - lr_min) * 0.5).max(16.0);
         let base_depth = (ap_max - ap_min).max(18.0);
         let exp = arch_form.exponent();
-        let contact_gap = 0.05; // 0.05 mm clearance prevents mesh interpenetration
+        let contact_gap = 0.0; // Tight natural interproximal contact (zero artificial diastema)
 
         // Build cumulative arc-length offsets from midline (s = 0) outward on each quadrant
         // using EXACT incompressible mesiodistal widths (never scaled down!).
