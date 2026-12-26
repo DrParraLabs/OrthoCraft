@@ -660,13 +660,15 @@ impl AlignmentSimulation {
             return;
         }
 
-        let mut plan_lookup: HashMap<u8, (DVec3, DVec3, DQuat)> =
-            HashMap::with_capacity(self.plans.len());
+        // Stack-allocated O(1) lookup by FDI label (11..48 < 64) — zero SipHash per vertex!
+        let mut plan_lookup: [Option<(DVec3, DVec3, DQuat)>; 64] = [None; 64];
         let mut plan_xforms: Vec<(DVec3, DVec3, DQuat)> = Vec::with_capacity(self.plans.len());
         for p in &self.plans {
             let trans = p.target_translation * smooth_t;
             let rot = DQuat::IDENTITY.slerp(p.target_rotation, smooth_t);
-            plan_lookup.insert(p.fdi, (p.pivot, trans, rot));
+            if (p.fdi as usize) < 64 {
+                plan_lookup[p.fdi as usize] = Some((p.pivot, trans, rot));
+            }
             plan_xforms.push((p.pivot, trans, rot));
         }
 
@@ -674,8 +676,8 @@ impl AlignmentSimulation {
         for i in 0..mesh.positions.len() {
             let orig_p = self.original_positions[i];
             let orig_n = self.original_normals[i];
-            let lbl = vertex_labels[i];
-            if let Some(&(pivot, trans, rot)) = plan_lookup.get(&lbl) {
+            let lbl = vertex_labels[i] as usize;
+            if let Some((pivot, trans, rot)) = plan_lookup.get(lbl).copied().flatten() {
                 mesh.positions[i] = pivot + rot * (orig_p - pivot) + trans;
                 mesh.normals[i] = (rot * orig_n).normalize_or_zero();
             } else {

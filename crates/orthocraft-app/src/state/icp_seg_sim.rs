@@ -500,28 +500,24 @@ impl AppState {
     }
 
     pub fn apply_simulation_progress(&mut self, kind: ArchKind, progress: f32) {
-        let Some(wgpu_state) = self.wgpu_state.clone() else {
-            return;
-        };
-        let sim_opt = match kind {
-            ArchKind::Upper => self.sim_upper.clone(),
-            ArchKind::Lower => self.sim_lower.clone(),
-        };
-        let Some(sim) = sim_opt else {
+        let Some(ref wgpu_state) = self.wgpu_state else {
             return;
         };
         let natural = self.sim_natural_color;
-
-        if let Some(arch) = self.arch_mut(kind)
+        let (sim_opt, arch_opt) = match kind {
+            ArchKind::Upper => (self.sim_upper.as_ref(), self.upper.as_mut()),
+            ArchKind::Lower => (self.sim_lower.as_ref(), self.lower.as_mut()),
+        };
+        if let (Some(sim), Some(arch)) = (sim_opt, arch_opt)
             && let Some(ref seg) = arch.segmentation
         {
             sim.apply_at_progress(&mut arch.mesh, &seg.vertex_labels, progress as f64);
             if natural {
-                update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, None);
+                update_mesh_vertices(wgpu_state, arch.gpu_handle, &arch.mesh, None);
                 arch.using_vertex_colors = false;
             } else {
                 let colors = seg.vertex_colors();
-                update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
+                update_mesh_vertices(wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
                 arch.using_vertex_colors = true;
             }
         }

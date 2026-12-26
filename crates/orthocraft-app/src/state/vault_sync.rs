@@ -211,7 +211,7 @@ impl AppState {
         let mut changed = self.photos_ui.needs_vault_sync;
         self.photos_ui.needs_vault_sync = false;
 
-        // 1. Archive Upper & Lower STLs (encrypted when vault crypto is active)
+        // 1. Archive Upper & Lower STLs (short-circuit in-memory check before any `exists()` stat syscall!)
         for arch_opt in [&mut self.upper, &mut self.lower] {
             if let Some(arch) = arch_opt.as_mut()
                 && let Some(ref p_str) = arch.source_path
@@ -219,7 +219,7 @@ impl AppState {
                 let src = Path::new(p_str);
                 let needs_encrypt =
                     crypto.is_some() && src.extension().and_then(|e| e.to_str()) != Some("enc");
-                if src.exists() && (!src.starts_with(&patient_dir) || needs_encrypt) {
+                if (!src.starts_with(&patient_dir) || needs_encrypt) && src.exists() {
                     if let Some(ref c) = crypto {
                         if let Ok(bytes) = std::fs::read(src)
                             && let Ok(dest) =
@@ -241,7 +241,7 @@ impl AppState {
             let src = Path::new(p_str);
             let needs_encrypt =
                 crypto.is_some() && src.extension().and_then(|e| e.to_str()) != Some("enc");
-            if src.exists() && (!src.starts_with(&patient_dir) || needs_encrypt) {
+            if (!src.starts_with(&patient_dir) || needs_encrypt) && src.exists() {
                 if let Some(ref c) = crypto {
                     if let Ok(bytes) = read_image_bytes_supporting_heic(src)
                         && let Ok(dest) =
@@ -266,7 +266,7 @@ impl AppState {
                 let src = Path::new(p_str);
                 let needs_encrypt =
                     crypto.is_some() && src.extension().and_then(|e| e.to_str()) != Some("enc");
-                if src.exists() && (!src.starts_with(&patient_dir) || needs_encrypt) {
+                if (!src.starts_with(&patient_dir) || needs_encrypt) && src.exists() {
                     if let Some(ref c) = crypto {
                         if let Ok(bytes) = read_image_bytes_supporting_heic(src)
                             && let Ok(dest) = store_patient_media_bytes_encrypted(
@@ -294,8 +294,8 @@ impl AppState {
             let needs_encrypt =
                 crypto.is_some() && src.extension().and_then(|e| e.to_str()) != Some("enc");
             if !photo.edit.path.is_empty()
-                && src.exists()
                 && (!src.starts_with(&patient_dir) || needs_encrypt)
+                && src.exists()
             {
                 if let Some(ref c) = crypto {
                     if let Ok(bytes) = read_image_bytes_supporting_heic(src)
@@ -318,7 +318,7 @@ impl AppState {
             let src = thumb.path.as_path();
             let needs_encrypt =
                 crypto.is_some() && src.extension().and_then(|e| e.to_str()) != Some("enc");
-            if src.exists() && (!src.starts_with(&patient_dir) || needs_encrypt) {
+            if (!src.starts_with(&patient_dir) || needs_encrypt) && src.exists() {
                 if let Some(ref c) = crypto {
                     if let Ok(bytes) = read_image_bytes_supporting_heic(src)
                         && let Ok(dest) =

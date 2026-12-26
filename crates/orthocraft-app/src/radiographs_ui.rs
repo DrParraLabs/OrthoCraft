@@ -983,15 +983,19 @@ fn apply_rx_adjustments(
     if brightness.abs() < 1e-3 && (contrast - 1.0).abs() < 1e-3 && !invert {
         return rgba;
     }
-    for px in rgba.pixels_mut() {
-        for c in 0..3 {
-            let mut v = px[c] as f32 / 255.0;
-            v = (v - 0.5) * contrast + 0.5 + brightness;
-            if invert {
-                v = 1.0 - v;
-            }
-            px[c] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    // 256-entry LUT avoids ~12M float ops per slider drag on 2K radiographs
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let mut v = (i as f32 / 255.0 - 0.5) * contrast + 0.5 + brightness;
+        if invert {
+            v = 1.0 - v;
         }
+        *slot = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    for px in rgba.pixels_mut() {
+        px[0] = lut[px[0] as usize];
+        px[1] = lut[px[1] as usize];
+        px[2] = lut[px[2] as usize];
     }
     rgba
 }
