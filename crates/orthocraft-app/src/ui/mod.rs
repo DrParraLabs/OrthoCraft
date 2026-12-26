@@ -297,7 +297,7 @@ impl OrthoCraftApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(
-                        "Órbita: Arrastrar Izq · Pan: 2 dedos/Der/Shift · Zoom: Pellizcar/Rueda",
+                        "Órbita: 2 dedos/Der/Shift · Pan: 3 dedos/Izq · Zoom: Pellizcar/Rueda",
                     )
                     .size(11.0)
                     .color(TEXT_MUTED),
