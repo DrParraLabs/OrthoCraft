@@ -431,15 +431,9 @@ impl AlignmentSimulation {
                 n_occ
             };
 
-            // Typical anatomical distance from mid-crown center to root apex (mm)
-            let root_len_mm = match fdi % 10 {
-                1 => 12.5,
-                2 => 12.0,
-                3 => 15.0,
-                4 | 5 => 13.0,
-                _ => 12.0,
-            };
-            let root_apex_est = axis_center - e_vert * root_len_mm;
+            // Typical anatomical distance from mid-crown center to root apex (Wheeler's Dental Anatomy)
+            let norm = andrews_norm_for_fdi(fdi);
+            let root_apex_est = axis_center - e_vert * norm.root_len_mm;
 
             let mut tan_hint = next_c - prev_c;
             tan_hint -= e_vert * tan_hint.dot(e_vert);
@@ -711,12 +705,37 @@ impl AlignmentSimulation {
             let target_translation = target_pivot - loc.pivot;
             let _ = target_pos;
 
-            // Step A: Vertical axis uprighting (e_vert -> n_occ), clamped conservatively to max 12 deg
-            let dot_v = loc.e_vert.dot(n_occ).clamp(-1.0, 1.0);
+            // Step A: Orthodontic vertical/long axis alignment toward Andrews (1972) normative
+            //         tip (mesiodistal angulation) & torque (buccolingual inclination) along the curve.
+            let norm = andrews_norm_for_fdi(loc.fdi);
+            let t_md = (e_lr * tan_lr + e_ap * tan_ap).normalize();
+            // Right quadrant (1x / 4x): tangent points right->left (toward midline = mesial).
+            // Left quadrant (2x / 3x): tangent points toward left (distal), so flip for mesial.
+            let is_right_quad = matches!(loc.fdi / 10, 1 | 4);
+            let t_mesial = if is_right_quad { t_md } else { -t_md };
+            let mut t_buccal = t_md.cross(n_occ).normalize_or_zero();
+            if t_buccal.dot(from_arch(tlr, tap, leveled_occ) - arch_center) < 0.0 {
+                t_buccal = -t_buccal;
+            }
+            // Positive Andrews tip -> crown inclines mesially (root moves distally).
+            // Positive Andrews torque -> crown inclines labially/buccally (root moves palatally/lingually).
+            // Note: apply a gentle 0.5x scaling for the target torque offset so crown-based axis
+            // estimates stay conservative without over-torquing.
+            let q_tip = DQuat::from_axis_angle(
+                n_occ.cross(t_mesial).normalize_or_zero(),
+                norm.tip_deg.to_radians(),
+            );
+            let q_torque = DQuat::from_axis_angle(
+                n_occ.cross(t_buccal).normalize_or_zero(),
+                (norm.torque_deg * 0.5).to_radians(),
+            );
+            let target_vert = (q_torque * q_tip * n_occ).normalize_or_zero();
+
+            let dot_v = loc.e_vert.dot(target_vert).clamp(-1.0, 1.0);
             let raw_up_ang = dot_v.acos();
             let clamped_up_ang = raw_up_ang.min(12.0_f64.to_radians());
             let q_upright = if raw_up_ang > 1e-4 {
-                let axis = loc.e_vert.cross(n_occ).normalize_or_zero();
+                let axis = loc.e_vert.cross(target_vert).normalize_or_zero();
                 if axis.length_squared() > 0.5 {
                     DQuat::from_axis_angle(axis, clamped_up_ang)
                 } else {
@@ -729,7 +748,6 @@ impl AlignmentSimulation {
             // Step B: Axial derotation around n_occ (25 deg max anterior, 15 deg max posterior)
             let md_after_up = q_upright * loc.e_md;
             let mut md_proj = md_after_up - n_occ * md_after_up.dot(n_occ);
-            let t_md = (e_lr * tan_lr + e_ap * tan_ap).normalize();
             let max_rot_deg = if matches!(loc.fdi % 10, 1..=3) {
                 25.0_f64
             } else {
@@ -909,6 +927,104 @@ impl AlignmentSimulation {
 
     pub fn max_upright_deg(&self) -> f64 {
         self.plans.iter().map(|p| p.upright_deg).fold(0.0, f64::max)
+    }
+}
+
+/// Normative crown angulation (tip), inclination (torque), and mean root length per FDI tooth.
+/// Sources:
+/// - Andrews LF. *The six keys to normal occlusion*. Am J Orthod. 1972;62(3):296–309.
+/// - Nelson SJ. *Wheeler's Dental Anatomy, Physiology, and Occlusion* (10th ed.). 2015.
+#[derive(Debug, Clone, Copy)]
+struct AndrewsToothNorm {
+    /// Mesiodistal crown tip (`+` = crown tilted mesially / root tilted distally), degrees.
+    tip_deg: f64,
+    /// Buccolingual crown torque (`+` = crown facial/buccal / root palatal-lingual), degrees.
+    torque_deg: f64,
+    /// Approximate root length from mid-crown intersection center to apex (mm).
+    root_len_mm: f64,
+}
+
+fn andrews_norm_for_fdi(fdi: u8) -> AndrewsToothNorm {
+    let tooth_num = fdi % 10;
+    let is_upper = matches!(fdi / 10, 1 | 2);
+    match (is_upper, tooth_num) {
+        // Upper arch (11..17 / 21..27)
+        (true, 1) => AndrewsToothNorm {
+            tip_deg: 3.5,
+            torque_deg: 7.0,
+            root_len_mm: 13.0,
+        },
+        (true, 2) => AndrewsToothNorm {
+            tip_deg: 8.0,
+            torque_deg: 3.0,
+            root_len_mm: 13.0,
+        },
+        (true, 3) => AndrewsToothNorm {
+            tip_deg: 8.5,
+            torque_deg: -7.0,
+            root_len_mm: 17.0,
+        },
+        (true, 4) => AndrewsToothNorm {
+            tip_deg: 0.0,
+            torque_deg: -7.0,
+            root_len_mm: 14.0,
+        },
+        (true, 5) => AndrewsToothNorm {
+            tip_deg: 2.0,
+            torque_deg: -7.0,
+            root_len_mm: 14.0,
+        },
+        (true, 6) => AndrewsToothNorm {
+            tip_deg: 5.0,
+            torque_deg: -9.0,
+            root_len_mm: 12.5,
+        },
+        (true, 7) => AndrewsToothNorm {
+            tip_deg: 5.0,
+            torque_deg: -9.0,
+            root_len_mm: 11.5,
+        },
+        // Lower arch (41..47 / 31..37)
+        (false, 1) => AndrewsToothNorm {
+            tip_deg: 2.0,
+            torque_deg: -1.0,
+            root_len_mm: 12.5,
+        },
+        (false, 2) => AndrewsToothNorm {
+            tip_deg: 2.0,
+            torque_deg: -1.0,
+            root_len_mm: 14.0,
+        },
+        (false, 3) => AndrewsToothNorm {
+            tip_deg: 5.0,
+            torque_deg: -11.0,
+            root_len_mm: 16.0,
+        },
+        (false, 4) => AndrewsToothNorm {
+            tip_deg: 2.0,
+            torque_deg: -17.0,
+            root_len_mm: 14.0,
+        },
+        (false, 5) => AndrewsToothNorm {
+            tip_deg: 2.0,
+            torque_deg: -22.0,
+            root_len_mm: 14.5,
+        },
+        (false, 6) => AndrewsToothNorm {
+            tip_deg: 2.0,
+            torque_deg: -30.0,
+            root_len_mm: 14.0,
+        },
+        (false, 7) => AndrewsToothNorm {
+            tip_deg: 2.0,
+            torque_deg: -35.0,
+            root_len_mm: 13.0,
+        },
+        _ => AndrewsToothNorm {
+            tip_deg: 2.0,
+            torque_deg: -7.0,
+            root_len_mm: 13.0,
+        },
     }
 }
 

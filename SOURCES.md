@@ -9,6 +9,9 @@ Every default numerical constant and algorithm in OrthoCraft is traced to its pr
   - Bolton WA. *The clinical application of a tooth-size analysis*. Am J Orthod. 1962;48(7):504–529.
 - **Arch Length Discrepancy / Crowding Severity Thresholds**
   - Proffit WR, Fields HW, Larson B, Sarver DM. *Contemporary Orthodontics* (6th ed.). Elsevier; 2019. (Mild: −1 to −4 mm; Moderate: −4 to −7 mm; Severe: < −7 mm).
+- **Crown Tip, Torque & Root Axis Norms (3D Alignment Simulator)**
+  - Andrews LF. *The six keys to normal occlusion*. Am J Orthod. 1972;62(3):296–309. (Normative mesiodistal angulation/tip and buccolingual inclination/torque for non-orthodontic normal dentition).
+  - Nelson SJ. *Wheeler's Dental Anatomy, Physiology, and Occlusion* (10th ed.). Elsevier; 2015. (Mean anatomical root lengths per FDI tooth for estimated root apex projection).
 
 ## 2. 2D Cephalometry
 
