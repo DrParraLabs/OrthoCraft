@@ -12,7 +12,10 @@ use orthocraft_ceph::{
     landmark_from_code,
 };
 
-use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED};
+use crate::theme::{
+    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BORDER_SUBTLE, TEXT_MUTED,
+    inspector_section,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CephTool {
@@ -211,9 +214,12 @@ impl CephUiState {
     }
 
     pub fn load_image_from_path(&mut self, ctx: &egui::Context, path: &Path) {
-        let Ok(raw_bytes) = std::fs::read(path) else {
-            self.status = Some("No se pudo leer el archivo de imagen.".into());
-            return;
+        let raw_bytes = match crate::photos_ui::read_image_bytes_supporting_heic(path) {
+            Ok(b) => b,
+            Err(err) => {
+                self.status = Some(err);
+                return;
+            }
         };
         match image::load_from_memory(&raw_bytes) {
             Ok(dyn_img) => {
@@ -327,9 +333,11 @@ impl CephUiState {
             let ctx = ctx.clone();
 
             std::thread::spawn(move || {
-                let res = Cepha29OnnxDetector::from_file(&model_path)
-                    .and_then(|det| det.detect(&bytes, w, h))
-                    .map_err(|e| e.to_string());
+                let res = orthocraft_core::shared_ort_env().and_then(|env| {
+                    Cepha29OnnxDetector::from_file_with_env(&model_path, env)
+                        .and_then(|det| det.detect(&bytes, w, h))
+                        .map_err(|e| e.to_string())
+                });
                 let _ = tx.send(res);
                 ctx.request_repaint();
             });
@@ -366,28 +374,31 @@ pub fn draw_ceph_side_panel(ui: &mut Ui, ceph: &mut CephUiState) {
     ceph.poll_background_tasks();
     let report = ceph.report();
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Cefalometría 2D").strong().size(14.0));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.small_button("Abrir Rx…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Seleccionar telerradiografía (PNG / JPG)")
-                    .add_filter("Imágenes", &["png", "jpg", "jpeg", "PNG", "JPG", "JPEG"])
-                    .pick_file()
-            {
-                ceph.load_image_from_path(ui.ctx(), &path);
-            }
-        });
-    });
-
-    ui.separator();
-
     egui::ScrollArea::vertical().show(ui, |ui| {
-        // 1. Calibration card
-        card_frame(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Calibración px/mm").strong().size(12.5));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        // 1. Radiografía & Calibración
+        let (cal_badge, cal_color) = match ceph.calibration {
+            Some(cal) => (format!("{:.1} px/mm", cal.pixels_per_mm), ACCENT_EMERALD),
+            None => ("Sin calibrar".to_string(), ACCENT_AMBER),
+        };
+        inspector_section(
+            ui,
+            "ceph_sec_image_cal",
+            "Radiografía & Calibración",
+            Some((&cal_badge, cal_color)),
+            true,
+            |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Abrir Rx…").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_title("Seleccionar telerradiografía (PNG / JPG / HEIC)")
+                            .add_filter(
+                                "Imágenes",
+                                &["png", "jpg", "jpeg", "heic", "heif", "PNG", "JPG", "JPEG", "HEIC", "HEIF"],
+                            )
+                            .pick_file()
+                    {
+                        ceph.load_image_from_path(ui.ctx(), &path);
+                    }
                     let cal_active = ceph.tool == CephTool::CalibrateRuler;
                     if ui.selectable_label(cal_active, "Regla 2 pts").clicked() {
                         ceph.tool = if cal_active {
@@ -398,281 +409,231 @@ pub fn draw_ceph_side_panel(ui: &mut Ui, ceph: &mut CephUiState) {
                         };
                     }
                 });
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Longitud regla (mm):").size(11.5));
-                ui.add(
-                    egui::DragValue::new(&mut ceph.ruler_known_mm)
-                        .speed(0.5)
-                        .range(1.0..=100.0)
-                        .suffix(" mm"),
-                );
-            });
-            match ceph.calibration {
-                Some(cal) => ui.label(
-                    RichText::new(format!("Escala: {:.2} px/mm", cal.pixels_per_mm))
-                        .size(11.5)
-                        .color(ACCENT_EMERALD),
-                ),
-                None => ui.label(
-                    RichText::new("Sin calibrar: solo ángulos (marca 2 puntos en la regla)")
-                        .size(11.0)
-                        .color(ACCENT_AMBER),
-                ),
-            };
-        });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Longitud regla:").size(11.5).color(TEXT_MUTED));
+                    ui.add(
+                        egui::DragValue::new(&mut ceph.ruler_known_mm)
+                            .speed(0.5)
+                            .range(1.0..=100.0)
+                            .suffix(" mm"),
+                    );
+                });
+                if ceph.calibration.is_none() {
+                    ui.label(
+                        RichText::new("Sin calibrar: solo ángulos (marca 2 puntos en la regla).")
+                            .size(10.5)
+                            .color(ACCENT_AMBER),
+                    );
+                }
+            },
+        );
 
-        ui.add_space(8.0);
+        // 2. Auto-trazado IA & Puntos anatómicos
+        let pts_badge = format!("{}/{}", ceph.points.len(), ALL_LANDMARKS.len());
+        inspector_section(
+            ui,
+            "ceph_sec_points",
+            "Auto-trazado IA & Puntos",
+            Some((&pts_badge, ACCENT_TEAL)),
+            true,
+            |ui| {
+                let model_ready = !ceph.onnx_model_path.trim().is_empty()
+                    && Path::new(ceph.onnx_model_path.trim()).exists();
+                let downloading = ceph.download_rx.is_some();
+                let tracing = ceph.trace_rx.is_some();
 
-        // 2. Auto-tracing (CEPHA29 ONNX / Local)
-        card_frame(ui, |ui| {
-            let model_ready = !ceph.onnx_model_path.trim().is_empty()
-                && Path::new(ceph.onnx_model_path.trim()).exists();
-            let downloading = ceph.download_rx.is_some();
-            let tracing = ceph.trace_rx.is_some();
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Auto-trazado (ONNX)").strong().size(12.5));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if model_ready {
-                        let btn_label = if tracing { "Trazando…" } else { "Auto-trazar" };
+                if model_ready {
+                    ui.horizontal(|ui| {
+                        let btn_label = if tracing { "Trazando…" } else { "Auto-trazar (CEPHA29)" };
                         if ui
                             .add_enabled(ceph.image_bytes.is_some() && !tracing, egui::Button::new(btn_label))
                             .clicked()
                         {
                             ceph.run_auto_trace(ui.ctx());
                         }
-                    }
-                });
-            });
-
-            if !model_ready {
-                ui.label(
-                    RichText::new(
-                        "Para usar auto-trazado local, descarga el modelo CEPHA29 (~28 MB) una sola vez o selecciona un .onnx:",
-                    )
-                    .size(11.5)
-                    .color(ACCENT_AMBER),
-                );
-                ui.horizontal(|ui| {
-                    let dl_label = if downloading {
-                        "Descargando…"
-                    } else {
-                        "Descargar modelo CEPHA29"
-                    };
-                    if ui
-                        .add_enabled(!downloading, egui::Button::new(dl_label))
-                        .clicked()
-                    {
-                        ceph.start_cepha29_download(ui.ctx());
-                    }
-                    if ui.button("Seleccionar .onnx…").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("ONNX", &["onnx"])
-                            .pick_file()
-                    {
-                        ceph.onnx_model_path = path.display().to_string();
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("✓ Modelo CEPHA29 listo (local)")
-                            .size(11.5)
-                            .color(ACCENT_EMERALD),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Cambiar…").clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .add_filter("ONNX", &["onnx"])
-                                .pick_file()
-                        {
-                            ceph.onnx_model_path = path.display().to_string();
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.checkbox(&mut ceph.show_lines, "Planos");
+                        });
                     });
-                });
-            }
+                } else {
+                    ui.horizontal(|ui| {
+                        let dl_label = if downloading { "Descargando…" } else { "Descargar CEPHA29" };
+                        if ui.add_enabled(!downloading, egui::Button::new(dl_label)).clicked() {
+                            ceph.start_cepha29_download(ui.ctx());
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.checkbox(&mut ceph.show_lines, "Planos");
+                        });
+                    });
+                }
 
-            ui.label(RichText::new(CEPHA29_ATTRIBUTION).size(10.0).color(TEXT_MUTED));
-            if let Some(ref msg) = ceph.status {
-                ui.label(RichText::new(msg).size(11.0).color(ACCENT_TEAL));
-            }
-        });
-
-        ui.add_space(8.0);
-
-        // 3. Landmarks selector (PT & Xi highlighted)
-        card_frame(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Puntos anatómicos").strong().size(12.5));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut ceph.show_lines, "Planos");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("ceph_landmark_select")
+                        .selected_text(match ceph.active_landmark {
+                            Some(id) => {
+                                let info = id.info();
+                                format!("{} — {}", info.code, info.name)
+                            }
+                            None => "Seleccionar punto… (navegar)".to_string(),
+                        })
+                        .width(215.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(ceph.active_landmark.is_none(), "Ninguno (solo navegar)")
+                                .clicked()
+                            {
+                                ceph.active_landmark = None;
+                            }
+                            for info in ALL_LANDMARKS {
+                                let placed = ceph.points.contains_key(&info.id);
+                                let check = if placed { " ✓" } else { "" };
+                                let label = format!("{} — {}{check}", info.code, info.name);
+                                if ui
+                                    .selectable_label(ceph.active_landmark == Some(info.id), label)
+                                    .clicked()
+                                {
+                                    ceph.active_landmark = Some(info.id);
+                                    ceph.tool = CephTool::PlaceLandmark;
+                                }
+                            }
+                        });
                     if !ceph.points.is_empty() && ui.small_button("Limpiar").clicked() {
                         ceph.push_undo();
                         ceph.points.clear();
                         ceph.confidences.clear();
                     }
                 });
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Prioritarios:").size(11.0).color(TEXT_MUTED));
-                if ui
-                    .selectable_label(ceph.active_landmark == Some(LandmarkId::PT), "★ PT")
-                    .clicked()
-                {
-                    ceph.active_landmark = if ceph.active_landmark == Some(LandmarkId::PT) {
-                        None
-                    } else {
-                        Some(LandmarkId::PT)
-                    };
-                    ceph.tool = CephTool::PlaceLandmark;
-                }
-                if ui
-                    .selectable_label(ceph.active_landmark == Some(LandmarkId::Xi), "★ Xi")
-                    .clicked()
-                {
-                    ceph.active_landmark = if ceph.active_landmark == Some(LandmarkId::Xi) {
-                        None
-                    } else {
-                        Some(LandmarkId::Xi)
-                    };
-                    ceph.tool = CephTool::PlaceLandmark;
-                }
-                if ceph.active_landmark.is_some() && ui.small_button("Soltar").clicked() {
-                    ceph.active_landmark = None;
-                }
-            });
-            ui.add_space(4.0);
-            egui::ComboBox::from_id_salt("ceph_landmark_select")
-                .selected_text(match ceph.active_landmark {
-                    Some(id) => {
-                        let info = id.info();
-                        if info.priority_manual {
-                            format!("★ {} — {}", info.code, info.name)
-                        } else {
-                            format!("{} — {}", info.code, info.name)
-                        }
-                    }
-                    None => "Seleccionar punto… (ninguno activo)".to_string(),
-                })
-                .width(290.0)
-                .show_ui(ui, |ui| {
-                    if ui
-                        .selectable_label(ceph.active_landmark.is_none(), "Ninguno (solo navegar)")
-                        .clicked()
-                    {
-                        ceph.active_landmark = None;
-                    }
-                    for info in ALL_LANDMARKS {
-                        let placed = ceph.points.contains_key(&info.id);
-                        let prefix = if info.priority_manual { "★ " } else { "" };
-                        let check = if placed { " ✓" } else { "" };
-                        let label = format!("{prefix}{} — {}{check}", info.code, info.name);
-                        if ui
-                            .selectable_label(ceph.active_landmark == Some(info.id), label)
-                            .clicked()
-                        {
-                            ceph.active_landmark = Some(info.id);
-                            ceph.tool = CephTool::PlaceLandmark;
-                        }
-                    }
-                });
-            ui.label(
-                RichText::new(format!(
-                    "Marcados: {}/{} (★ PT y Xi prioritarios manuales)",
-                    ceph.points.len(),
-                    ALL_LANDMARKS.len()
-                ))
-                .size(11.0)
-                .color(TEXT_MUTED),
-            );
-        });
 
-        ui.add_space(8.0);
-
-        // 3. Clinical panels (Steiner, Ricketts, Palatal/Soft, Björk)
-        for panel in [
-            CephPanel::Steiner,
-            CephPanel::Ricketts,
-            CephPanel::PalatalAndSoftTissue,
-            CephPanel::BjorkJarabak,
-        ] {
-            card_frame(ui, |ui| {
-                ui.label(RichText::new(panel.title()).strong().size(12.5));
-                ui.add_space(4.0);
-                for m in report.by_panel(panel) {
+                // Compact quick-picks for Ricketts manual points not predicted by CEPHA29
+                let ricketts_manual = [LandmarkId::PT, LandmarkId::Xi, LandmarkId::Ba, LandmarkId::Pm];
+                let missing_any = ricketts_manual.iter().any(|id| !ceph.points.contains_key(id));
+                if missing_any {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(m.name).size(11.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if let Some(norm) = m.norm {
-                                ui.label(RichText::new(norm.label).size(10.5).color(TEXT_MUTED));
-                            }
-                            let (txt, color) = match m.value {
-                                Some(v) => {
-                                    let c = match m.is_within_norm() {
-                                        Some(true) => ACCENT_EMERALD,
-                                        Some(false) => ACCENT_ROSE,
-                                        None => ACCENT_TEAL,
-                                    };
-                                    (format!("{v:.1}{}", m.unit), c)
-                                }
-                                None => ("—".to_string(), TEXT_MUTED),
+                        ui.label(RichText::new("Manuales Ricketts:").size(10.5).color(TEXT_MUTED));
+                        for id in ricketts_manual {
+                            let placed = ceph.points.contains_key(&id);
+                            let txt = if placed {
+                                format!("{} ✓", id.info().code)
+                            } else {
+                                id.info().code.to_string()
                             };
-                            ui.label(RichText::new(txt).strong().size(11.5).color(color));
-                        });
+                            if ui.selectable_label(ceph.active_landmark == Some(id), txt).clicked() {
+                                ceph.active_landmark = if ceph.active_landmark == Some(id) {
+                                    None
+                                } else {
+                                    Some(id)
+                                };
+                                ceph.tool = CephTool::PlaceLandmark;
+                            }
+                        }
                     });
                 }
-            });
-            ui.add_space(6.0);
+
+                if let Some(ref msg) = ceph.status {
+                    ui.label(RichText::new(msg).size(10.5).color(ACCENT_TEAL));
+                }
+            },
+        );
+
+        // 3. Clinical panels (Steiner & Ricketts open by default; Palatal & Björk collapsed)
+        for (panel, default_open) in [
+            (CephPanel::Steiner, true),
+            (CephPanel::Ricketts, true),
+            (CephPanel::PalatalAndSoftTissue, false),
+            (CephPanel::BjorkJarabak, false),
+        ] {
+            let items: Vec<_> = report.by_panel(panel).collect();
+            let measured = items.iter().filter(|m| m.value.is_some()).count();
+            let badge = format!("{measured}/{}", items.len());
+            inspector_section(
+                ui,
+                &format!("ceph_panel_{panel:?}"),
+                panel.title(),
+                Some((&badge, if measured > 0 { ACCENT_EMERALD } else { TEXT_MUTED })),
+                default_open,
+                |ui| {
+                    for m in items {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(m.name).size(11.5));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if let Some(norm) = m.norm {
+                                    ui.label(RichText::new(norm.label).size(10.0).color(TEXT_MUTED));
+                                }
+                                let (txt, color) = match m.value {
+                                    Some(v) => {
+                                        let c = match m.is_within_norm() {
+                                            Some(true) => ACCENT_EMERALD,
+                                            Some(false) => ACCENT_ROSE,
+                                            None => ACCENT_TEAL,
+                                        };
+                                        (format!("{v:.1}{}", m.unit), c)
+                                    }
+                                    None => ("—".to_string(), TEXT_MUTED),
+                                };
+                                ui.label(RichText::new(txt).strong().size(11.5).color(color));
+                            });
+                        });
+                    }
+                },
+            );
         }
 
         // 4. Export Markdown / PDF
-        card_frame(ui, |ui| {
-            ui.label(RichText::new("Exportar informe").strong().size(12.5));
-            if ceph.show_xi_warning {
-                ui.label(
-                    RichText::new("Falta marcar Xi (necesario para Altura facial inf. y Arco mandibular). Pulsa de nuevo para exportar igual.")
-                        .size(11.0)
-                        .color(ACCENT_AMBER),
-                );
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Exportar Markdown…").clicked() {
-                    if !ceph.points.contains_key(&LandmarkId::Xi) && !ceph.show_xi_warning {
-                        ceph.show_xi_warning = true;
-                        ceph.active_landmark = Some(LandmarkId::Xi);
-                    } else {
-                        ceph.show_xi_warning = false;
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("informe_cefalometrico.md")
-                            .add_filter("Markdown", &["md"])
-                            .save_file()
-                        {
-                            let md = export_markdown(&report, ceph.calibration);
-                            let _ = std::fs::write(&path, md);
-                            ceph.status = Some("Informe Markdown exportado.".into());
+        inspector_section(
+            ui,
+            "ceph_sec_export",
+            "Exportar Informe",
+            Some(("MD · PDF", TEXT_MUTED)),
+            false,
+            |ui| {
+                if ceph.show_xi_warning {
+                    ui.label(
+                        RichText::new("Falta marcar Xi (necesario para Altura facial inf. y Arco mandibular). Pulsa de nuevo para exportar igual.")
+                            .size(10.5)
+                            .color(ACCENT_AMBER),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Markdown (.md)…").clicked() {
+                        if !ceph.points.contains_key(&LandmarkId::Xi) && !ceph.show_xi_warning {
+                            ceph.show_xi_warning = true;
+                            ceph.active_landmark = Some(LandmarkId::Xi);
+                        } else {
+                            ceph.show_xi_warning = false;
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("informe_cefalometrico.md")
+                                .add_filter("Markdown", &["md"])
+                                .save_file()
+                            {
+                                let md = export_markdown(&report, ceph.calibration);
+                                let _ = std::fs::write(&path, md);
+                                ceph.status = Some("Informe Markdown exportado.".into());
+                            }
                         }
                     }
-                }
-                if ui.button("Exportar PDF…").clicked() {
-                    if !ceph.points.contains_key(&LandmarkId::Xi) && !ceph.show_xi_warning {
-                        ceph.show_xi_warning = true;
-                        ceph.active_landmark = Some(LandmarkId::Xi);
-                    } else {
-                        ceph.show_xi_warning = false;
-                        if let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("informe_cefalometrico.pdf")
-                            .add_filter("PDF", &["pdf"])
-                            .save_file()
-                        {
-                            let pdf = export_pdf_bytes(&report, ceph.calibration);
-                            let _ = std::fs::write(&path, pdf);
-                            ceph.status = Some("Informe PDF exportado.".into());
+                    if ui.button("PDF (.pdf)…").clicked() {
+                        if !ceph.points.contains_key(&LandmarkId::Xi) && !ceph.show_xi_warning {
+                            ceph.show_xi_warning = true;
+                            ceph.active_landmark = Some(LandmarkId::Xi);
+                        } else {
+                            ceph.show_xi_warning = false;
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name("informe_cefalometrico.pdf")
+                                .add_filter("PDF", &["pdf"])
+                                .save_file()
+                            {
+                                let pdf = export_pdf_bytes(&report, ceph.calibration);
+                                let _ = std::fs::write(&path, pdf);
+                                ceph.status = Some("Informe PDF exportado.".into());
+                            }
                         }
                     }
-                }
-            });
-        });
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(CEPHA29_ATTRIBUTION).size(9.5).color(TEXT_MUTED));
+            },
+        );
     });
 }
 
@@ -687,7 +648,12 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
         let is_img = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"));
+            .is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "jpg" | "jpeg" | "heic" | "heif"
+                )
+            });
         if is_img {
             ceph.load_image_from_path(ui.ctx(), path);
         }
@@ -967,11 +933,4 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
     }
 }
 
-fn card_frame(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, add_contents);
-}
+

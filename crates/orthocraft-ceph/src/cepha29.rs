@@ -1,7 +1,8 @@
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use image::imageops::FilterType;
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 
@@ -57,13 +58,30 @@ pub struct Cepha29OnnxDetector {
     session: Mutex<Session>,
 }
 
+static CEPH_ORT_ENV: OnceLock<Environment> = OnceLock::new();
+static CEPH_ORT_LOCK: Mutex<()> = Mutex::new(());
+
 impl Cepha29OnnxDetector {
     pub fn from_file(path: &Path) -> Result<Self, DetectorError> {
-        let env = ort::init()
-            .with_name("OrthoCraft")
-            .build()
-            .map_err(|e| DetectorError::ExecutionFailed(e.to_string()))?;
-        let session = Session::builder(&env)
+        let env = if let Some(e) = CEPH_ORT_ENV.get() {
+            e
+        } else {
+            let _guard = CEPH_ORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = CEPH_ORT_ENV.get() {
+                e
+            } else {
+                let created = ort::init()
+                    .with_name("OrthoCraft")
+                    .build()
+                    .map_err(|e| DetectorError::ExecutionFailed(e.to_string()))?;
+                CEPH_ORT_ENV.get_or_init(|| created)
+            }
+        };
+        Self::from_file_with_env(path, env)
+    }
+
+    pub fn from_file_with_env(path: &Path, env: &Environment) -> Result<Self, DetectorError> {
+        let session = Session::builder(env)
             .map_err(|e| DetectorError::ExecutionFailed(e.to_string()))?
             .with_intra_threads(4)
             .map_err(|e| DetectorError::ExecutionFailed(e.to_string()))?

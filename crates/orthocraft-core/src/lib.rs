@@ -17,7 +17,7 @@ pub mod stl;
 pub use bvh::{MeshBvh, Ray, RaycastHit};
 pub use mesh::{Aabb, ArchKind, MeshError, TriangleMesh};
 #[cfg(feature = "onnx")]
-pub use onnx_seg::segment_mesh_onnx;
+pub use onnx_seg::{segment_mesh_onnx, shared_ort_env};
 pub use registration::{
     IcpConfig, IcpResult, compute_vertex_distances_mm, distance_to_heatmap_rgb,
     kabsch_rigid_transform, trimmed_icp,

@@ -100,30 +100,10 @@ impl MeshSegmentation {
     /// Computes the 3D crown mesiodistal chords, arch perimeter curve, and transverse chords
     /// so the clinician can visually verify arch discrepancy & widths directly on the STL.
     pub fn compute_arch_analysis(&self, mesh: &TriangleMesh, kind: ArchKind) -> ArchAnalysisOverlay {
-        let sz = mesh.aabb.size();
-        let y_up = sz.y < sz.z && sz.y < sz.x;
-
-        let mut grouped: HashMap<u8, Vec<DVec3>> = HashMap::new();
-        for (&pos, &lbl) in mesh.positions.iter().zip(self.vertex_labels.iter()) {
-            if lbl != LABEL_GINGIVA {
-                grouped.entry(lbl).or_default().push(pos);
-            }
-        }
-
-        let arch_center = if y_up {
-            DVec3::new(
-                mesh.aabb.center().x,
-                mesh.aabb.center().y,
-                mesh.aabb.center().z - sz.z * 0.25,
-            )
-        } else {
-            DVec3::new(
-                mesh.aabb.center().x,
-                mesh.aabb.center().y - sz.y * 0.25,
-                mesh.aabb.center().z,
-            )
+        let fdi_14: &[u8] = match kind {
+            ArchKind::Upper => &UPPER_FDI_14,
+            ArchKind::Lower => &LOWER_FDI_14,
         };
-
         let fdi_10: &[u8] = match kind {
             ArchKind::Upper => &[15, 14, 13, 12, 11, 21, 22, 23, 24, 25],
             ArchKind::Lower => &[45, 44, 43, 42, 41, 31, 32, 33, 34, 35],
@@ -137,53 +117,39 @@ impl MeshSegmentation {
             ArchKind::Lower => (43u8, 33u8, 46u8, 36u8),
         };
 
-        let mut centroids: HashMap<u8, DVec3> = HashMap::new();
+        let (centroids, crown_points) = compute_clean_crown_clusters(mesh, &self.vertex_labels);
         let mut crown_chords = Vec::new();
 
-        for (&fdi, pts) in &grouped {
+        for (pos_idx, &fdi) in fdi_14.iter().enumerate() {
+            if !fdi_12.contains(&fdi) {
+                continue;
+            }
+            let Some(&mean) = centroids.get(&fdi) else {
+                continue;
+            };
+            let Some(pts) = crown_points.get(&fdi) else {
+                continue;
+            };
             if pts.len() < 4 {
                 continue;
             }
-            let mean = pts.iter().copied().sum::<DVec3>() / (pts.len() as f64);
-            centroids.insert(fdi, mean);
 
-            let tangent = if y_up {
-                let radial = DVec3::new(mean.x - arch_center.x, 0.0, mean.z - arch_center.z)
-                    .normalize_or_zero();
-                if radial.length_squared() > 0.5 {
-                    DVec3::new(-radial.z, 0.0, radial.x)
-                } else {
-                    DVec3::X
-                }
-            } else {
-                let radial = DVec3::new(mean.x - arch_center.x, mean.y - arch_center.y, 0.0)
-                    .normalize_or_zero();
-                if radial.length_squared() > 0.5 {
-                    DVec3::new(-radial.y, radial.x, 0.0)
-                } else {
-                    DVec3::X
-                }
-            };
+            let tangent = neighbor_mesiodistal_tangent(fdi_14, pos_idx, &centroids, mesh);
+            let mut projs: Vec<f64> = pts.iter().map(|&p| (p - mean).dot(tangent)).collect();
+            projs.sort_by(|a, b| a.total_cmp(b));
 
-            let mut min_t = f64::INFINITY;
-            let mut max_t = f64::NEG_INFINITY;
-            for &p in pts {
-                let proj = (p - mean).dot(tangent);
-                min_t = min_t.min(proj);
-                max_t = max_t.max(proj);
-            }
+            // Trim 1.5% extreme vertices at each end to ignore stray gingival/interproximal noise
+            let trim = ((projs.len() as f64) * 0.015).floor() as usize;
+            let min_t = projs[trim.min(projs.len() - 1)];
+            let max_t = projs[projs.len().saturating_sub(1 + trim)];
             let width = (max_t - min_t).max(0.0);
-            if width > 1.5 && width < 18.0 && fdi_12.contains(&fdi) {
+
+            if width > 2.5 && width < 15.5 {
                 let p_a = mean + tangent * min_t;
                 let p_b = mean + tangent * max_t;
                 crown_chords.push((fdi, p_a, p_b, width));
             }
         }
-
-        // Order crown chords along the arch (right 1st molar -> left 1st molar)
-        crown_chords.sort_by_key(|(fdi, _, _, _)| {
-            fdi_12.iter().position(|&x| x == *fdi).unwrap_or(99)
-        });
 
         let required_space_mm: f64 = crown_chords
             .iter()
@@ -202,11 +168,10 @@ impl MeshSegmentation {
         for seg in arch_perimeter_curve.windows(2) {
             available_space_mm += (seg[1] - seg[0]).length();
         }
-        // Add half-widths of the two terminal 2nd premolars to span distal-of-5 to distal-of-5
-        if let Some((_, _, _, w_first)) = crown_chords.first() {
+        if let Some((_, _, _, w_first)) = crown_chords.iter().find(|(f, _, _, _)| fdi_10.first() == Some(f)) {
             available_space_mm += w_first * 0.5;
         }
-        if let Some((_, _, _, w_last)) = crown_chords.last() {
+        if let Some((_, _, _, w_last)) = crown_chords.iter().find(|(f, _, _, _)| fdi_10.last() == Some(f)) {
             available_space_mm += w_last * 0.5;
         }
 
@@ -526,67 +491,110 @@ fn triangle_to_vertex_labels(mesh: &TriangleMesh, tri_labels: &[u8]) -> Vec<u8> 
         .collect()
 }
 
-/// Computes the mesiodistal width (mm) of each detected FDI tooth along the local arch tangent.
-pub fn compute_tooth_widths_mm(mesh: &TriangleMesh, vertex_labels: &[u8]) -> Vec<(u8, f64)> {
-    let mut grouped: HashMap<u8, Vec<DVec3>> = HashMap::new();
+/// Filters out isolated stray label specks (e.g. a small mislabeled patch on a neighboring tooth)
+/// by keeping only vertices within a robust radius around each tooth's median centroid.
+fn compute_clean_crown_clusters(
+    mesh: &TriangleMesh,
+    vertex_labels: &[u8],
+) -> (HashMap<u8, DVec3>, HashMap<u8, Vec<DVec3>>) {
+    let mut raw: HashMap<u8, Vec<DVec3>> = HashMap::new();
     for (&pos, &lbl) in mesh.positions.iter().zip(vertex_labels.iter()) {
         if lbl != LABEL_GINGIVA {
-            grouped.entry(lbl).or_default().push(pos);
+            raw.entry(lbl).or_default().push(pos);
         }
     }
 
+    let mut centroids = HashMap::new();
+    let mut clean = HashMap::new();
+
+    for (fdi, pts) in raw {
+        if pts.len() < 4 {
+            continue;
+        }
+        // Component-wise median is immune to stray outlier patches on neighboring teeth
+        let mut xs: Vec<f64> = pts.iter().map(|p| p.x).collect();
+        let mut ys: Vec<f64> = pts.iter().map(|p| p.y).collect();
+        let mut zs: Vec<f64> = pts.iter().map(|p| p.z).collect();
+        xs.sort_by(|a, b| a.total_cmp(b));
+        ys.sort_by(|a, b| a.total_cmp(b));
+        zs.sort_by(|a, b| a.total_cmp(b));
+        let mid = pts.len() / 2;
+        let med = DVec3::new(xs[mid], ys[mid], zs[mid]);
+
+        // Keep vertices within 8.5 mm of the crown's median (discards distant outlier islands)
+        let filtered: Vec<DVec3> = pts
+            .into_iter()
+            .filter(|&p| (p - med).length_squared() <= 8.5 * 8.5)
+            .collect();
+        if filtered.len() < 4 {
+            continue;
+        }
+        let mean = filtered.iter().copied().sum::<DVec3>() / (filtered.len() as f64);
+        centroids.insert(fdi, mean);
+        clean.insert(fdi, filtered);
+    }
+
+    (centroids, clean)
+}
+
+/// Computes the true mesiodistal tangent of tooth `fdi_order[idx]` using its neighboring teeth's
+/// centroids projected onto the horizontal occlusal plane.
+fn neighbor_mesiodistal_tangent(
+    fdi_order: &[u8],
+    idx: usize,
+    centroids: &HashMap<u8, DVec3>,
+    mesh: &TriangleMesh,
+) -> DVec3 {
     let sz = mesh.aabb.size();
     let y_up = sz.y < sz.z && sz.y < sz.x;
-    let arch_center = if y_up {
-        DVec3::new(
-            mesh.aabb.center().x,
-            mesh.aabb.center().y,
-            mesh.aabb.center().z - sz.z * 0.25,
-        )
-    } else {
-        DVec3::new(
-            mesh.aabb.center().x,
-            mesh.aabb.center().y - sz.y * 0.25,
-            mesh.aabb.center().z,
-        )
+    let project_horiz = |v: DVec3| -> DVec3 {
+        if y_up {
+            DVec3::new(v.x, 0.0, v.z)
+        } else {
+            DVec3::new(v.x, v.y, 0.0)
+        }
     };
 
-    let mut widths: Vec<(u8, f64)> = grouped
-        .into_iter()
-        .filter_map(|(fdi, pts)| {
-            if pts.len() < 4 {
-                return None;
-            }
-            let mean = pts.iter().copied().sum::<DVec3>() / (pts.len() as f64);
-            let tangent = if y_up {
-                let radial = DVec3::new(mean.x - arch_center.x, 0.0, mean.z - arch_center.z)
-                    .normalize_or_zero();
-                if radial.length_squared() > 0.5 {
-                    DVec3::new(-radial.z, 0.0, radial.x)
-                } else {
-                    DVec3::X
-                }
-            } else {
-                let radial = DVec3::new(mean.x - arch_center.x, mean.y - arch_center.y, 0.0)
-                    .normalize_or_zero();
-                if radial.length_squared() > 0.5 {
-                    DVec3::new(-radial.y, radial.x, 0.0)
-                } else {
-                    DVec3::X
-                }
-            };
+    let prev = (0..idx).rev().find_map(|i| centroids.get(&fdi_order[i]).copied());
+    let next = (idx + 1..fdi_order.len()).find_map(|i| centroids.get(&fdi_order[i]).copied());
+    let cur = centroids.get(&fdi_order[idx]).copied();
 
-            let mut min_t = f64::INFINITY;
-            let mut max_t = f64::NEG_INFINITY;
-            for p in pts {
-                let proj = (p - mean).dot(tangent);
-                min_t = min_t.min(proj);
-                max_t = max_t.max(proj);
-            }
+    let dir = match (prev, cur, next) {
+        (Some(p), _, Some(n)) => project_horiz(n - p),
+        (Some(p), Some(c), None) => project_horiz(c - p),
+        (None, Some(c), Some(n)) => project_horiz(n - c),
+        _ => DVec3::X,
+    };
+
+    if dir.length_squared() > 1e-6 {
+        dir.normalize()
+    } else {
+        DVec3::X
+    }
+}
+
+/// Computes the mesiodistal width (mm) of each detected FDI tooth along the neighbor-to-neighbor arch tangent.
+pub fn compute_tooth_widths_mm(mesh: &TriangleMesh, vertex_labels: &[u8]) -> Vec<(u8, f64)> {
+    let (centroids, clean) = compute_clean_crown_clusters(mesh, vertex_labels);
+    let mut widths = Vec::new();
+
+    for fdi_order in [&UPPER_FDI_14[..], &LOWER_FDI_14[..]] {
+        for (idx, &fdi) in fdi_order.iter().enumerate() {
+            let (Some(&mean), Some(pts)) = (centroids.get(&fdi), clean.get(&fdi)) else {
+                continue;
+            };
+            let tangent = neighbor_mesiodistal_tangent(fdi_order, idx, &centroids, mesh);
+            let mut projs: Vec<f64> = pts.iter().map(|&p| (p - mean).dot(tangent)).collect();
+            projs.sort_by(|a, b| a.total_cmp(b));
+            let trim = ((projs.len() as f64) * 0.015).floor() as usize;
+            let min_t = projs[trim.min(projs.len() - 1)];
+            let max_t = projs[projs.len().saturating_sub(1 + trim)];
             let width = (max_t - min_t).max(0.0);
-            (width > 1.5 && width < 18.0).then_some((fdi, width))
-        })
-        .collect();
+            if width > 2.5 && width < 15.5 {
+                widths.push((fdi, width));
+            }
+        }
+    }
 
     widths.sort_by_key(|(fdi, _)| *fdi);
     widths

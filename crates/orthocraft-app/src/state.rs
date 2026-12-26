@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::ceph_ui::CephUiState;
 use crate::photos_ui::PhotosUiState;
@@ -20,10 +22,29 @@ use orthocraft_render::{
     ArchRenderState, CameraPreset, MeshGpuHandle, OrbitCamera, UpAxis,
     renderer::{remove_mesh, update_mesh_vertices, upload_mesh, upload_mesh_with_colors},
 };
-use orthocraft_vault::{PatientRecord, PatientVault, VisitRecord, VisitSnapshot};
+use orthocraft_vault::{
+    PatientRecord, PatientVault, VisitRecord, VisitSnapshot, delete_patient_media,
+    load_arch_segmentation_cache, save_arch_segmentation_cache, store_patient_media,
+};
+
+/// Engine that produced the current crown segmentation on an arch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentationSource {
+    OnnxAi,
+    GeometricFallback,
+}
+
+/// Message sent from background `iMeshSegNet` ONNX worker threads back to the UI thread.
+pub struct BgSegResult {
+    pub kind: ArchKind,
+    pub generation: u64,
+    pub apply_colors_immediately: bool,
+    pub result: Result<MeshSegmentation, String>,
+}
 
 /// In-memory clinical state for a single loaded arch.
 pub struct LoadedArch {
+    pub generation: u64,
     pub source_path: Option<String>,
     pub mesh: TriangleMesh,
     pub bvh: MeshBvh,
@@ -33,6 +54,7 @@ pub struct LoadedArch {
     pub color: [f32; 3],
     pub using_vertex_colors: bool,
     pub segmentation: Option<MeshSegmentation>,
+    pub seg_source: Option<SegmentationSource>,
     pub analysis_overlay: Option<ArchAnalysisOverlay>,
 }
 
@@ -53,12 +75,9 @@ pub enum ToolMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SideTab {
-    ModelsAndRuler,
-    Orthodontics,
-    RegistrationIcp,
-    Segmentation,
-    Simulator,
+pub enum OrthoMeasureMode {
+    Automatic,
+    Manual,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +90,7 @@ pub enum UndoAction3D {
     SegmentationChanged { kind: ArchKind, prev_labels: Option<Vec<u8>> },
     ManualCrownPending,
     ManualCrownAdded { arch: ArchKind, fdi: u8 },
+    CrownsSnapshot(Vec<(ArchKind, u8, DVec3, DVec3)>),
 }
 
 pub const UPPER_BOLTON_12: [u8; 12] = [16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26];
@@ -84,7 +104,6 @@ pub struct AppState {
     pub lower: Option<LoadedArch>,
     pub camera: OrbitCamera,
     pub tool_mode: ToolMode,
-    pub active_tab: SideTab,
     pub ceph_ui: CephUiState,
     pub photos_ui: PhotosUiState,
     pub undo_3d_stack: Vec<UndoAction3D>,
@@ -121,11 +140,14 @@ pub struct AppState {
     pub bolton: BoltonInput,
     pub show_analysis_overlay: bool,
 
-    // Guided manual crown mesiodistal measurement (Bolton 6/12 & Discrepancy)
+    // Guided manual / editable automatic crown mesiodistal points (Bolton 6/12 & Discrepancy)
+    pub ortho_measure_mode: OrthoMeasureMode,
     pub manual_crown_arch: ArchKind,
     pub manual_crown_idx: usize,
     pub manual_crown_pending: Option<DVec3>,
     pub manual_crowns: Vec<(ArchKind, u8, DVec3, DVec3)>,
+    /// Currently dragged crown endpoint `(index_in_manual_crowns, is_second_point)`.
+    pub dragging_crown_pt: Option<(usize, bool)>,
 
     // ICP Registration & Heatmap
     pub icp_moving_arch: ArchKind,
@@ -137,11 +159,18 @@ pub struct AppState {
     pub heatmap_max_mm: f32,
     pub last_vertex_distances: Option<Vec<f32>>,
 
-    // Crown Segmentation (Etapa 2)
+    // Crown Segmentation (Etapa 2) + Automatic background ONNX pipeline
     pub seg_target_arch: ArchKind,
     pub seg_onnx_path: String,
     pub seg_brush_label: u8,
     pub seg_brush_radius_mm: f64,
+    pub auto_segment_on_load: bool,
+    pub seg_bg_tx: mpsc::Sender<BgSegResult>,
+    pub seg_bg_rx: mpsc::Receiver<BgSegResult>,
+    pub seg_running_upper: bool,
+    pub seg_running_lower: bool,
+    pub seg_generation_counter: u64,
+    pub pending_sim_after_seg: Option<ArchKind>,
 
     // Chairside Outcome Simulator (Fase 3)
     pub sim_arch: ArchKind,
@@ -154,8 +183,11 @@ pub struct AppState {
     pub sim_upper: Option<AlignmentSimulation>,
     pub sim_lower: Option<AlignmentSimulation>,
 
-    // First-run AI model setup modal
+    // Welcome screen & First-run AI model setup modal
+    pub show_welcome: bool,
     pub show_model_setup: bool,
+    pub logo_texture: Option<eframe::egui::TextureHandle>,
+    pub models_stl_auto_collapsed: bool,
 
     pub status_message: Option<String>,
 }
@@ -163,7 +195,6 @@ pub struct AppState {
 impl AppState {
     pub fn new(wgpu_state: Option<RenderState>) -> Self {
         let ceph_ui = CephUiState::default();
-        let cepha29_missing = ceph_ui.onnx_model_path.trim().is_empty();
         let default_imesh = dirs::data_local_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join("OrthoCraft")
@@ -174,15 +205,14 @@ impl AppState {
         } else {
             String::new()
         };
-        let imesh_missing = seg_onnx_path.is_empty();
+        let (seg_bg_tx, seg_bg_rx) = mpsc::channel();
         Self {
-            workspace_mode: WorkspaceMode::Models3D,
+            workspace_mode: WorkspaceMode::Cephalometry2D,
             wgpu_state,
             upper: None,
             lower: None,
             camera: OrbitCamera::default(),
             tool_mode: ToolMode::Navigate,
-            active_tab: SideTab::ModelsAndRuler,
             ceph_ui,
             photos_ui: PhotosUiState::default(),
             undo_3d_stack: Vec::new(),
@@ -210,10 +240,12 @@ impl AppState {
             lower_avail_link: None,
             bolton: BoltonInput::default(),
             show_analysis_overlay: true,
+            ortho_measure_mode: OrthoMeasureMode::Automatic,
             manual_crown_arch: ArchKind::Upper,
             manual_crown_idx: 0,
             manual_crown_pending: None,
             manual_crowns: Vec::new(),
+            dragging_crown_pt: None,
             icp_moving_arch: ArchKind::Lower,
             icp_trim_ratio: 0.80,
             icp_pairs_moving: Vec::new(),
@@ -226,6 +258,13 @@ impl AppState {
             seg_onnx_path,
             seg_brush_label: LABEL_GINGIVA,
             seg_brush_radius_mm: 2.5,
+            auto_segment_on_load: true,
+            seg_bg_tx,
+            seg_bg_rx,
+            seg_running_upper: false,
+            seg_running_lower: false,
+            seg_generation_counter: 0,
+            pending_sim_after_seg: None,
             sim_arch: ArchKind::Upper,
             sim_arch_form: ArchForm::Ovoid,
             sim_progress: 0.0,
@@ -235,7 +274,10 @@ impl AppState {
             sim_stages: 12,
             sim_upper: None,
             sim_lower: None,
-            show_model_setup: cepha29_missing || imesh_missing,
+            show_welcome: true,
+            show_model_setup: false,
+            logo_texture: None,
+            models_stl_auto_collapsed: false,
             status_message: None,
         }
     }
@@ -247,11 +289,59 @@ impl AppState {
                 if let Some(arch) = self.arch_mut(kind) {
                     arch.source_path = Some(path.display().to_string());
                 }
-                self.status_message = Some(format!(
-                    "{} cargado ({} triángulos)",
-                    kind.label(),
-                    self.arch(kind).map_or(0, |a| a.mesh.triangle_count())
-                ));
+                let tris = self.arch(kind).map_or(0, |a| a.mesh.triangle_count());
+
+                // If an active patient already has cached iMeshSegNet labels for this arch & triangle count,
+                // restore them instantaneously instead of re-running ONNX!
+                let arch_key = match kind {
+                    ArchKind::Upper => "upper",
+                    ArchKind::Lower => "lower",
+                };
+                if let Some(pid) = self.active_patient_id
+                    && let Some(cached_labels) =
+                        load_arch_segmentation_cache(&Self::vault_root_dir(), pid, arch_key, tris)
+                {
+                    let (seg, overlay) = {
+                        let Some(arch) = self.arch(kind) else { return };
+                        let seg = MeshSegmentation::from_triangle_labels(&arch.mesh, cached_labels);
+                        let ov = seg.compute_arch_analysis(&arch.mesh, kind);
+                        (seg, ov)
+                    };
+                    let count = seg.tooth_widths_mm.len();
+                    if let Some(arch) = self.arch_mut(kind) {
+                        arch.segmentation = Some(seg);
+                        arch.seg_source = Some(SegmentationSource::OnnxAi);
+                        arch.analysis_overlay = Some(overlay.clone());
+                    }
+                    self.manual_crowns.retain(|(a, _, _, _)| *a != kind);
+                    for &(fdi, p_a, p_b, _) in &overlay.crown_chords {
+                        self.manual_crowns.push((kind, fdi, p_a, p_b));
+                    }
+                    match kind {
+                        ArchKind::Upper => {
+                            self.upper_discrepancy.available_space_mm = overlay.available_space_mm;
+                        }
+                        ArchKind::Lower => {
+                            self.lower_discrepancy.available_space_mm = overlay.available_space_mm;
+                        }
+                    }
+                    self.recompute_from_manual_crowns();
+                    self.status_message = Some(format!(
+                        "{} cargado ({tris} triángulos) · Segmentación IA restaurada desde caché ({count} coronas FDI).",
+                        kind.label()
+                    ));
+                    return;
+                }
+
+                if self.auto_segment_on_load && self.has_valid_onnx_model() {
+                    self.start_onnx_segmentation_bg(kind, false);
+                    self.status_message = Some(format!(
+                        "{} cargado ({tris} triángulos) · Segmentando coronas con iMeshSegNet IA en segundo plano…",
+                        kind.label()
+                    ));
+                } else {
+                    self.status_message = Some(format!("{} cargado ({tris} triángulos)", kind.label()));
+                }
             }
             Err(err) => {
                 self.status_message = Some(format!("Error al cargar STL: {err}"));
@@ -284,7 +374,17 @@ impl AppState {
             ArchKind::Lower => [0.78, 0.84, 0.90], // Subtle cool slate-ivory
         };
 
+        self.seg_generation_counter += 1;
+        let generation = self.seg_generation_counter;
+        // Clear any stale simulation & crown endpoints belonging to this replaced arch
+        match kind {
+            ArchKind::Upper => self.sim_upper = None,
+            ArchKind::Lower => self.sim_lower = None,
+        }
+        self.manual_crowns.retain(|(a, _, _, _)| *a != kind);
+
         let loaded = LoadedArch {
+            generation,
             source_path: None,
             mesh,
             bvh,
@@ -294,6 +394,7 @@ impl AppState {
             color,
             using_vertex_colors: false,
             segmentation: None,
+            seg_source: None,
             analysis_overlay: None,
         };
 
@@ -561,6 +662,45 @@ impl AppState {
         }
     }
 
+    pub fn has_valid_onnx_model(&self) -> bool {
+        let trimmed = self.seg_onnx_path.trim();
+        !trimmed.is_empty() && Path::new(trimmed).exists()
+    }
+
+    pub fn is_seg_running(&self, kind: ArchKind) -> bool {
+        match kind {
+            ArchKind::Upper => self.seg_running_upper,
+            ArchKind::Lower => self.seg_running_lower,
+        }
+    }
+
+    pub fn is_any_seg_running(&self) -> bool {
+        self.seg_running_upper || self.seg_running_lower
+    }
+
+    pub fn set_segmentation_colors_visible(&mut self, kind: ArchKind, visible: bool) {
+        let Some(wgpu_state) = self.wgpu_state.clone() else {
+            return;
+        };
+        if let Some(arch) = self.arch_mut(kind) {
+            if visible {
+                if let Some(ref seg) = arch.segmentation
+                    && !arch.using_vertex_colors
+                {
+                    let colors = seg.vertex_colors();
+                    remove_mesh(&wgpu_state, arch.gpu_handle);
+                    arch.gpu_handle =
+                        upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
+                    arch.using_vertex_colors = true;
+                }
+            } else if arch.using_vertex_colors {
+                remove_mesh(&wgpu_state, arch.gpu_handle);
+                arch.gpu_handle = upload_mesh(&wgpu_state, &arch.mesh);
+                arch.using_vertex_colors = false;
+            }
+        }
+    }
+
     pub fn run_heuristic_segmentation(&mut self, kind: ArchKind) {
         let Some(wgpu_state) = self.wgpu_state.clone() else {
             return;
@@ -576,40 +716,150 @@ impl AppState {
         arch.gpu_handle = upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
         arch.using_vertex_colors = true;
         arch.segmentation = Some(seg);
+        arch.seg_source = Some(SegmentationSource::GeometricFallback);
         self.status_message = Some(format!(
-            "Segmentación geométrica ({}): {count} coronas FDI detectadas.",
+            "Segmentación geométrica ({}): {count} coronas FDI detectadas (sin IA).",
             kind.label()
         ));
     }
 
-    pub fn run_onnx_segmentation(&mut self, kind: ArchKind) {
-        let model_path = std::path::PathBuf::from(self.seg_onnx_path.trim());
+    /// Launches `iMeshSegNet` ONNX segmentation on a background thread so the 3D viewport stays 60fps.
+    pub fn start_onnx_segmentation_bg(&mut self, kind: ArchKind, apply_colors_immediately: bool) {
+        let model_path = PathBuf::from(self.seg_onnx_path.trim());
         if self.seg_onnx_path.trim().is_empty() || !model_path.exists() {
-            self.status_message = Some("Selecciona primero un modelo .onnx válido (MeshSegNet / propio).".into());
+            self.status_message =
+                Some("Selecciona primero un modelo .onnx válido (iMeshSegNet).".into());
             return;
         }
-        let Some(wgpu_state) = self.wgpu_state.clone() else {
-            return;
-        };
-        let Some(arch) = self.arch_mut(kind) else {
+        let Some(arch) = self.arch(kind) else {
             self.status_message = Some(format!("Carga primero el {}.", kind.label()));
             return;
         };
-        match segment_mesh_onnx(&model_path, &arch.mesh, kind, 10_000) {
-            Ok(seg) => {
-                let count = seg.tooth_widths_mm.len();
-                let colors = seg.vertex_colors();
-                remove_mesh(&wgpu_state, arch.gpu_handle);
-                arch.gpu_handle = upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
-                arch.using_vertex_colors = true;
-                arch.segmentation = Some(seg);
-                self.status_message = Some(format!(
-                    "Segmentación ONNX ({}): {count} coronas FDI detectadas.",
-                    kind.label()
-                ));
+        if self.is_seg_running(kind) {
+            return;
+        }
+
+        let generation = arch.generation;
+        let mesh_clone = arch.mesh.clone();
+        let tx = self.seg_bg_tx.clone();
+        match kind {
+            ArchKind::Upper => self.seg_running_upper = true,
+            ArchKind::Lower => self.seg_running_lower = true,
+        }
+
+        std::thread::spawn(move || {
+            let result = segment_mesh_onnx(&model_path, &mesh_clone, kind, 10_000);
+            let _ = tx.send(BgSegResult {
+                kind,
+                generation,
+                apply_colors_immediately,
+                result,
+            });
+        });
+    }
+
+    /// Polls background `iMeshSegNet` ONNX results and updates segmentation, orthodontic metrics,
+    /// editable 3D crown endpoints, and any queued chairside simulation.
+    pub fn poll_background_segmentation(&mut self, ctx: &eframe::egui::Context) {
+        if self.is_any_seg_running() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        while let Ok(msg) = self.seg_bg_rx.try_recv() {
+            match msg.kind {
+                ArchKind::Upper => self.seg_running_upper = false,
+                ArchKind::Lower => self.seg_running_lower = false,
             }
-            Err(err) => {
-                self.status_message = Some(err);
+
+            // Discard stale result if the user already replaced or cleared the arch
+            let current_gen = self.arch(msg.kind).map(|a| a.generation);
+            if current_gen != Some(msg.generation) {
+                continue;
+            }
+
+            match msg.result {
+                Ok(seg) => {
+                    let count = seg.tooth_widths_mm.len();
+                    let overlay = {
+                        let Some(arch) = self.arch(msg.kind) else {
+                            continue;
+                        };
+                        seg.compute_arch_analysis(&arch.mesh, msg.kind)
+                    };
+
+                    let should_color = msg.apply_colors_immediately
+                        || self
+                            .arch(msg.kind)
+                            .is_some_and(|a| a.using_vertex_colors);
+
+                    let active_pid = self.active_patient_id;
+                    if let Some(wgpu_state) = self.wgpu_state.clone()
+                        && let Some(arch) = self.arch_mut(msg.kind)
+                    {
+                        if should_color {
+                            let colors = seg.vertex_colors();
+                            remove_mesh(&wgpu_state, arch.gpu_handle);
+                            arch.gpu_handle =
+                                upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
+                            arch.using_vertex_colors = true;
+                        }
+                        if let Some(pid) = active_pid {
+                            let arch_key = match msg.kind {
+                                ArchKind::Upper => "upper",
+                                ArchKind::Lower => "lower",
+                            };
+                            let _ = save_arch_segmentation_cache(
+                                &Self::vault_root_dir(),
+                                pid,
+                                arch_key,
+                                &seg.triangle_labels,
+                            );
+                        }
+                        arch.segmentation = Some(seg);
+                        arch.seg_source = Some(SegmentationSource::OnnxAi);
+                        arch.analysis_overlay = Some(overlay.clone());
+                    }
+
+                    // Populate editable 3D crown endpoints & orthodontic metrics automatically
+                    // if the user hasn't manually placed/edited crowns for this arch yet
+                    let has_existing = self
+                        .manual_crowns
+                        .iter()
+                        .any(|(a, _, _, _)| *a == msg.kind);
+                    if !has_existing {
+                        for &(fdi, p_a, p_b, _) in &overlay.crown_chords {
+                            self.manual_crowns.push((msg.kind, fdi, p_a, p_b));
+                        }
+                        match msg.kind {
+                            ArchKind::Upper => {
+                                self.upper_discrepancy.available_space_mm =
+                                    overlay.available_space_mm;
+                            }
+                            ArchKind::Lower => {
+                                self.lower_discrepancy.available_space_mm =
+                                    overlay.available_space_mm;
+                            }
+                        }
+                        self.recompute_from_manual_crowns();
+                    }
+
+                    self.status_message = Some(format!(
+                        "✓ {} segmentado con iMeshSegNet IA ({count} coronas FDI). Análisis y simulador listos.",
+                        msg.kind.label()
+                    ));
+
+                    // If the user requested a simulation while ONNX was running, build it now!
+                    if self.pending_sim_after_seg == Some(msg.kind) {
+                        self.pending_sim_after_seg = None;
+                        self.build_alignment_simulation(msg.kind);
+                    }
+                    ctx.request_repaint();
+                }
+                Err(err) => {
+                    if self.pending_sim_after_seg == Some(msg.kind) {
+                        self.pending_sim_after_seg = None;
+                    }
+                    self.status_message = Some(format!("Error iMeshSegNet IA: {err}"));
+                }
             }
         }
     }
@@ -629,6 +879,7 @@ impl AppState {
         let Some(wgpu_state) = self.wgpu_state.clone() else {
             return;
         };
+        let active_pid = self.active_patient_id;
         let Some(arch) = self.arch_mut(kind) else {
             return;
         };
@@ -636,24 +887,22 @@ impl AppState {
             return;
         };
         paint_segmentation_brush(&arch.mesh, seg, hit_point, radius, label);
+        if let Some(pid) = active_pid {
+            let arch_key = match kind {
+                ArchKind::Upper => "upper",
+                ArchKind::Lower => "lower",
+            };
+            let _ = save_arch_segmentation_cache(
+                &Self::vault_root_dir(),
+                pid,
+                arch_key,
+                &seg.triangle_labels,
+            );
+        }
         let colors = seg.vertex_colors();
         remove_mesh(&wgpu_state, arch.gpu_handle);
         arch.gpu_handle = upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
         arch.using_vertex_colors = true;
-    }
-
-    pub fn clear_segmentation_colors(&mut self, kind: ArchKind) {
-        let Some(wgpu_state) = self.wgpu_state.clone() else {
-            return;
-        };
-        if let Some(arch) = self.arch_mut(kind) {
-            arch.segmentation = None;
-            if arch.using_vertex_colors {
-                remove_mesh(&wgpu_state, arch.gpu_handle);
-                arch.gpu_handle = upload_mesh(&wgpu_state, &arch.mesh);
-                arch.using_vertex_colors = false;
-            }
-        }
     }
 
     pub fn send_segmentation_to_bolton(&mut self, kind: ArchKind) {
@@ -689,16 +938,28 @@ impl AppState {
         ));
     }
 
-    /// Runs crown segmentation (if needed) on all loaded arches, computes 3D reference lines
-    /// (crown mesiodistal chords, arch perimeter, intercanine/intermolar chords), and fills
-    /// Transverse Widths, Arch Discrepancy, and Bolton 6 & 12 automatically.
+    /// Runs crown segmentation (if needed, asynchronously via iMeshSegNet ONNX) on all loaded arches,
+    /// computes 3D reference lines (crown mesiodistal chords, arch perimeter, intercanine/intermolar chords),
+    /// and fills Transverse Widths, Arch Discrepancy, and Bolton 6 & 12 automatically.
     pub fn compute_auto_orthodontic_analysis(&mut self) {
+        let prev_crowns = self.manual_crowns.clone();
+        let has_onnx = self.has_valid_onnx_model();
         let mut updated = 0usize;
+        let mut started_bg = 0usize;
+
         for kind in [ArchKind::Upper, ArchKind::Lower] {
-            if self.arch(kind).is_none() {
+            let Some(arch) = self.arch(kind) else {
+                continue;
+            };
+            let needs_onnx = has_onnx && arch.seg_source != Some(SegmentationSource::OnnxAi);
+            if needs_onnx {
+                // Clear stale geometric crowns so background ONNX populates fresh AI endpoints
+                self.manual_crowns.retain(|(a, _, _, _)| *a != kind);
+                self.start_onnx_segmentation_bg(kind, false);
+                started_bg += 1;
                 continue;
             }
-            if self.arch(kind).and_then(|a| a.segmentation.as_ref()).is_none() {
+            if arch.segmentation.is_none() {
                 self.run_heuristic_segmentation(kind);
             }
             let overlay = {
@@ -706,28 +967,19 @@ impl AppState {
                 let Some(ref seg) = arch.segmentation else { continue };
                 seg.compute_arch_analysis(&arch.mesh, kind)
             };
-            self.send_segmentation_to_bolton(kind);
+
+            // Populate unified editable crown endpoints so the clinician can drag/adjust any point in 3D!
+            self.manual_crowns.retain(|(a, _, _, _)| *a != kind);
+            for &(fdi, p_a, p_b, _) in &overlay.crown_chords {
+                self.manual_crowns.push((kind, fdi, p_a, p_b));
+            }
 
             match kind {
                 ArchKind::Upper => {
-                    if let Some((_, _, w)) = overlay.intercanine_chord {
-                        self.transverse.upper_intercanine_mm = Some(w);
-                    }
-                    if let Some((_, _, w)) = overlay.intermolar_chord {
-                        self.transverse.upper_intermolar_mm = Some(w);
-                    }
                     self.upper_discrepancy.available_space_mm = overlay.available_space_mm;
-                    self.upper_discrepancy.required_space_mm = overlay.required_space_mm;
                 }
                 ArchKind::Lower => {
-                    if let Some((_, _, w)) = overlay.intercanine_chord {
-                        self.transverse.lower_intercanine_mm = Some(w);
-                    }
-                    if let Some((_, _, w)) = overlay.intermolar_chord {
-                        self.transverse.lower_intermolar_mm = Some(w);
-                    }
                     self.lower_discrepancy.available_space_mm = overlay.available_space_mm;
-                    self.lower_discrepancy.required_space_mm = overlay.required_space_mm;
                 }
             }
 
@@ -738,9 +990,22 @@ impl AppState {
         }
 
         if updated > 0 {
+            self.push_undo_3d(UndoAction3D::CrownsSnapshot(prev_crowns));
+            self.recompute_from_manual_crowns();
+            self.show_analysis_overlay = true;
+            if started_bg > 0 {
+                self.status_message = Some(
+                    "Segmentando arcada pendiente con iMeshSegNet IA en segundo plano…".into(),
+                );
+            } else {
+                self.status_message = Some(
+                    "Cálculo automático listo. Arrastra cualquier punto ámbar sobre el STL para ajustarlo.".into(),
+                );
+            }
+        } else if started_bg > 0 {
             self.show_analysis_overlay = true;
             self.status_message = Some(
-                "Análisis ortodóncico calculado y líneas de referencia 3D generadas.".into(),
+                "Segmentando coronas con iMeshSegNet IA en segundo plano… Los resultados aparecerán solos.".into(),
             );
         } else {
             self.status_message = Some("Carga al menos un modelo STL para calcular el análisis.".into());
@@ -755,15 +1020,28 @@ impl AppState {
         // Reset previous simulation back to 0% before rebuilding
         self.apply_simulation_progress(kind, 0.0);
 
-        // Ensure arch is segmented (prefer ONNX if installed, else geometric fallback)
-        if self.arch(kind).and_then(|a| a.segmentation.as_ref()).is_none() {
-            let has_onnx = !self.seg_onnx_path.trim().is_empty()
-                && std::path::Path::new(self.seg_onnx_path.trim()).exists();
-            if has_onnx {
-                self.run_onnx_segmentation(kind);
-            } else {
-                self.run_heuristic_segmentation(kind);
+        // If ONNX AI is installed and this arch is not yet segmented by ONNX (e.g., still running
+        // in background or previously segmented with geometric fallback), run ONNX in background
+        // and automatically build the simulation as soon as it finishes!
+        let has_onnx = self.has_valid_onnx_model();
+        let has_onnx_seg = self
+            .arch(kind)
+            .is_some_and(|a| a.seg_source == Some(SegmentationSource::OnnxAi));
+        if has_onnx && !has_onnx_seg {
+            self.pending_sim_after_seg = Some(kind);
+            if !self.is_seg_running(kind) {
+                self.start_onnx_segmentation_bg(kind, false);
             }
+            self.status_message = Some(format!(
+                "Segmentando {} con iMeshSegNet IA antes de simular… Se generará automáticamente al terminar.",
+                kind.label()
+            ));
+            return;
+        }
+
+        // Fallback if ONNX is not installed
+        if self.arch(kind).and_then(|a| a.segmentation.as_ref()).is_none() {
+            self.run_heuristic_segmentation(kind);
         }
 
         let form = self.sim_arch_form;
@@ -830,14 +1108,17 @@ impl AppState {
         }
     }
 
+    pub fn vault_root_dir() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("OrthoCraft")
+    }
+
     pub fn ensure_vault_open(&mut self) {
         if self.vault.is_some() {
             return;
         }
-        let db_path = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("OrthoCraft")
-            .join("vault.db");
+        let db_path = Self::vault_root_dir().join("vault.db");
         match PatientVault::open_file(&db_path) {
             Ok(v) => {
                 self.vault = Some(v);
@@ -846,6 +1127,94 @@ impl AppState {
             Err(e) => {
                 self.status_message = Some(format!("No se pudo abrir vault local: {e}"));
             }
+        }
+    }
+
+    pub fn delete_patient_and_media(&mut self, pid: i64) {
+        if let Some(ref vault) = self.vault {
+            let _ = vault.delete_patient(pid);
+        }
+        delete_patient_media(&Self::vault_root_dir(), pid);
+        if self.active_patient_id == Some(pid) {
+            self.active_patient_id = None;
+            self.active_visit_id = None;
+            self.visits_cache.clear();
+        }
+        self.refresh_patients_list();
+    }
+
+    /// When a patient is active, ensures any newly imported STL, lateral cephalogram, or
+    /// clinical photograph is copied into `OrthoCraft/patients/patient_<id>/` and auto-saved
+    /// into the patient's active SQLite visit snapshot. In Quick Analysis (no active patient),
+    /// does nothing (100% in-memory).
+    pub fn sync_active_patient_media_and_autosave(&mut self) {
+        let Some(pid) = self.active_patient_id else {
+            return;
+        };
+        let root = Self::vault_root_dir();
+        let patient_dir = root.join("patients").join(format!("patient_{pid}"));
+        let mut changed = false;
+
+        // 1. Archive Upper & Lower STLs
+        for arch_opt in [&mut self.upper, &mut self.lower] {
+            if let Some(arch) = arch_opt.as_mut()
+                && let Some(ref p_str) = arch.source_path
+            {
+                let src = Path::new(p_str);
+                if src.exists()
+                    && !src.starts_with(&patient_dir)
+                    && let Ok(dest) = store_patient_media(&root, pid, "stl", src)
+                {
+                    arch.source_path = Some(dest.display().to_string());
+                    changed = true;
+                }
+            }
+        }
+
+        // 2. Archive 2D Cephalometry radiograph
+        if let Some(ref p_str) = self.ceph_ui.image_path {
+            let src = Path::new(p_str);
+            if src.exists()
+                && !src.starts_with(&patient_dir)
+                && let Ok(dest) = store_patient_media(&root, pid, "ceph", src)
+            {
+                self.ceph_ui.image_path = Some(dest.display().to_string());
+                changed = true;
+            }
+        }
+
+        // 3. Archive Clinical Photos
+        for photo in self.photos_ui.photos.values_mut() {
+            let src = Path::new(&photo.edit.path);
+            if !photo.edit.path.is_empty()
+                && src.exists()
+                && !src.starts_with(&patient_dir)
+                && let Ok(dest) = store_patient_media(&root, pid, "photos", src)
+            {
+                photo.edit.path = dest.display().to_string();
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.ensure_vault_open();
+            let snap = self.build_visit_snapshot();
+            if let Some(vid) = self.active_visit_id {
+                if let Some(ref vault) = self.vault {
+                    let _ = vault.save_visit_snapshot(vid, &snap);
+                }
+            } else if let Some(ref vault) = self.vault {
+                // Attach to existing latest visit or create "Inicial" automatically
+                if let Some(latest) = self.visits_cache.first() {
+                    let vid = latest.id;
+                    let _ = vault.save_visit_snapshot(vid, &snap);
+                    self.active_visit_id = Some(vid);
+                } else if let Ok(vid) = vault.create_visit(pid, "Inicial", "2026-12-26", &snap) {
+                    self.active_visit_id = Some(vid);
+                }
+            }
+            self.refresh_patients_list();
+            self.status_message = Some("Archivos guardados en la ficha local del paciente.".into());
         }
     }
 
@@ -1027,7 +1396,13 @@ impl AppState {
                 self.manual_crowns
                     .retain(|(a, f, _, _)| !(*a == arch && *f == fdi));
                 self.recompute_from_manual_crowns();
-                self.status_message = Some(format!("Deshecho: medición manual FDI {fdi} eliminada"));
+                self.status_message = Some(format!("Deshecho: medición FDI {fdi} eliminada"));
+            }
+            UndoAction3D::CrownsSnapshot(prev) => {
+                self.manual_crowns = prev;
+                self.dragging_crown_pt = None;
+                self.recompute_from_manual_crowns();
+                self.status_message = Some("Deshecho: puntos coronarios anteriores restaurados".into());
             }
         }
     }

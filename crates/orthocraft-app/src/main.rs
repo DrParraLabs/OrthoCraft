@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ceph_ui;
+mod clip_prototypes;
+mod photo_ai;
 mod photos_ui;
 mod state;
 mod theme;

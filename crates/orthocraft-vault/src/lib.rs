@@ -5,7 +5,91 @@
 //! and non-destructive clinical photography edits (8 standard orthodontic views).
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Copies a clinical media file (STL, lateral cephalogram, or photograph) into the
+/// patient's local vault directory (`<vault_root>/patients/patient_<id>/<subdir>/<filename>`).
+/// If the file is already inside that directory, returns its path unchanged without re-copying.
+pub fn store_patient_media(
+    vault_root: &Path,
+    patient_id: i64,
+    subdir: &str,
+    source: &Path,
+) -> Result<PathBuf, VaultError> {
+    let dest_dir = vault_root
+        .join("patients")
+        .join(format!("patient_{patient_id}"))
+        .join(subdir);
+    if source.starts_with(&dest_dir) {
+        return Ok(source.to_path_buf());
+    }
+    std::fs::create_dir_all(&dest_dir)?;
+    let filename = source
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("file.bin"));
+    let dest = dest_dir.join(filename);
+    if source != dest {
+        std::fs::copy(source, &dest)?;
+    }
+    Ok(dest)
+}
+
+/// Removes the local media directory belonging to a deleted patient (best-effort).
+pub fn delete_patient_media(vault_root: &Path, patient_id: i64) {
+    let dir = vault_root
+        .join("patients")
+        .join(format!("patient_{patient_id}"));
+    if dir.exists() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+const SEG_CACHE_MAGIC: &[u8; 8] = b"OCSEG001";
+
+/// Saves per-triangle FDI segmentation labels for a patient's arch so `iMeshSegNet`
+/// does not need to re-run when reopening the patient visit.
+pub fn save_arch_segmentation_cache(
+    vault_root: &Path,
+    patient_id: i64,
+    arch_key: &str,
+    triangle_labels: &[u8],
+) -> Result<PathBuf, VaultError> {
+    let dest_dir = vault_root
+        .join("patients")
+        .join(format!("patient_{patient_id}"))
+        .join("stl");
+    std::fs::create_dir_all(&dest_dir)?;
+    let dest = dest_dir.join(format!("{arch_key}.seg.bin"));
+    let mut buf = Vec::with_capacity(16 + triangle_labels.len());
+    buf.extend_from_slice(SEG_CACHE_MAGIC);
+    buf.extend_from_slice(&(triangle_labels.len() as u64).to_le_bytes());
+    buf.extend_from_slice(triangle_labels);
+    std::fs::write(&dest, buf)?;
+    Ok(dest)
+}
+
+/// Loads cached per-triangle FDI segmentation labels if present and matching `expected_triangles`.
+pub fn load_arch_segmentation_cache(
+    vault_root: &Path,
+    patient_id: i64,
+    arch_key: &str,
+    expected_triangles: usize,
+) -> Option<Vec<u8>> {
+    let path = vault_root
+        .join("patients")
+        .join(format!("patient_{patient_id}"))
+        .join("stl")
+        .join(format!("{arch_key}.seg.bin"));
+    let data = std::fs::read(&path).ok()?;
+    if data.len() < 16 || &data[0..8] != SEG_CACHE_MAGIC {
+        return None;
+    }
+    let count = u64::from_le_bytes(data[8..16].try_into().ok()?) as usize;
+    if count != expected_triangles || data.len() != 16 + count {
+        return None;
+    }
+    Some(data[16..].to_vec())
+}
 
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -73,8 +157,14 @@ pub struct PhotoEditRecord {
     pub path: String,
     pub flip_horizontal: bool,
     pub flip_vertical: bool,
-    /// Rotation in 90-degree increments (`0, 90, 180, 270`) + fine angle.
+    /// Rotation in 90-degree increments (`0, 90, 180, 270`).
     pub rotate_90_steps: u8,
+    /// Fine straightening rotation in degrees (e.g. from YuNet interpupillary leveling).
+    #[serde(default)]
+    pub fine_angle_deg: f32,
+    /// Optional non-destructive normalized crop `[x, y, w, h]` in `0.0..=1.0`.
+    #[serde(default)]
+    pub crop_rect: Option<[f32; 4]>,
     pub brightness: f32,
     pub contrast: f32,
 }
@@ -86,6 +176,8 @@ impl Default for PhotoEditRecord {
             flip_horizontal: false,
             flip_vertical: false,
             rotate_90_steps: 0,
+            fine_angle_deg: 0.0,
+            crop_rect: None,
             brightness: 0.0,
             contrast: 1.0,
         }

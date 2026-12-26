@@ -13,4 +13,6 @@
 
 - **CEPHA29 (`landmarks-cepha29.int8.onnx`)**: Optional external ONNX model downloaded on user request from Hugging Face (`MuhammadNabeelSh/cephalometry-landmarks`, HRNet-W32 trained on the Aariz CEPHA29 dataset). Licensed under **CC-BY-4.0**. Not bundled in this repository.
 - **MeshSegNet-compatible ONNX models**: Optional user-supplied `.onnx` weights loaded locally at runtime via ONNX Runtime (`ort`). Original MeshSegNet reference code by Chunfeng Lian & Tai-Hsien Wu (MIT).
+- **YuNet (`face_detection_yunet_2023mar.onnx`)**: Optional external ONNX face & 5-landmark detector downloaded on user request from Hugging Face (`opencv/face_detection_yunet`, OpenCV Zoo). Licensed under **MIT**. Used for non-destructive extraoral eye-line straightening and portrait cropping. Not bundled in this repository.
+- **CLIP ViT-B/32 Vision INT8 (`vision_model_int8.onnx`)**: Optional external ONNX image encoder downloaded on user request from Hugging Face (`Xenova/clip-vit-base-patch32`, OpenAI CLIP ViT-B/32). Licensed under **MIT**. Used for local zero-shot classification of clinical orthodontic photographs into standard views. Not bundled in this repository.
 - **Normative cephalometric data**: Published academic population references (Wang et al. 2023; Steiner 1953, 1959; Ricketts 1960, 1981; Björk & Jarabak), cited in `SOURCES.md` and `evidence.rs`.

@@ -11,11 +11,12 @@ use orthocraft_render::{CameraPreset, UpAxis, ViewportCallback, ViewportScene};
 use crate::ceph_ui::{draw_ceph_side_panel, draw_ceph_workspace};
 use crate::photos_ui::{draw_photos_side_panel, draw_photos_workspace};
 use crate::state::{
-    AppState, LOWER_BOLTON_12, SideTab, ToolMode, UPPER_BOLTON_12, UndoAction3D, WorkspaceMode,
+    AppState, LOWER_BOLTON_12, OrthoMeasureMode, SegmentationSource, ToolMode,
+    UPPER_BOLTON_12, UndoAction3D, WorkspaceMode,
 };
 use crate::theme::{
     ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BG_VIEWPORT, BORDER_SUBTLE,
-    TEXT_MUTED,
+    TEXT_MUTED, inspector_section, set_inspector_section_open,
 };
 
 pub struct OrthoCraftApp {
@@ -34,8 +35,26 @@ impl eframe::App for OrthoCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.state.ceph_ui.poll_background_tasks();
+        self.state.photos_ui.poll_background_tasks(&ctx);
+        self.state.poll_background_segmentation(&ctx);
+        self.state.sync_active_patient_media_and_autosave();
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
+
+        if self.state.show_welcome {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(Color32::from_rgb(17, 19, 24)))
+                .show(ui, |ui| {
+                    self.draw_welcome_screen(ui);
+                });
+            if self.state.show_model_setup {
+                self.draw_model_setup_window(&ctx);
+            }
+            if self.state.show_patients_window {
+                self.draw_patients_window(&ctx);
+            }
+            return;
+        }
 
         let panel_style = ui.style().clone();
 
@@ -137,19 +156,22 @@ impl OrthoCraftApp {
 
     fn draw_patients_window(&mut self, ctx: &egui::Context) {
         let mut open = self.state.show_patients_window;
+        let mut close_window = false;
         let mut load_visit_id: Option<i64> = None;
 
         egui::Window::new("Registro local de Pacientes (SQLite · Opt-in)")
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size(Vec2::new(660.0, 420.0))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .default_size(Vec2::new(740.0, 450.0))
+            .min_size(Vec2::new(680.0, 380.0))
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
                         "Base de datos 100% local en tu Mac. Si trabajas sin seleccionar paciente, OrthoCraft no guarda nada en disco.",
                     )
-                    .size(11.0)
+                    .size(11.5)
                     .color(TEXT_MUTED),
                 );
                 ui.separator();
@@ -162,12 +184,12 @@ impl OrthoCraftApp {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.state.new_patient_name)
                                     .hint_text("Nombre o código…")
-                                    .desired_width(155.0),
+                                    .desired_width(165.0),
                             );
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.state.new_patient_age)
                                     .hint_text("Edad")
-                                    .desired_width(45.0),
+                                    .desired_width(60.0),
                             );
                             if ui.button("Crear").clicked() && !self.state.new_patient_name.trim().is_empty() {
                                 let age = self.state.new_patient_age.trim().parse::<u8>().ok();
@@ -188,7 +210,7 @@ impl OrthoCraftApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.state.new_patient_notes)
                                 .hint_text("Notas breves (opcional)")
-                                .desired_width(270.0),
+                                .desired_width(f32::INFINITY),
                         );
                     });
 
@@ -221,28 +243,31 @@ impl OrthoCraftApp {
                         self.state.refresh_patients_list();
                     }
                     if let Some(pid) = delete_pid {
-                        if let Some(ref vault) = self.state.vault {
-                            let _ = vault.delete_patient(pid);
-                        }
-                        if self.state.active_patient_id == Some(pid) {
-                            self.state.active_patient_id = None;
-                            self.state.active_visit_id = None;
-                            self.state.visits_cache.clear();
-                        }
-                        self.state.refresh_patients_list();
+                        self.state.delete_patient_and_media(pid);
                     }
 
                     // Right column: Visits for selected patient
-                    cols[1].label(RichText::new("Visitas / Etapas").strong().size(13.0));
+                    cols[1].horizontal(|ui| {
+                        ui.label(RichText::new("Visitas / Etapas").strong().size(13.0));
+                        if self.state.active_patient_id.is_some() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Trabajar con paciente →").clicked() {
+                                    self.state.show_welcome = false;
+                                    close_window = true;
+                                }
+                            });
+                        }
+                    });
                     if let Some(pid) = self.state.active_patient_id {
                         card_frame(&mut cols[1], |ui| {
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.state.new_visit_label)
                                         .hint_text("Ej. Inicial / Control 6m")
-                                        .desired_width(155.0),
+                                        .desired_width(175.0),
                                 );
                                 if ui.button("Guardar nueva").clicked() {
+                                    self.state.sync_active_patient_media_and_autosave();
                                     let snap = self.state.build_visit_snapshot();
                                     let label = if self.state.new_visit_label.trim().is_empty() {
                                         "Visita"
@@ -308,8 +333,12 @@ impl OrthoCraftApp {
             if let Some(snap) = snap_opt {
                 self.state.active_visit_id = Some(vid);
                 self.state.restore_visit_snapshot(ctx, snap);
+                self.state.show_welcome = false;
                 open = false;
             }
+        }
+        if close_window {
+            open = false;
         }
         self.state.show_patients_window = open;
     }
@@ -321,7 +350,7 @@ impl OrthoCraftApp {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(470.0, 290.0))
+            .fixed_size(Vec2::new(470.0, 360.0))
             .show(ctx, |ui| {
                 ui.label(
                     RichText::new(
@@ -341,6 +370,13 @@ impl OrthoCraftApp {
                         ui.label(RichText::new("1. Cefalometría 2D — CEPHA29 (~28 MB)").strong().size(12.5));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if cepha_ready {
+                                if ui.small_button("Cambiar…").clicked()
+                                    && let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("ONNX", &["onnx"])
+                                        .pick_file()
+                                {
+                                    self.state.ceph_ui.onnx_model_path = path.display().to_string();
+                                }
                                 ui.label(RichText::new("✓ Instalado").strong().color(ACCENT_EMERALD));
                             } else if ui
                                 .add_enabled(!cepha_dl, egui::Button::new(if cepha_dl { "Descargando…" } else { "Descargar" }))
@@ -367,6 +403,13 @@ impl OrthoCraftApp {
                         ui.label(RichText::new("2. Coronas 3D — iMeshSegNet 17 clases (ONNX)").strong().size(12.5));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if imesh_ready {
+                                if ui.small_button("Cambiar…").clicked()
+                                    && let Some(path) = rfd::FileDialog::new()
+                                        .add_filter("ONNX", &["onnx"])
+                                        .pick_file()
+                                {
+                                    self.state.seg_onnx_path = path.display().to_string();
+                                }
                                 ui.label(RichText::new("✓ Instalado").strong().color(ACCENT_EMERALD));
                             } else if ui.button("Seleccionar .onnx…").clicked()
                                 && let Some(path) = rfd::FileDialog::new()
@@ -384,6 +427,32 @@ impl OrthoCraftApp {
                     );
                 });
 
+                ui.add_space(6.0);
+
+                // 3. Clinical Photos AI (YuNet + CLIP ViT-B/32)
+                let photos_ready = self.state.photos_ui.are_ai_models_ready();
+                let photos_dl = self.state.photos_ui.model_dl_rx.is_some();
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("3. Fotografías Clínicas — YuNet + CLIP (~85 MB)").strong().size(12.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if photos_ready {
+                                ui.label(RichText::new("✓ Instalado").strong().color(ACCENT_EMERALD));
+                            } else if ui
+                                .add_enabled(!photos_dl, egui::Button::new(if photos_dl { "Descargando…" } else { "Descargar" }))
+                                .clicked()
+                            {
+                                self.state.photos_ui.start_photo_models_download(ctx);
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new("Selección de 8 vistas, nivelación de ojos y recorte · OpenCV YuNet + OpenAI CLIP (MIT)")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                });
+
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -396,14 +465,172 @@ impl OrthoCraftApp {
         self.state.show_model_setup = open;
     }
 
+    fn draw_welcome_screen(&mut self, ui: &mut Ui) {
+        if self.state.logo_texture.is_none()
+            && let Ok(img) = image::load_from_memory(include_bytes!("../../../assets/icons/icon-rounded-512.png"))
+        {
+            let rgba = img
+                .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
+                .to_rgba8();
+            let color_img = egui::ColorImage::from_rgba_unmultiplied([128, 128], rgba.as_raw());
+            self.state.logo_texture = Some(ui.ctx().load_texture(
+                "orthocraft_welcome_logo",
+                color_img,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+
+        let rect = ui.available_rect_before_wrap();
+        let center = rect.center();
+        let card_w = 560.0;
+        let card_h = 440.0;
+
+        egui::Area::new(egui::Id::unique("welcome_screen_area"))
+            .fixed_pos(center - Vec2::new(card_w * 0.5, card_h * 0.5))
+            .show(ui.ctx(), |ui| {
+                ui.set_width(card_w);
+                ui.vertical_centered(|ui| {
+                    if let Some(ref tex) = self.state.logo_texture {
+                        ui.add(egui::Image::new((tex.id(), Vec2::splat(78.0))));
+                        ui.add_space(8.0);
+                    }
+                    ui.label(
+                        RichText::new("OrthoCraft")
+                            .strong()
+                            .size(26.0)
+                            .color(Color32::WHITE),
+                    );
+                    ui.label(
+                        RichText::new("Ortodoncia Digital · 100% Local y Privado")
+                            .size(13.0)
+                            .color(ACCENT_EMERALD),
+                    );
+                });
+
+                ui.add_space(20.0);
+
+                ui.columns(2, |cols| {
+                    // Option 1: Ver Pacientes
+                    card_frame(&mut cols[0], |ui| {
+                        ui.set_min_height(165.0);
+                        ui.label(
+                            RichText::new("Ver Pacientes")
+                                .strong()
+                                .size(16.0)
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Abre el registro local (SQLite) para gestionar pacientes, visitas y retomar STL, cefalometrías y fotografías clínicas.",
+                            )
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(16.0);
+                        if ui
+                            .add_sized([230.0, 34.0], egui::Button::new(RichText::new("Abrir Pacientes").strong()))
+                            .clicked()
+                        {
+                            self.state.ensure_vault_open();
+                            self.state.show_patients_window = true;
+                        }
+                    });
+
+                    // Option 2: Análisis Rápido (En memoria)
+                    card_frame(&mut cols[1], |ui| {
+                        ui.set_min_height(165.0);
+                        ui.label(
+                            RichText::new("Análisis Rápido")
+                                .strong()
+                                .size(16.0)
+                                .color(Color32::WHITE),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Trabaja 100% en memoria sin guardar datos en disco. Elige el módulo:",
+                            )
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(10.0);
+                        if ui
+                            .add_sized([230.0, 28.0], egui::Button::new("1. Cefalometría 2D"))
+                            .clicked()
+                        {
+                            self.state.workspace_mode = WorkspaceMode::Cephalometry2D;
+                            self.state.show_welcome = false;
+                        }
+                        if ui
+                            .add_sized([230.0, 28.0], egui::Button::new("2. Fotografías Clínicas"))
+                            .clicked()
+                        {
+                            self.state.workspace_mode = WorkspaceMode::ClinicalPhotos;
+                            self.state.show_welcome = false;
+                        }
+                        if ui
+                            .add_sized([230.0, 28.0], egui::Button::new("3. Modelos 3D (STL)"))
+                            .clicked()
+                        {
+                            self.state.workspace_mode = WorkspaceMode::Models3D;
+                            self.state.show_welcome = false;
+                        }
+                    });
+                });
+
+                ui.add_space(14.0);
+
+                // AI Models status bar
+                let cepha_ok = !self.state.ceph_ui.onnx_model_path.trim().is_empty()
+                    && std::path::Path::new(self.state.ceph_ui.onnx_model_path.trim()).exists();
+                let imesh_ok = !self.state.seg_onnx_path.trim().is_empty()
+                    && std::path::Path::new(self.state.seg_onnx_path.trim()).exists();
+
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Modelos IA locales:").size(11.5).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(if cepha_ok { "CEPHA29 ✓" } else { "CEPHA29 (pendiente)" })
+                                .size(11.5)
+                                .color(if cepha_ok { ACCENT_EMERALD } else { ACCENT_AMBER }),
+                        );
+                        ui.label(RichText::new("·").color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(if imesh_ok { "iMeshSegNet ✓" } else { "iMeshSegNet (opcional)" })
+                                .size(11.5)
+                                .color(if imesh_ok { ACCENT_EMERALD } else { TEXT_MUTED }),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Configurar Modelos IA").clicked() {
+                                self.state.show_model_setup = true;
+                            }
+                        });
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Uso educativo y de investigación (PolyForm Noncommercial) · No es un dispositivo médico certificado.",
+                        )
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                    );
+                });
+            });
+    }
+
     fn draw_top_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("OrthoCraft")
-                    .strong()
-                    .size(16.0)
-                    .color(Color32::WHITE),
-            );
+            if ui
+                .button(RichText::new("OrthoCraft").strong().size(14.5).color(Color32::WHITE))
+                .on_hover_text("Volver a la pantalla de inicio")
+                .clicked()
+            {
+                self.state.show_welcome = true;
+            }
             ui.label(
                 RichText::new("v0.1 · Local")
                     .size(11.0)
@@ -412,16 +639,7 @@ impl OrthoCraftApp {
 
             ui.separator();
 
-            // Workspace mode switcher (3D Models vs 2D Cephalometry)
-            if ui
-                .selectable_label(
-                    self.state.workspace_mode == WorkspaceMode::Models3D,
-                    "Modelos 3D",
-                )
-                .clicked()
-            {
-                self.state.workspace_mode = WorkspaceMode::Models3D;
-            }
+            // Workspace mode switcher in clinical diagnostic order: Ceph -> Photos -> 3D Models
             if ui
                 .selectable_label(
                     self.state.workspace_mode == WorkspaceMode::Cephalometry2D,
@@ -439,6 +657,15 @@ impl OrthoCraftApp {
                 .clicked()
             {
                 self.state.workspace_mode = WorkspaceMode::ClinicalPhotos;
+            }
+            if ui
+                .selectable_label(
+                    self.state.workspace_mode == WorkspaceMode::Models3D,
+                    "Modelos 3D",
+                )
+                .clicked()
+            {
+                self.state.workspace_mode = WorkspaceMode::Models3D;
             }
 
             ui.separator();
@@ -481,57 +708,35 @@ impl OrthoCraftApp {
                 }
             }
 
-            if ui
-                .button("Modelos IA")
-                .on_hover_text("Configuración y descarga de modelos ONNX locales (CEPHA29 / iMeshSegNet)")
-                .clicked()
-            {
-                self.state.show_model_setup = !self.state.show_model_setup;
-            }
-
-            if self.state.workspace_mode == WorkspaceMode::Models3D {
-                ui.separator();
-
-                // Tool selector
-                let nav_active = self.state.tool_mode == ToolMode::Navigate;
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .selectable_label(nav_active, "Navegar")
-                    .on_hover_text("Orbitar (izq), Pan (der / Shift+izq), Zoom (rueda)")
+                    .button("Modelos IA")
+                    .on_hover_text("Configuración y descarga de modelos ONNX locales (CEPHA29 / iMeshSegNet)")
                     .clicked()
                 {
-                    self.state.tool_mode = ToolMode::Navigate;
-                    self.state.pending_point = None;
+                    self.state.show_model_setup = !self.state.show_model_setup;
                 }
-
-                let rule_active = self.state.tool_mode == ToolMode::MeasurePointToPoint;
-                if ui
-                    .selectable_label(rule_active, "Regla 3D (M)")
-                    .on_hover_text("Medición punto a punto en mm sobre la superficie STL (atajo: M)")
-                    .clicked()
-                {
-                    self.state.tool_mode = if rule_active {
-                        self.state.pending_point = None;
-                        ToolMode::Navigate
-                    } else {
-                        ToolMode::MeasurePointToPoint
-                    };
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .button("Cargar Demo")
-                        .on_hover_text("Genera arcadas de demostración en memoria")
-                        .clicked()
-                    {
-                        self.state.load_demo_arches();
-                    }
-                });
-            }
+            });
         });
     }
 
     fn draw_status_bar(&self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            if self.state.is_any_seg_running() {
+                ui.spinner();
+                let target = match (self.state.seg_running_upper, self.state.seg_running_lower) {
+                    (true, true) => "Superior e Inferior",
+                    (true, false) => "Superior",
+                    (false, true) => "Inferior",
+                    (false, false) => "",
+                };
+                ui.label(
+                    RichText::new(format!("IA iMeshSegNet segmentando {target}…"))
+                        .size(11.5)
+                        .color(ACCENT_TEAL),
+                );
+                ui.separator();
+            }
             let msg = self
                 .state
                 .status_message
@@ -550,94 +755,160 @@ impl OrthoCraftApp {
     }
 
     fn draw_side_panel(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            if ui
-                .selectable_label(
-                    self.state.active_tab == SideTab::ModelsAndRuler,
-                    "Modelos & Regla",
-                )
-                .clicked()
-            {
-                self.state.active_tab = SideTab::ModelsAndRuler;
-            }
-            if ui
-                .selectable_label(
-                    self.state.active_tab == SideTab::Orthodontics,
-                    "Ortodoncia",
-                )
-                .clicked()
-            {
-                self.state.active_tab = SideTab::Orthodontics;
-            }
-            if ui
-                .selectable_label(
-                    self.state.active_tab == SideTab::RegistrationIcp,
-                    "ICP",
-                )
-                .clicked()
-            {
-                self.state.active_tab = SideTab::RegistrationIcp;
-            }
-            if ui
-                .selectable_label(
-                    self.state.active_tab == SideTab::Segmentation,
-                    "Coronas",
-                )
-                .clicked()
-            {
-                self.state.active_tab = SideTab::Segmentation;
-            }
-            if ui
-                .selectable_label(
-                    self.state.active_tab == SideTab::Simulator,
-                    "Simulador",
-                )
-                .clicked()
-            {
-                self.state.active_tab = SideTab::Simulator;
-            }
-        });
+        // Auto-collapse "Modelos STL" once both arches are loaded (still reopenable on click)
+        let both_loaded = self.state.upper.is_some() && self.state.lower.is_some();
+        if both_loaded && !self.state.models_stl_auto_collapsed {
+            set_inspector_section_open(ui.ctx(), "m3d_sec_models", false);
+            self.state.models_stl_auto_collapsed = true;
+        } else if !both_loaded {
+            self.state.models_stl_auto_collapsed = false;
+        }
 
-        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // 1. Modelos STL
+            let (stl_badge, stl_col) = match (self.state.upper.is_some(), self.state.lower.is_some()) {
+                (true, true) => ("Sup ✓ · Inf ✓", ACCENT_EMERALD),
+                (true, false) => ("Solo Sup.", ACCENT_TEAL),
+                (false, true) => ("Solo Inf.", ACCENT_TEAL),
+                (false, false) => ("Sin STL", TEXT_MUTED),
+            };
+            inspector_section(ui, "m3d_sec_models", "Modelos STL", Some((stl_badge, stl_col)), !both_loaded, |ui| {
+                self.draw_arch_card(ui, ArchKind::Upper);
+                ui.add_space(6.0);
+                self.draw_arch_card(ui, ArchKind::Lower);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button("Cargar Demo")
+                        .on_hover_text("Genera arcadas de demostración en memoria")
+                        .clicked()
+                    {
+                        self.state.load_demo_arches();
+                    }
+                });
+            });
 
-        egui::ScrollArea::vertical().show(ui, |ui| match self.state.active_tab {
-            SideTab::ModelsAndRuler => self.draw_models_and_ruler_tab(ui),
-            SideTab::Orthodontics => self.draw_orthodontics_tab(ui),
-            SideTab::RegistrationIcp => self.draw_registration_icp_tab(ui),
-            SideTab::Segmentation => self.draw_segmentation_tab(ui),
-            SideTab::Simulator => self.draw_simulator_tab(ui),
+            // 2. Mediciones 3D (only shown in inspector when there are measurements; toggle button lives in the 3D viewport HUD)
+            if !self.state.measurements.is_empty() {
+                let ruler_badge = format!("{} med.", self.state.measurements.len());
+                inspector_section(
+                    ui,
+                    "m3d_sec_ruler",
+                    "Mediciones 3D",
+                    Some((&ruler_badge, ACCENT_TEAL)),
+                    true,
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Limpiar todas").clicked() {
+                                    let prev = std::mem::take(&mut self.state.measurements);
+                                    self.state.push_undo_3d(UndoAction3D::MeasurementsCleared(prev));
+                                    self.state.pending_point = None;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        self.draw_ruler_measurements_list(ui);
+                    },
+                );
+            }
+
+            // 3. Análisis Ortodóncico
+            let bolton_res = self.state.bolton.evaluate();
+            let (ortho_badge, ortho_col) = if let Some(ref ant) = bolton_res.anterior_6 {
+                (format!("Bolton {:.1}%", ant.ratio_percent), ACCENT_TEAL)
+            } else {
+                ("6–6".to_string(), TEXT_MUTED)
+            };
+            inspector_section(
+                ui,
+                "m3d_sec_ortho",
+                "Análisis Ortodóncico",
+                Some((&ortho_badge, ortho_col)),
+                true,
+                |ui| {
+                    self.draw_orthodontics_tab(ui);
+                },
+            );
+
+            // 4. Coronas FDI (IA)
+            let (seg_badge, seg_col) = if self.state.is_any_seg_running() {
+                ("Segmentando…", ACCENT_TEAL)
+            } else {
+                let u_ai = self
+                    .state
+                    .upper
+                    .as_ref()
+                    .is_some_and(|a| a.seg_source == Some(SegmentationSource::OnnxAi));
+                let l_ai = self
+                    .state
+                    .lower
+                    .as_ref()
+                    .is_some_and(|a| a.seg_source == Some(SegmentationSource::OnnxAi));
+                match (u_ai, l_ai) {
+                    (true, true) => ("IA Sup + Inf ✓", ACCENT_EMERALD),
+                    (true, false) => ("IA Sup ✓", ACCENT_EMERALD),
+                    (false, true) => ("IA Inf ✓", ACCENT_EMERALD),
+                    (false, false) => ("Sin seg.", TEXT_MUTED),
+                }
+            };
+            inspector_section(
+                ui,
+                "m3d_sec_crowns",
+                "Coronas FDI (IA)",
+                Some((seg_badge, seg_col)),
+                false,
+                |ui| {
+                    self.draw_segmentation_tab(ui);
+                },
+            );
+
+            // 5. Simulador de Alineamiento
+            let has_sim = self.state.sim_upper.is_some() || self.state.sim_lower.is_some();
+            let sim_badge = if has_sim {
+                format!("{:.0}%", self.state.sim_progress * 100.0)
+            } else {
+                "Sillón".to_string()
+            };
+            inspector_section(
+                ui,
+                "m3d_sec_sim",
+                "Simulador de Alineamiento",
+                Some((&sim_badge, if has_sim { ACCENT_EMERALD } else { TEXT_MUTED })),
+                false,
+                |ui| {
+                    self.draw_simulator_tab(ui);
+                },
+            );
+
+            // 6. Registro ICP & Mapa de Calor
+            let (icp_badge, icp_col) = if let Some(ref res) = self.state.icp_last_result {
+                (format!("RMSE {:.2} mm", res.rmse_mm), ACCENT_EMERALD)
+            } else {
+                ("—".to_string(), TEXT_MUTED)
+            };
+            inspector_section(
+                ui,
+                "m3d_sec_icp",
+                "Registro ICP & Mapa de Calor",
+                Some((&icp_badge, icp_col)),
+                false,
+                |ui| {
+                    self.draw_registration_icp_tab(ui);
+                },
+            );
         });
     }
 
-    fn draw_models_and_ruler_tab(&mut self, ui: &mut Ui) {
-        self.draw_arch_card(ui, ArchKind::Upper);
-        ui.add_space(8.0);
-        self.draw_arch_card(ui, ArchKind::Lower);
-        ui.add_space(12.0);
-
-        // Point-to-point measurements list
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Mediciones 3D (mm)").strong().size(13.5));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !self.state.measurements.is_empty() && ui.small_button("Limpiar").clicked() {
-                    let prev = std::mem::take(&mut self.state.measurements);
-                    self.state.push_undo_3d(UndoAction3D::MeasurementsCleared(prev));
-                    self.state.pending_point = None;
-                }
-            });
-        });
-        ui.add_space(4.0);
-
+    fn draw_ruler_measurements_list(&mut self, ui: &mut Ui) {
         if self.state.measurements.is_empty() {
-            card_frame(ui, |ui| {
-                ui.label(
-                    RichText::new(
-                        "Activa 'Regla 3D (M)' y haz clic en dos puntos sobre cualquier modelo para medir en mm.",
-                    )
-                    .size(12.0)
-                    .color(TEXT_MUTED),
-                );
-            });
+            ui.label(
+                RichText::new(
+                    "Activa 'Regla 3D (M)' y haz clic en dos puntos sobre cualquier modelo para medir en mm.",
+                )
+                .size(11.0)
+                .color(TEXT_MUTED),
+            );
             return;
         }
 
@@ -715,7 +986,7 @@ impl OrthoCraftApp {
                 });
             });
 
-            if let Some(arch) = self.state.arch_mut(kind) {
+            if let Some(arch) = self.state.arch(kind) {
                 ui.label(
                     RichText::new(format!(
                         "{} · {} triángulos",
@@ -725,16 +996,6 @@ impl OrthoCraftApp {
                     .size(11.0)
                     .color(TEXT_MUTED),
                 );
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut arch.visible, "Visible");
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Opacidad").size(11.5).color(TEXT_MUTED));
-                    ui.add(
-                        egui::Slider::new(&mut arch.alpha, 0.15..=1.0)
-                            .show_value(true)
-                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
-                    );
-                });
             } else {
                 ui.label(
                     RichText::new("Sin modelo cargado (arrastra un .STL o pulsa Abrir)")
@@ -758,119 +1019,163 @@ impl OrthoCraftApp {
     }
 
     fn draw_orthodontics_tab(&mut self, ui: &mut Ui) {
-        // 0. Guided manual mesiodistal crown caliper (exact clinical Bolton & Discrepancy)
+        // Unified Automatic / Manual crown measurement card (like 2D Cephalometry: auto-trace + drag to refine)
         card_frame(ui, |ui| {
             let has_model = self.state.upper.is_some() || self.state.lower.is_some();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Medición Manual Guiada (6–6)").strong().size(12.5));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let measuring = self.state.tool_mode == ToolMode::MeasureCrownWidth;
-                    if ui
-                        .add_enabled(has_model, egui::Button::new(if measuring { "Detener" } else { "Medir M–D" }))
-                        .on_hover_text("Marca 2 puntos (mesial → distal) por cada diente para calcular Bolton y espacio requerido con precisión clínica")
-                        .clicked()
-                    {
-                        self.state.tool_mode = if measuring {
-                            self.state.manual_crown_pending = None;
-                            ToolMode::Navigate
-                        } else {
-                            ToolMode::MeasureCrownWidth
-                        };
-                    }
-                });
-            });
+            ui.label(RichText::new("Medición de Coronas (6–6)").strong().size(12.0));
 
             ui.horizontal(|ui| {
                 if ui
-                    .radio_value(&mut self.state.manual_crown_arch, ArchKind::Upper, "Sup. (16–26)")
-                    .changed()
-                {
-                    self.state.manual_crown_idx = 0;
-                    self.state.manual_crown_pending = None;
-                }
-                if ui
-                    .radio_value(&mut self.state.manual_crown_arch, ArchKind::Lower, "Inf. (46–36)")
-                    .changed()
-                {
-                    self.state.manual_crown_idx = 0;
-                    self.state.manual_crown_pending = None;
-                }
-            });
-
-            let fdi_list = match self.state.manual_crown_arch {
-                ArchKind::Upper => UPPER_BOLTON_12,
-                ArchKind::Lower => LOWER_BOLTON_12,
-            };
-            let current_fdi = self.state.active_manual_fdi();
-            let measured_count = self
-                .state
-                .manual_crowns
-                .iter()
-                .filter(|(a, _, _, _)| *a == self.state.manual_crown_arch)
-                .count();
-
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Diente activo:").size(11.5).color(TEXT_MUTED));
-                egui::ComboBox::from_id_salt("manual_fdi_combo")
-                    .selected_text(format!("FDI {current_fdi}"))
-                    .width(92.0)
-                    .show_ui(ui, |ui| {
-                        for (idx, &fdi) in fdi_list.iter().enumerate() {
-                            let done = self
-                                .state
-                                .manual_crowns
-                                .iter()
-                                .any(|(a, f, _, _)| *a == self.state.manual_crown_arch && *f == fdi);
-                            let lbl = if done { format!("FDI {fdi} ✓") } else { format!("FDI {fdi}") };
-                            if ui
-                                .selectable_label(self.state.manual_crown_idx == idx, lbl)
-                                .clicked()
-                            {
-                                self.state.manual_crown_idx = idx;
-                                self.state.manual_crown_pending = None;
-                            }
-                        }
-                    });
-                ui.label(RichText::new(format!("{measured_count}/12")).size(11.0).color(ACCENT_TEAL));
-                if measured_count > 0 && ui.small_button("Limpiar").clicked() {
-                    let arch = self.state.manual_crown_arch;
-                    self.state.manual_crowns.retain(|(a, _, _, _)| *a != arch);
-                    self.state.manual_crown_pending = None;
-                    self.state.manual_crown_idx = 0;
-                }
-            });
-
-            if self.state.tool_mode == ToolMode::MeasureCrownWidth {
-                let step = if self.state.manual_crown_pending.is_some() {
-                    format!("FDI {current_fdi}: haz clic en el contacto opuesto (Distal)")
-                } else {
-                    format!("FDI {current_fdi}: haz clic en el primer contacto (Mesial)")
-                };
-                ui.label(RichText::new(step).size(11.0).color(ACCENT_AMBER));
-            }
-        });
-
-        ui.add_space(6.0);
-
-        // Auto-compute from 3D segmented crowns + toggle visual overlay
-        card_frame(ui, |ui| {
-            let has_model = self.state.upper.is_some() || self.state.lower.is_some();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(has_model, egui::Button::new("Aproximar desde 3D"))
-                    .on_hover_text(
-                        "Usa la segmentación de coronas (requiere modelo ONNX para precisión clínica; sin ONNX usa aproximación geométrica)",
+                    .selectable_label(
+                        self.state.ortho_measure_mode == OrthoMeasureMode::Automatic,
+                        "Automático",
                     )
                     .clicked()
                 {
-                    self.state.compute_auto_orthodontic_analysis();
+                    self.state.ortho_measure_mode = OrthoMeasureMode::Automatic;
+                    if self.state.tool_mode == ToolMode::MeasureCrownWidth {
+                        self.state.tool_mode = ToolMode::Navigate;
+                        self.state.manual_crown_pending = None;
+                    }
                 }
-                ui.checkbox(&mut self.state.show_analysis_overlay, "Ver líneas 3D");
+                if ui
+                    .selectable_label(
+                        self.state.ortho_measure_mode == OrthoMeasureMode::Manual,
+                        "Manual",
+                    )
+                    .clicked()
+                {
+                    self.state.ortho_measure_mode = OrthoMeasureMode::Manual;
+                }
             });
+
+            ui.separator();
+
+            match self.state.ortho_measure_mode {
+                OrthoMeasureMode::Automatic => {
+                    let running = self.state.is_any_seg_running();
+                    if running {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Segmentando coronas con iMeshSegNet IA en segundo plano…")
+                                    .size(11.0)
+                                    .color(ACCENT_TEAL),
+                            );
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        let btn_lbl = if self.state.has_valid_onnx_model() {
+                            "Recalcular automático (IA)"
+                        } else {
+                            "Calcular automático (3D)"
+                        };
+                        if ui
+                            .add_enabled(has_model && !running, egui::Button::new(btn_lbl))
+                            .on_hover_text(
+                                "Usa iMeshSegNet ONNX en segundo plano para proponer los puntos M–D de cada corona. Luego puedes arrastrar cualquier punto ámbar sobre el STL para ajustarlo.",
+                            )
+                            .clicked()
+                        {
+                            self.state.compute_auto_orthodontic_analysis();
+                        }
+                        if !self.state.manual_crowns.is_empty() && ui.small_button("Limpiar").clicked() {
+                            let prev = std::mem::take(&mut self.state.manual_crowns);
+                            self.state.push_undo_3d(UndoAction3D::CrownsSnapshot(prev));
+                            self.state.recompute_from_manual_crowns();
+                        }
+                    });
+                    ui.label(
+                        RichText::new("Auto-calcula al cargar el STL si iMeshSegNet está instalado. Arrastra cualquier punto ámbar sobre el STL para afinarlo.")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                }
+                OrthoMeasureMode::Manual => {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .radio_value(&mut self.state.manual_crown_arch, ArchKind::Upper, "Sup. (16–26)")
+                            .changed()
+                        {
+                            self.state.manual_crown_idx = 0;
+                            self.state.manual_crown_pending = None;
+                        }
+                        if ui
+                            .radio_value(&mut self.state.manual_crown_arch, ArchKind::Lower, "Inf. (46–36)")
+                            .changed()
+                        {
+                            self.state.manual_crown_idx = 0;
+                            self.state.manual_crown_pending = None;
+                        }
+                    });
+
+                    let fdi_list = match self.state.manual_crown_arch {
+                        ArchKind::Upper => UPPER_BOLTON_12,
+                        ArchKind::Lower => LOWER_BOLTON_12,
+                    };
+                    let current_fdi = self.state.active_manual_fdi();
+                    let measured_count = self
+                        .state
+                        .manual_crowns
+                        .iter()
+                        .filter(|(a, _, _, _)| *a == self.state.manual_crown_arch)
+                        .count();
+
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt("manual_fdi_combo")
+                            .selected_text(format!("FDI {current_fdi}"))
+                            .width(86.0)
+                            .show_ui(ui, |ui| {
+                                for (idx, &fdi) in fdi_list.iter().enumerate() {
+                                    let done = self
+                                        .state
+                                        .manual_crowns
+                                        .iter()
+                                        .any(|(a, f, _, _)| *a == self.state.manual_crown_arch && *f == fdi);
+                                    let lbl = if done { format!("FDI {fdi} ✓") } else { format!("FDI {fdi}") };
+                                    if ui
+                                        .selectable_label(self.state.manual_crown_idx == idx, lbl)
+                                        .clicked()
+                                    {
+                                        self.state.manual_crown_idx = idx;
+                                        self.state.manual_crown_pending = None;
+                                    }
+                                }
+                            });
+
+                        let measuring = self.state.tool_mode == ToolMode::MeasureCrownWidth;
+                        if ui
+                            .add_enabled(
+                                has_model,
+                                egui::Button::new(if measuring { "Detener" } else { "Medir M–D" }),
+                            )
+                            .clicked()
+                        {
+                            self.state.tool_mode = if measuring {
+                                self.state.manual_crown_pending = None;
+                                ToolMode::Navigate
+                            } else {
+                                ToolMode::MeasureCrownWidth
+                            };
+                        }
+                        ui.label(RichText::new(format!("{measured_count}/12")).size(11.0).color(ACCENT_TEAL));
+                    });
+
+                    if self.state.tool_mode == ToolMode::MeasureCrownWidth {
+                        let step = if self.state.manual_crown_pending.is_some() {
+                            format!("FDI {current_fdi}: haz clic en Distal")
+                        } else {
+                            format!("FDI {current_fdi}: haz clic en Mesial")
+                        };
+                        ui.label(RichText::new(step).size(11.0).color(ACCENT_AMBER));
+                    }
+                }
+            }
+
             if self.state.show_analysis_overlay {
                 ui.label(
-                    RichText::new("■ Verde: perímetro disp.  ■ Ámbar: coronas (6-6)  ■ Celeste: anchuras")
-                        .size(10.5)
+                    RichText::new("■ Verde: perímetro  ■ Ámbar: coronas (editables)  ■ Celeste: anchuras")
+                        .size(10.0)
                         .color(TEXT_MUTED),
                 );
             }
@@ -1157,8 +1462,6 @@ impl OrthoCraftApp {
     }
 
     fn draw_segmentation_tab(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Segmentación de Coronas (FDI)").strong().size(13.5));
-
         card_frame(ui, |ui| {
             ui.label(RichText::new("Arcada objetivo:").size(12.0));
             ui.horizontal(|ui| {
@@ -1168,57 +1471,86 @@ impl OrthoCraftApp {
 
             let kind = self.state.seg_target_arch;
             let loaded = self.state.arch(kind).is_some();
+            let has_onnx = self.state.has_valid_onnx_model();
+            let running = self.state.is_seg_running(kind);
+            let seg_source = self.state.arch(kind).and_then(|a| a.seg_source);
+
+            ui.add_space(4.0);
+            if running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Segmentando con iMeshSegNet IA en segundo plano…")
+                            .size(11.5)
+                            .color(ACCENT_TEAL),
+                    );
+                });
+            } else {
+                match seg_source {
+                    Some(SegmentationSource::OnnxAi) => {
+                        ui.label(
+                            RichText::new("✓ Segmentación activa: iMeshSegNet IA (ONNX)")
+                                .size(11.5)
+                                .color(ACCENT_EMERALD),
+                        );
+                    }
+                    Some(SegmentationSource::GeometricFallback) => {
+                        ui.label(
+                            RichText::new("⚠ Segmentación geométrica (sin IA) — recomendada solo sin modelo")
+                                .size(11.0)
+                                .color(ACCENT_AMBER),
+                        );
+                    }
+                    None if has_onnx => {
+                        ui.label(
+                            RichText::new("✓ Modelo iMeshSegNet ONNX listo (100% local)")
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("Sin modelo ONNX configurado (configúralo abajo o en 'Modelos IA')")
+                                .size(11.0)
+                                .color(ACCENT_AMBER),
+                        );
+                    }
+                }
+            }
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui
+                if has_onnx {
+                    let lbl = if seg_source == Some(SegmentationSource::OnnxAi) {
+                        "Re-segmentar arcada"
+                    } else {
+                        "Segmentar arcada (IA)"
+                    };
+                    if ui
+                        .add_enabled(loaded && !running, egui::Button::new(lbl))
+                        .on_hover_text("Ejecuta iMeshSegNet ONNX en segundo plano sin congelar el visor 3D")
+                        .clicked()
+                    {
+                        self.state.start_onnx_segmentation_bg(kind, true);
+                    }
+                    let both_loaded = self.state.upper.is_some() && self.state.lower.is_some();
+                    if both_loaded
+                        && ui
+                            .add_enabled(!self.state.is_any_seg_running(), egui::Button::new("Ambas (IA)"))
+                            .on_hover_text("Segmenta Maxilar Superior e Inferior en segundo plano con iMeshSegNet IA")
+                            .clicked()
+                    {
+                        self.state.start_onnx_segmentation_bg(ArchKind::Upper, true);
+                        self.state.start_onnx_segmentation_bg(ArchKind::Lower, true);
+                    }
+                } else if ui
                     .add_enabled(loaded, egui::Button::new("Segmentar (Geométrica)"))
-                    .on_hover_text("Segmentación local rápida en Rust sin modelo externo")
+                    .on_hover_text("Aproximación local sin modelo IA")
                     .clicked()
                 {
                     self.state.run_heuristic_segmentation(kind);
                 }
-                if self.state.arch(kind).and_then(|a| a.segmentation.as_ref()).is_some()
-                    && ui.small_button("Quitar color").clicked()
-                {
-                    self.state.clear_segmentation_colors(kind);
-                }
             });
-        });
-
-        ui.add_space(8.0);
-
-        // Optional external ONNX (MeshSegNet / custom MIT model)
-        card_frame(ui, |ui| {
-            ui.label(RichText::new("Modelo IA externo (ONNX / MeshSegNet)").strong().size(12.0));
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.state.seg_onnx_path)
-                        .hint_text("Ruta a tu modelo .onnx local…")
-                        .desired_width(210.0),
-                );
-                if ui.small_button("…").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("ONNX", &["onnx"])
-                        .pick_file()
-                {
-                    self.state.seg_onnx_path = path.display().to_string();
-                }
-            });
-            let kind = self.state.seg_target_arch;
-            let can_onnx = self.state.arch(kind).is_some()
-                && !self.state.seg_onnx_path.trim().is_empty();
-            if ui
-                .add_enabled(can_onnx, egui::Button::new("Segmentar (ONNX)"))
-                .clicked()
-            {
-                self.state.run_onnx_segmentation(kind);
-            }
-            ui.label(
-                RichText::new("Entrada esperada: [1, 15, N] (MeshSegNet). 100% local vía ort.")
-                    .size(10.5)
-                    .color(TEXT_MUTED),
-            );
         });
 
         ui.add_space(8.0);
@@ -1329,8 +1661,6 @@ impl OrthoCraftApp {
     }
 
     fn draw_simulator_tab(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Simulador de Alineamiento (Sillón)").strong().size(13.5));
-
         card_frame(ui, |ui| {
             ui.label(RichText::new("Arcada a simular:").size(12.0));
             ui.horizontal(|ui| {
@@ -1348,9 +1678,20 @@ impl OrthoCraftApp {
             ui.add_space(4.0);
             let kind = self.state.sim_arch;
             let loaded = self.state.arch(kind).is_some();
+            let running = self.state.is_seg_running(kind);
+            if running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        RichText::new("Esperando segmentación iMeshSegNet IA…")
+                            .size(11.5)
+                            .color(ACCENT_TEAL),
+                    );
+                });
+            }
             if ui
-                .add_enabled(loaded, egui::Button::new("Generar simulación"))
-                .on_hover_text("Usa la segmentación de coronas (ONNX si está instalado) para calcular el alineamiento ideal")
+                .add_enabled(loaded && !running, egui::Button::new("Generar simulación"))
+                .on_hover_text("Usa la segmentación de coronas iMeshSegNet IA para calcular el alineamiento ideal")
                 .clicked()
             {
                 self.state.build_alignment_simulation(kind);
@@ -1467,18 +1808,92 @@ impl OrthoCraftApp {
         let rect = ui.available_rect_before_wrap();
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
 
-        // Handle 3D camera interaction
-        let shift = ui.input(|i| i.modifiers.shift);
-        if response.dragged_by(egui::PointerButton::Primary) && !shift {
-            let delta = response.drag_delta();
-            self.state
-                .camera
-                .orbit(-delta.x as f64 * 0.0075, delta.y as f64 * 0.0075);
-        } else if response.dragged_by(egui::PointerButton::Secondary)
-            || (response.dragged_by(egui::PointerButton::Primary) && shift)
+        // Interactive 3D dragging of editable crown M-D endpoints (like 2D cephalometry!)
+        let (shift, pointer_pos, primary_down, primary_pressed) = ui.input(|i| {
+            (
+                i.modifiers.shift,
+                i.pointer.hover_pos(),
+                i.pointer.primary_down(),
+                i.pointer.primary_pressed(),
+            )
+        });
+
+        let hovered_crown_hit: Option<(usize, bool)> = if self.state.show_analysis_overlay
+            && self.state.tool_mode == ToolMode::Navigate
+            && response.hovered()
+            && let Some(screen_pos) = pointer_pos
         {
-            let delta = response.drag_delta();
-            self.state.camera.pan(delta.x as f64, delta.y as f64);
+            let mut best: Option<(usize, bool, f32)> = None;
+            for (idx, &(arch_kind, _, p_a, p_b)) in self.state.manual_crowns.iter().enumerate() {
+                if !self.state.arch(arch_kind).is_some_and(|a| a.visible) {
+                    continue;
+                }
+                for (is_end, pt) in [(false, p_a), (true, p_b)] {
+                    if let Some([x, y]) = self
+                        .state
+                        .camera
+                        .project_to_viewport(pt, rect.width(), rect.height())
+                    {
+                        let sp = Pos2::new(rect.min.x + x, rect.min.y + y);
+                        let d = sp.distance(screen_pos);
+                        if d <= 10.0 && best.is_none_or(|b| d < b.2) {
+                            best = Some((idx, is_end, d));
+                        }
+                    }
+                }
+            }
+            best.map(|(i, e, _)| (i, e))
+        } else {
+            None
+        };
+
+        if primary_pressed && let Some(hit) = hovered_crown_hit {
+            let prev = self.state.manual_crowns.clone();
+            self.state.push_undo_3d(UndoAction3D::CrownsSnapshot(prev));
+            self.state.dragging_crown_pt = Some(hit);
+        }
+        if !primary_down {
+            self.state.dragging_crown_pt = None;
+        }
+
+        if let Some((idx, is_end)) = self.state.dragging_crown_pt {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Some(pos) = pointer_pos {
+                let ndc_x = ((pos.x - rect.min.x) / rect.width().max(1.0)) * 2.0 - 1.0;
+                let ndc_y = 1.0 - ((pos.y - rect.min.y) / rect.height().max(1.0)) * 2.0;
+                let aspect = (rect.width() / rect.height().max(1.0)) as f64;
+                let ray = self.state.camera.ndc_to_ray(ndc_x as f64, ndc_y as f64, aspect);
+                if let Some(hit) = self.state.raycast_visible(ray)
+                    && let Some(entry) = self.state.manual_crowns.get_mut(idx)
+                {
+                    if is_end {
+                        entry.3 = hit.point;
+                    } else {
+                        entry.2 = hit.point;
+                    }
+                    let fdi = entry.1;
+                    let w = (entry.3 - entry.2).length();
+                    self.state.recompute_from_manual_crowns();
+                    self.state.status_message = Some(format!("Ajustando FDI {fdi}: {w:.2} mm"));
+                }
+            }
+        } else {
+            if hovered_crown_hit.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+
+            // Handle 3D camera interaction
+            if response.dragged_by(egui::PointerButton::Primary) && !shift {
+                let delta = response.drag_delta();
+                self.state
+                    .camera
+                    .orbit(-delta.x as f64 * 0.0075, delta.y as f64 * 0.0075);
+            } else if response.dragged_by(egui::PointerButton::Secondary)
+                || (response.dragged_by(egui::PointerButton::Primary) && shift)
+            {
+                let delta = response.drag_delta();
+                self.state.camera.pan(delta.x as f64, delta.y as f64);
+            }
         }
 
         if response.hovered() {
@@ -1630,6 +2045,70 @@ impl OrthoCraftApp {
                                 );
                             });
                         }
+
+                        ui.separator();
+                        let rule_active = self.state.tool_mode == ToolMode::MeasurePointToPoint;
+                        let has_any_seg = self
+                            .state
+                            .upper
+                            .as_ref()
+                            .is_some_and(|a| a.segmentation.is_some())
+                            || self
+                                .state
+                                .lower
+                                .as_ref()
+                                .is_some_and(|a| a.segmentation.is_some());
+                        let any_colored = self
+                            .state
+                            .upper
+                            .as_ref()
+                            .is_some_and(|a| a.using_vertex_colors)
+                            || self
+                                .state
+                                .lower
+                                .as_ref()
+                                .is_some_and(|a| a.using_vertex_colors);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(
+                                    rule_active,
+                                    RichText::new("Regla 3D (M)").size(11.5),
+                                )
+                                .on_hover_text("Medir distancia punto a punto en mm sobre el STL (atajo: M)")
+                                .clicked()
+                            {
+                                self.state.tool_mode = if rule_active {
+                                    self.state.pending_point = None;
+                                    ToolMode::Navigate
+                                } else {
+                                    ToolMode::MeasurePointToPoint
+                                };
+                            }
+                            if has_any_seg {
+                                if ui
+                                    .selectable_label(
+                                        any_colored,
+                                        RichText::new("Colores FDI").size(11.5),
+                                    )
+                                    .on_hover_text("Mostrar u ocultar los colores de segmentación FDI sobre los modelos 3D")
+                                    .clicked()
+                                {
+                                    let next = !any_colored;
+                                    self.state.set_segmentation_colors_visible(ArchKind::Upper, next);
+                                    self.state.set_segmentation_colors_visible(ArchKind::Lower, next);
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.state.show_analysis_overlay,
+                                        RichText::new("Medidas 3D").size(11.5),
+                                    )
+                                    .on_hover_text("Mostrar u ocultar las medidas 3D de coronas, perímetro y anchuras")
+                                    .clicked()
+                                {
+                                    self.state.show_analysis_overlay = !self.state.show_analysis_overlay;
+                                }
+                            }
+                        });
                     });
             });
     }
@@ -1702,35 +2181,39 @@ impl OrthoCraftApp {
             painter.circle_stroke(p, 7.0, Stroke::new(1.5, Color32::WHITE));
         }
 
-        // Draw manual mesiodistal crown measurements (exact clinical Bolton & Discrepancy)
-        if let Some(pending) = self.state.manual_crown_pending
-            && let Some(p) = project(pending)
-        {
-            painter.circle_filled(p, 4.5, ACCENT_AMBER);
-            painter.circle_stroke(p, 6.5, Stroke::new(1.5, Color32::WHITE));
-        }
-        for &(arch_kind, fdi, p_a, p_b) in &self.state.manual_crowns {
-            let visible = self.state.arch(arch_kind).is_some_and(|a| a.visible);
-            if !visible {
-                continue;
+        // Draw editable mesiodistal crown measurements (populated by Automatic or Manual)
+        if self.state.show_analysis_overlay {
+            if let Some(pending) = self.state.manual_crown_pending
+                && let Some(p) = project(pending)
+            {
+                painter.circle_filled(p, 4.5, ACCENT_AMBER);
+                painter.circle_stroke(p, 6.5, Stroke::new(1.5, Color32::WHITE));
             }
-            if let (Some(a), Some(b)) = (project(p_a), project(p_b)) {
-                let width = (p_b - p_a).length();
-                painter.line_segment([a, b], Stroke::new(2.2, ACCENT_AMBER));
-                painter.circle_filled(a, 3.5, ACCENT_AMBER);
-                painter.circle_filled(b, 3.5, ACCENT_AMBER);
-                let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 8.0);
-                painter.text(
-                    mid,
-                    egui::Align2::CENTER_BOTTOM,
-                    format!("{fdi}: {width:.1} mm"),
-                    FontId::proportional(10.5),
-                    ACCENT_AMBER,
-                );
+            for &(arch_kind, fdi, p_a, p_b) in &self.state.manual_crowns {
+                let visible = self.state.arch(arch_kind).is_some_and(|a| a.visible);
+                if !visible {
+                    continue;
+                }
+                if let (Some(a), Some(b)) = (project(p_a), project(p_b)) {
+                    let width = (p_b - p_a).length();
+                    painter.line_segment([a, b], Stroke::new(2.2, ACCENT_AMBER));
+                    painter.circle_filled(a, 4.0, ACCENT_AMBER);
+                    painter.circle_filled(b, 4.0, ACCENT_AMBER);
+                    painter.circle_stroke(a, 5.0, Stroke::new(1.0, Color32::WHITE));
+                    painter.circle_stroke(b, 5.0, Stroke::new(1.0, Color32::WHITE));
+                    let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 8.0);
+                    painter.text(
+                        mid,
+                        egui::Align2::CENTER_BOTTOM,
+                        format!("{fdi}: {width:.1} mm"),
+                        FontId::proportional(10.5),
+                        ACCENT_AMBER,
+                    );
+                }
             }
         }
 
-        // Draw 3D orthodontic analysis lines (crown chords for Bolton/Discrepancy, arch perimeter, transverse widths)
+        // Draw 3D orthodontic arch perimeter & transverse widths (crown chords are drawn above from unified list)
         if self.state.show_analysis_overlay {
             for arch in [&self.state.upper, &self.state.lower].into_iter().flatten() {
                 if !arch.visible {
@@ -1747,24 +2230,7 @@ impl OrthoCraftApp {
                     }
                 }
 
-                // 2. Crown mesiodistal width chords (Espacio Requerido + Bolton 6/12 — Amber)
-                for &(fdi, p_a, p_b, width) in &ov.crown_chords {
-                    if let (Some(a), Some(b)) = (project(p_a), project(p_b)) {
-                        painter.line_segment([a, b], Stroke::new(2.0, ACCENT_AMBER));
-                        painter.circle_filled(a, 2.5, ACCENT_AMBER);
-                        painter.circle_filled(b, 2.5, ACCENT_AMBER);
-                        let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 6.0);
-                        painter.text(
-                            mid,
-                            egui::Align2::CENTER_BOTTOM,
-                            format!("{fdi}: {width:.1}"),
-                            FontId::proportional(9.5),
-                            ACCENT_AMBER,
-                        );
-                    }
-                }
-
-                // 3. Intercanine & Intermolar chords (Teal)
+                // 2. Intercanine & Intermolar chords (Teal)
                 for (prefix, chord) in [("IC", ov.intercanine_chord), ("IM", ov.intermolar_chord)] {
                     if let Some((p_a, p_b, dist)) = chord
                         && let (Some(a), Some(b)) = (project(p_a), project(p_b))

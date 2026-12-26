@@ -1,5 +1,7 @@
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
+use ort::environment::Environment;
 use ort::session::Session;
 use ort::value::Tensor;
 
@@ -7,6 +9,27 @@ use crate::mesh::{ArchKind, TriangleMesh};
 use crate::segmentation::{
     LABEL_GINGIVA, MeshSegmentation, propagate_and_smooth_labels, sample_mesh_for_segmentation,
 };
+
+static ORT_ENV: OnceLock<Environment> = OnceLock::new();
+static ORT_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Returns the process-wide ONNX Runtime `Environment` singleton.
+/// `ort` only allows one environment per process, so all ONNX models (iMeshSegNet Upper/Lower,
+/// CEPHA29, etc.) must share this instance safely across threads.
+pub fn shared_ort_env() -> Result<&'static Environment, String> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    let _guard = ORT_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    let env = ort::init()
+        .with_name("OrthoCraft")
+        .build()
+        .map_err(|e| format!("Error inicializando ORT: {e}"))?;
+    Ok(ORT_ENV.get_or_init(|| env))
+}
 
 /// Runs a user-supplied MeshSegNet-compatible `.onnx` model (`[1, 15, N]` -> `[1, C, N]` or `[1, N, C]`)
 /// locally via ONNX Runtime (`ort`), then propagates & smooths FDI labels onto the full STL mesh.
@@ -19,12 +42,9 @@ pub fn segment_mesh_onnx(
     let sampled = sample_mesh_for_segmentation(mesh, target_faces);
     let n = sampled.centroids.len();
 
-    let env = ort::init()
-        .with_name("OrthoCraft-MeshSeg")
-        .build()
-        .map_err(|e| format!("Error inicializando ORT: {e}"))?;
+    let env = shared_ort_env()?;
 
-    let mut session = Session::builder(&env)
+    let mut session = Session::builder(env)
         .map_err(|e| e.to_string())?
         .with_intra_threads(4)
         .map_err(|e| e.to_string())?

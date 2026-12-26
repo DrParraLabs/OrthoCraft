@@ -14,6 +14,14 @@ sin costo.
 - **MeshSegNet (compatible)** — pesos `.onnx` aportados por el usuario para
   segmentación 3D de coronas en escaneos intraorales, vía ONNX Runtime.
   Código de referencia MIT (Lian et al., IEEE TMI 2020).
+- **YuNet** — `opencv/face_detection_yunet` (`face_detection_yunet_2023mar.onnx`, ~230 KB, **MIT**):
+  detector facial + 5 landmarks (ojos, nariz, comisuras labiales) para nivelar
+  automáticamente la línea interpupilar y recortar fotografías clínicas extraorales.
+  Descarga a petición del usuario; no se incluye en el repo.
+- **CLIP ViT-B/32 Vision INT8** — `Xenova/clip-vit-base-patch32` (`onnx/vision_model_int8.onnx`, ~88 MB, **MIT**):
+  encoder visual zero-shot para clasificar y seleccionar automáticamente las 8 vistas
+  clínicas ortodóncicas desde una carpeta de fotografías. Descarga a petición del
+  usuario; no se incluye en el repo.
 
 ## Candidatos verificados en Hugging Face
 

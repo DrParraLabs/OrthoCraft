@@ -3,10 +3,10 @@ name = "orthocraft-app"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
-default-run = "orthocraft"
+default-run = "OrthoCraft"
 
 [[bin]]
-name = "orthocraft"
+name = "OrthoCraft"
 path = "src/main.rs"
 
 [package.metadata.bundle]
@@ -27,5 +27,6 @@ egui-wgpu.workspace = true
 glam.workspace = true
 rfd.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+ort = "2.0.0-rc.15"
 dirs = "7.0.0"
 ureq = "3.6.0"

@@ -87,7 +87,7 @@ Requires Rust `1.101.0` (pinned automatically via [rust-toolchain.toml](rust-too
 ### Desktop Application (Recommended: `--release` for 1M+ triangle STLs)
 
 ```bash
-cargo run --release --bin orthocraft
+cargo run --release --bin OrthoCraft
 ```
 
 ### Headless CLI & MCP Server
