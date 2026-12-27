@@ -293,7 +293,12 @@ impl OrthoCraftApp {
                 .status_message
                 .as_deref()
                 .unwrap_or("Procesamiento 100% local · Arrastra archivos .STL al visor");
-            ui.label(RichText::new(msg).size(11.5).color(TEXT_MUTED));
+            let msg_color = if self.state.status_is_error {
+                ACCENT_ROSE
+            } else {
+                TEXT_MUTED
+            };
+            ui.label(RichText::new(msg).size(11.5).color(msg_color));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(

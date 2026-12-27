@@ -5,7 +5,7 @@ use orthocraft_ortho::MeasurementLinkTarget;
 use crate::state::{
     LOWER_BOLTON_12, OrthoMeasureMode, SegmentationSource, ToolMode, UPPER_BOLTON_12, UndoAction3D,
 };
-use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_TEAL, TEXT_MUTED};
+use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, TEXT_MUTED};
 
 use super::{
     OrthoCraftApp, card_frame, draw_bolton_result, draw_discrepancy_block, mm_input_row, opt_mm_row,
@@ -114,6 +114,9 @@ impl OrthoCraftApp {
                         .size(11.5)
                         .color(TEXT_MUTED),
                 );
+            }
+            if let Some(err) = self.state.arch_load_error(kind) {
+                ui.label(RichText::new(err).strong().size(11.0).color(ACCENT_ROSE));
             }
         });
 
@@ -714,13 +717,28 @@ impl OrthoCraftApp {
                         );
                     }
                     Some(SegmentationSource::GeometricFallback) => {
-                        ui.label(
-                            RichText::new(
-                                "⚠ Segmentación geométrica (sin IA) — recomendada solo sin modelo",
-                            )
-                            .size(11.0)
-                            .color(ACCENT_AMBER),
-                        );
+                        let count = self
+                            .state
+                            .arch(kind)
+                            .and_then(|a| a.segmentation.as_ref())
+                            .map_or(0, |s| s.tooth_widths_mm.len());
+                        if count == 0 {
+                            ui.label(
+                                RichText::new(
+                                    "⚠ Segmentación geométrica: 0 coronas detectadas (revisa orientación o usa iMeshSegNet IA)",
+                                )
+                                .size(11.0)
+                                .color(ACCENT_ROSE),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "✓ Segmentación geométrica (sin IA): {count} coronas FDI detectadas"
+                                ))
+                                .size(11.0)
+                                .color(ACCENT_AMBER),
+                            );
+                        }
                     }
                     None if has_onnx => {
                         ui.label(

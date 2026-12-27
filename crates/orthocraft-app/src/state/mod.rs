@@ -129,6 +129,8 @@ pub struct AppState {
     pub vault_recovery_input: String,
     pub vault_remember_in_keychain: bool,
     pub vault_saved_in_keychain: bool,
+    pub vault_error_message: Option<String>,
+    pub patient_form_error: Option<String>,
     pub show_patients_window: bool,
     pub patients_cache: Vec<PatientRecord>,
     pub visits_cache: Vec<VisitRecord>,
@@ -139,8 +141,14 @@ pub struct AppState {
     pub last_autosave_check: Instant,
     pub new_patient_name: String,
     pub new_patient_age: String,
+    pub new_patient_dob_year: Option<i32>,
+    pub new_patient_dob_month: Option<u8>,
+    pub new_patient_dob_day: Option<u8>,
     pub new_patient_notes: String,
     pub new_visit_label: String,
+    pub new_visit_year: i32,
+    pub new_visit_month: u8,
+    pub new_visit_day: u8,
 
     // Point-to-point 3D measurements
     pub pending_point: Option<DVec3>,
@@ -228,7 +236,11 @@ pub struct AppState {
     pub logo_texture: Option<eframe::egui::TextureHandle>,
     pub models_stl_auto_collapsed: bool,
 
+    pub arch_load_error_upper: Option<String>,
+    pub arch_load_error_lower: Option<String>,
+
     pub status_message: Option<String>,
+    pub status_is_error: bool,
 }
 
 impl AppState {
@@ -262,6 +274,8 @@ impl AppState {
             vault_recovery_input: String::new(),
             vault_remember_in_keychain: false,
             vault_saved_in_keychain: false,
+            vault_error_message: None,
+            patient_form_error: None,
             show_patients_window: false,
             patients_cache: Vec::new(),
             visits_cache: Vec::new(),
@@ -272,8 +286,14 @@ impl AppState {
             last_autosave_check: Instant::now(),
             new_patient_name: String::new(),
             new_patient_age: String::new(),
+            new_patient_dob_year: None,
+            new_patient_dob_month: None,
+            new_patient_dob_day: None,
             new_patient_notes: String::new(),
             new_visit_label: "Inicial".to_string(),
+            new_visit_year: { orthocraft_vault::today_ymd().0 },
+            new_visit_month: { orthocraft_vault::today_ymd().1 },
+            new_visit_day: { orthocraft_vault::today_ymd().2 },
             pending_point: None,
             measurements: Vec::new(),
             next_measurement_id: 1,
@@ -341,7 +361,34 @@ impl AppState {
             show_model_setup: false,
             logo_texture: None,
             models_stl_auto_collapsed: false,
+            arch_load_error_upper: None,
+            arch_load_error_lower: None,
             status_message: None,
+            status_is_error: false,
+        }
+    }
+
+    pub fn set_status_ok(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+        self.status_is_error = false;
+    }
+
+    pub fn set_status_error(&mut self, msg: impl Into<String>) {
+        self.status_message = Some(msg.into());
+        self.status_is_error = true;
+    }
+
+    pub fn arch_load_error(&self, kind: ArchKind) -> Option<&str> {
+        match kind {
+            ArchKind::Upper => self.arch_load_error_upper.as_deref(),
+            ArchKind::Lower => self.arch_load_error_lower.as_deref(),
+        }
+    }
+
+    fn set_arch_load_error(&mut self, kind: ArchKind, err: Option<String>) {
+        match kind {
+            ArchKind::Upper => self.arch_load_error_upper = err,
+            ArchKind::Lower => self.arch_load_error_lower = err,
         }
     }
 
@@ -351,7 +398,9 @@ impl AppState {
         {
             Ok(b) => b,
             Err(err) => {
-                self.status_message = Some(format!("Error leyendo STL: {err}"));
+                let msg = format!("No se pudo cargar el modelo: {err}");
+                self.set_arch_load_error(kind, Some(msg.clone()));
+                self.set_status_error(msg);
                 return;
             }
         };
@@ -361,6 +410,7 @@ impl AppState {
             .unwrap_or("model.stl");
         match load_stl_from_bytes(mesh_name, &raw_bytes) {
             Ok(mesh) => {
+                self.set_arch_load_error(kind, None);
                 self.set_arch_mesh(kind, mesh);
                 if let Some(arch) = self.arch_mut(kind) {
                     arch.source_path = Some(path.display().to_string());
@@ -408,7 +458,7 @@ impl AppState {
                         }
                     }
                     self.recompute_from_manual_crowns();
-                    self.status_message = Some(format!(
+                    self.set_status_ok(format!(
                         "{} cargado ({tris} triángulos) · Segmentación IA restaurada desde caché ({count} coronas FDI).",
                         kind.label()
                     ));
@@ -417,17 +467,18 @@ impl AppState {
 
                 if self.auto_segment_on_load && self.has_valid_onnx_model() {
                     self.start_onnx_segmentation_bg(kind, false);
-                    self.status_message = Some(format!(
+                    self.set_status_ok(format!(
                         "{} cargado ({tris} triángulos) · Segmentando coronas con iMeshSegNet IA en segundo plano…",
                         kind.label()
                     ));
                 } else {
-                    self.status_message =
-                        Some(format!("{} cargado ({tris} triángulos)", kind.label()));
+                    self.set_status_ok(format!("{} cargado ({tris} triángulos)", kind.label()));
                 }
             }
             Err(err) => {
-                self.status_message = Some(format!("Error al cargar STL: {err}"));
+                let msg = format!("No se pudo cargar el modelo: {err}");
+                self.set_arch_load_error(kind, Some(msg.clone()));
+                self.set_status_error(msg);
             }
         }
     }

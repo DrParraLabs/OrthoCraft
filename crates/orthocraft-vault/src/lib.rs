@@ -181,6 +181,76 @@ pub enum VaultError {
     DecryptionFailed,
     #[error("Se requiere la Clave de Recuperación para desbloquear este vault cifrado")]
     RecoveryKeyRequired,
+    #[error("La edad debe estar entre 0 y 120 años (valor recibido: {0})")]
+    InvalidAge(u8),
+}
+
+/// Returns `(year, month, day)` in UTC for the current system clock using Howard Hinnant's
+/// `civil_from_days` algorithm (zero external date dependencies).
+pub fn today_ymd() -> (i32, u8, u8) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m as u8, d as u8)
+}
+
+/// Returns the number of days in `month` (`1..=12`) for the given Gregorian `year`.
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+/// Computes completed years of age from a `(year, month, day)` date of birth relative to `today`,
+/// validating that the date is real, not in the future, and within `0..=120` years.
+pub fn compute_age_from_dob(
+    year: i32,
+    month: u8,
+    day: u8,
+    today: (i32, u8, u8),
+) -> Result<u8, String> {
+    let max_d = days_in_month(year, month);
+    if max_d == 0 || day == 0 || day > max_d {
+        return Err("Fecha de nacimiento inválida.".to_string());
+    }
+    if (year, month, day) > today {
+        return Err("La fecha de nacimiento no puede ser futura.".to_string());
+    }
+    let mut age = today.0 - year;
+    if (today.1, today.2) < (month, day) {
+        age -= 1;
+    }
+    if !(0..=120).contains(&age) {
+        return Err("La edad debe estar entre 0 y 120 años.".to_string());
+    }
+    Ok(age as u8)
+}
+
+/// Validates an optional patient age input string (must be empty or an integer in `0..=120`).
+pub fn validate_patient_age(raw: &str) -> Result<Option<u8>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<i64>() {
+        Ok(n) if (0..=120).contains(&n) => Ok(Some(n as u8)),
+        _ => Err("La edad debe estar entre 0 y 120 años.".to_string()),
+    }
 }
 
 /// Standard 9-view clinical orthodontic photography slots (4 extraoral + 5 intraoral cross).
@@ -438,6 +508,11 @@ impl PatientVault {
         age_years: Option<u8>,
         notes: &str,
     ) -> Result<i64, VaultError> {
+        if let Some(a) = age_years
+            && a > 120
+        {
+            return Err(VaultError::InvalidAge(a));
+        }
         let name_val = match self.crypto {
             Some(ref c) => c.encrypt_string(code_or_name.trim(), b"patient:name")?,
             None => code_or_name.trim().to_string(),
@@ -855,5 +930,40 @@ mod tests {
         assert_eq!(res2.data, "texto plano legacy");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patient_age_validation_bounds() {
+        // Valid boundary values
+        assert_eq!(validate_patient_age(""), Ok(None));
+        assert_eq!(validate_patient_age("   "), Ok(None));
+        assert_eq!(validate_patient_age("0"), Ok(Some(0)));
+        assert_eq!(validate_patient_age("25"), Ok(Some(25)));
+        assert_eq!(validate_patient_age("120"), Ok(Some(120)));
+
+        // Out-of-range and invalid values
+        assert!(validate_patient_age("-1").is_err());
+        assert!(validate_patient_age("121").is_err());
+        assert!(validate_patient_age("99999").is_err());
+        assert!(validate_patient_age("abc").is_err());
+
+        // Vault defense-in-depth rejection
+        let vault = PatientVault::open_in_memory().unwrap();
+        assert!(vault.create_patient("Valid Min", Some(0), "").is_ok());
+        assert!(vault.create_patient("Valid Max", Some(120), "").is_ok());
+        assert!(vault.create_patient("Invalid", Some(121), "").is_err());
+
+        // DOB calculation & validation (leap years, future dates, boundaries)
+        let today = (2026, 12, 27);
+        assert_eq!(compute_age_from_dob(2026, 12, 27, today), Ok(0));
+        assert_eq!(compute_age_from_dob(2012, 12, 27, today), Ok(14));
+        assert_eq!(compute_age_from_dob(2012, 12, 28, today), Ok(13));
+        assert_eq!(compute_age_from_dob(1906, 12, 27, today), Ok(120));
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert!(compute_age_from_dob(2026, 12, 28, today).is_err()); // future
+        assert!(compute_age_from_dob(1905, 12, 27, today).is_err()); // 121 years
+        assert!(compute_age_from_dob(2026, 2, 29, today).is_err()); // invalid non-leap
+        assert!(compute_age_from_dob(2026, 13, 1, today).is_err()); // invalid month
     }
 }

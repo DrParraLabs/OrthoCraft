@@ -19,26 +19,41 @@ use orthocraft_core::{
 use orthocraft_ortho::BoltonInput;
 use serde_json::{Value, json};
 
+const EXIT_USAGE: i32 = 2;
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         print_usage();
-        return;
+        std::process::exit(EXIT_USAGE);
     }
 
     match args[0].as_str() {
+        "-h" | "--help" | "help" => {
+            print_usage();
+        }
         "stl-info" => {
             let Some(path) = args.get(1) else {
                 eprintln!("Uso: orthocraft-cli stl-info <modelo.stl>");
-                std::process::exit(1);
+                std::process::exit(EXIT_USAGE);
             };
             print_json_result(cmd_stl_info(&json!({ "path": path })));
         }
         "bolton" => {
-            let u6: f64 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            let l6: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            let u12: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.0);
-            let l12: f64 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let (Some(u6_s), Some(l6_s)) = (args.get(1), args.get(2)) else {
+                eprintln!("Uso: orthocraft-cli bolton <u6> <l6> [u12] [l12]");
+                std::process::exit(EXIT_USAGE);
+            };
+            let parse_req = |s: &str, name: &str| -> f64 {
+                s.parse::<f64>().unwrap_or_else(|_| {
+                    eprintln!("Error: argumento inválido '{name}' = '{s}' (se esperaba número)");
+                    std::process::exit(EXIT_USAGE);
+                })
+            };
+            let u6 = parse_req(u6_s, "u6");
+            let l6 = parse_req(l6_s, "l6");
+            let u12 = args.get(3).map_or(0.0, |s| parse_req(s, "u12"));
+            let l12 = args.get(4).map_or(0.0, |s| parse_req(s, "l12"));
             print_json_result(cmd_bolton(&json!({
                 "upper_anterior_6_mm": u6,
                 "lower_anterior_6_mm": l6,
@@ -49,9 +64,15 @@ fn main() {
         "icp" => {
             let (Some(moving), Some(reference)) = (args.get(1), args.get(2)) else {
                 eprintln!("Uso: orthocraft-cli icp <movil.stl> <referencia.stl> [trim_ratio]");
-                std::process::exit(1);
+                std::process::exit(EXIT_USAGE);
             };
-            let trim: f64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(0.80);
+            let trim: f64 = match args.get(3) {
+                Some(s) => s.parse::<f64>().unwrap_or_else(|_| {
+                    eprintln!("Error: trim_ratio inválido '{s}'");
+                    std::process::exit(EXIT_USAGE);
+                }),
+                None => 0.80,
+            };
             print_json_result(cmd_icp(&json!({
                 "moving_path": moving,
                 "reference_path": reference,
@@ -61,8 +82,16 @@ fn main() {
         "segment" => {
             let (Some(path), Some(arch)) = (args.get(1), args.get(2)) else {
                 eprintln!("Uso: orthocraft-cli segment <modelo.stl> <upper|lower> [modelo.onnx]");
-                std::process::exit(1);
+                std::process::exit(EXIT_USAGE);
             };
+            let arch_norm = arch.to_lowercase();
+            if !matches!(
+                arch_norm.as_str(),
+                "upper" | "superior" | "lower" | "inferior"
+            ) {
+                eprintln!("Error: arcada inválida '{arch}' (valores válidos: upper, lower)");
+                std::process::exit(EXIT_USAGE);
+            }
             let onnx = args.get(3).cloned();
             print_json_result(cmd_segment(&json!({
                 "path": path,
@@ -73,7 +102,7 @@ fn main() {
         "ceph" => {
             let Some(json_path) = args.get(1) else {
                 eprintln!("Uso: orthocraft-cli ceph <landmarks.json> [px_per_mm]");
-                std::process::exit(1);
+                std::process::exit(EXIT_USAGE);
             };
             let raw = std::fs::read_to_string(json_path).unwrap_or_else(|e| {
                 eprintln!("Error leyendo {json_path}: {e}");
@@ -83,7 +112,12 @@ fn main() {
                 eprintln!("JSON inválido: {e}");
                 std::process::exit(1);
             });
-            let px_per_mm: Option<f64> = args.get(2).and_then(|s| s.parse().ok());
+            let px_per_mm: Option<f64> = args.get(2).map(|s| {
+                s.parse::<f64>().unwrap_or_else(|_| {
+                    eprintln!("Error: px_per_mm inválido '{s}'");
+                    std::process::exit(EXIT_USAGE);
+                })
+            });
             print_json_result(cmd_ceph(&json!({
                 "landmarks": landmarks,
                 "pixels_per_mm": px_per_mm
@@ -94,11 +128,17 @@ fn main() {
                 eprintln!(
                     "Uso: orthocraft-cli build-base <entrada.stl> <salida.stl> [upper|lower] [horseshoe|study] [altura_mm] [hollow=true|false] [texto]"
                 );
-                std::process::exit(1);
+                std::process::exit(EXIT_USAGE);
             };
             let arch = args.get(3).map(String::as_str).unwrap_or("upper");
             let style = args.get(4).map(String::as_str).unwrap_or("horseshoe");
-            let height: f64 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(5.0);
+            let height: f64 = match args.get(5) {
+                Some(s) => s.parse::<f64>().unwrap_or_else(|_| {
+                    eprintln!("Error: altura_mm inválida '{s}'");
+                    std::process::exit(EXIT_USAGE);
+                }),
+                None => 5.0,
+            };
             let hollow: bool = args
                 .get(6)
                 .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
@@ -115,7 +155,11 @@ fn main() {
             })));
         }
         "mcp" => run_mcp_stdio(),
-        _ => print_usage(),
+        unknown => {
+            eprintln!("Error: comando desconocido '{unknown}'\n");
+            print_usage();
+            std::process::exit(EXIT_USAGE);
+        }
     }
 }
 
@@ -133,9 +177,38 @@ fn print_usage() {
     );
 }
 
+/// Recursively normalizes floating-point `-0.0` to `0.0` in JSON values.
+fn normalize_json_neg_zero(val: &mut Value) {
+    match val {
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64()
+                && f == 0.0
+                && f.is_sign_negative()
+                && let Some(clean) = serde_json::Number::from_f64(0.0)
+            {
+                *n = clean;
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                normalize_json_neg_zero(item);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                normalize_json_neg_zero(v);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn print_json_result(res: Result<Value, String>) {
     match res {
-        Ok(val) => println!("{}", serde_json::to_string_pretty(&val).unwrap()),
+        Ok(mut val) => {
+            normalize_json_neg_zero(&mut val);
+            println!("{}", serde_json::to_string_pretty(&val).unwrap());
+        }
         Err(err) => {
             eprintln!("Error: {err}");
             std::process::exit(1);
@@ -163,6 +236,12 @@ fn cmd_bolton(params: &Value) -> Result<Value, String> {
         lower_overall_12_mm: params["lower_overall_12_mm"].as_f64().unwrap_or(0.0),
     };
     let report = input.evaluate();
+    if report.anterior_6.is_none() && report.overall_12.is_none() {
+        return Err(
+            "Argumentos insuficientes o inválidos: se requieren valores > 0 para <u6> <l6> (y opcionalmente <u12> <l12>)."
+                .to_string(),
+        );
+    }
     Ok(json!({
         "anterior_6": report.anterior_6.map(|r| json!({
             "ratio_percent": r.ratio_percent,
@@ -402,13 +481,16 @@ fn run_mcp_stdio() {
                     _ => Err(format!("Herramienta MCP desconocida: {name}")),
                 };
                 Some(match res {
-                    Ok(val) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap() }]
-                        }
-                    }),
+                    Ok(mut val) => {
+                        normalize_json_neg_zero(&mut val);
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap() }]
+                            }
+                        })
+                    }
                     Err(err) => json!({
                         "jsonrpc": "2.0",
                         "id": id,

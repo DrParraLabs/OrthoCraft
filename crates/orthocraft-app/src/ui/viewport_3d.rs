@@ -436,7 +436,10 @@ impl OrthoCraftApp {
                 painter.circle_filled(p, 4.5, ACCENT_AMBER);
                 painter.circle_stroke(p, 6.5, Stroke::new(1.5, Color32::WHITE));
             }
-            for &(arch_kind, fdi, p_a, p_b) in &self.state.manual_crowns {
+            let mut placed_labels: Vec<Rect> = Vec::new();
+            let active_drag_idx = self.state.dragging_crown_pt.map(|(i, _)| i);
+            let mut label_candidates: Vec<(usize, Pos2, String)> = Vec::new();
+            for (idx, &(arch_kind, fdi, p_a, p_b)) in self.state.manual_crowns.iter().enumerate() {
                 let visible = self.state.arch(arch_kind).is_some_and(|a| a.visible);
                 if !visible {
                     continue;
@@ -448,15 +451,30 @@ impl OrthoCraftApp {
                     painter.circle_filled(b, 4.0, ACCENT_AMBER);
                     painter.circle_stroke(a, 5.0, Stroke::new(1.0, Color32::WHITE));
                     painter.circle_stroke(b, 5.0, Stroke::new(1.0, Color32::WHITE));
-                    let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 8.0);
-                    painter.text(
-                        mid,
-                        egui::Align2::CENTER_BOTTOM,
-                        format!("{fdi}: {width:.1} mm"),
-                        FontId::proportional(10.5),
-                        ACCENT_AMBER,
-                    );
+                    let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 10.0);
+                    label_candidates.push((idx, mid, format!("{fdi}: {width:.1} mm")));
                 }
+            }
+            // Prioritize actively dragged crown label, then declutter overlapping labels (B6)
+            label_candidates
+                .sort_by_key(|(idx, _, _)| if active_drag_idx == Some(*idx) { 0 } else { 1 });
+            for (_, mid, text) in label_candidates {
+                let galley = painter.layout_no_wrap(text, FontId::proportional(10.0), ACCENT_AMBER);
+                let bg = Rect::from_center_size(mid, galley.size() + Vec2::new(6.0, 2.0));
+                if !rect.contains(bg.center()) {
+                    continue;
+                }
+                let padded = bg.expand2(Vec2::new(4.0, 2.0));
+                if placed_labels.iter().any(|r| r.intersects(padded)) {
+                    continue;
+                }
+                placed_labels.push(padded);
+                painter.rect_filled(
+                    bg,
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(15, 20, 28, 210),
+                );
+                painter.galley(bg.min + Vec2::new(3.0, 1.0), galley, ACCENT_AMBER);
             }
         }
 

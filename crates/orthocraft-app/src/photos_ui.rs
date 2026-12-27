@@ -1630,13 +1630,24 @@ pub fn draw_photos_workspace(ui: &mut Ui, state: &mut PhotosUiState) {
                 );
             }
         } else {
-            painter.text(
-                cell_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "Doble clic o arrastra una foto",
-                egui::FontId::proportional(11.0),
+            // Wrap placeholder cleanly so narrow extraoral cells never clip on either side (B7)
+            let wrap_w = (cell_rect.width() - 16.0).max(40.0);
+            let font_sz = if cell_rect.width() < 130.0 {
+                10.0
+            } else {
+                11.0
+            };
+            let galley = painter.layout(
+                "Doble clic o\narrastra una foto".to_string(),
+                egui::FontId::proportional(font_sz),
                 TEXT_MUTED,
+                wrap_w,
             );
+            let pos = Pos2::new(
+                cell_rect.center().x - galley.size().x * 0.5,
+                cell_rect.center().y - galley.size().y * 0.5 - 8.0,
+            );
+            painter.galley(pos, galley, TEXT_MUTED);
         }
 
         // Bottom caption badge

@@ -36,24 +36,30 @@ impl AppState {
                     Ok(v) => {
                         self.vault = Some(v);
                         self.vault_needs_recovery_key = false;
+                        self.vault_error_message = None;
                         if let Some(rk) = recovery_key_opt {
                             self.vault_recovery_key_created = Some(rk);
                         }
                         self.refresh_patients_list();
                     }
                     Err(e) => {
-                        self.status_message = Some(format!("No se pudo abrir vault cifrado: {e}"));
+                        let msg = format!("No se pudo abrir vault cifrado: {e}");
+                        self.vault_error_message = Some(msg.clone());
+                        self.set_status_error(msg);
                     }
                 }
             }
             Err(VaultError::RecoveryKeyRequired) => {
                 self.vault_needs_recovery_key = true;
-                self.status_message = Some(
-                    "Ingresa tu Clave de Recuperación para desbloquear la vault cifrada.".into(),
+                self.vault_error_message = None;
+                self.set_status_ok(
+                    "Ingresa tu Clave de Recuperación para desbloquear la vault cifrada.",
                 );
             }
             Err(e) => {
-                self.status_message = Some(format!("Error inicializando cifrado del vault: {e}"));
+                let msg = format!("Error inicializando cifrado del vault: {e}");
+                self.vault_error_message = Some(msg.clone());
+                self.set_status_error(msg);
             }
         }
     }
@@ -71,18 +77,29 @@ impl AppState {
                 Ok(v) => {
                     self.vault = Some(v);
                     self.vault_needs_recovery_key = false;
+                    self.vault_error_message = None;
                     self.vault_saved_in_keychain = VaultCrypto::is_keychain_opted_in(&root);
                     self.vault_recovery_input.clear();
                     self.refresh_patients_list();
-                    self.status_message = Some("Vault cifrada desbloqueada correctamente.".into());
+                    self.set_status_ok("Vault cifrada desbloqueada correctamente.");
                 }
                 Err(e) => {
-                    self.status_message = Some(format!("Error abriendo vault: {e}"));
+                    let msg = match e {
+                        VaultError::DecryptionFailed => {
+                            "Clave de recuperación incorrecta. Revisa el formato e inténtalo de nuevo.".to_string()
+                        }
+                        other => format!("No se pudo abrir el vault: {other}"),
+                    };
+                    self.vault_error_message = Some(msg.clone());
+                    self.set_status_error(msg);
                 }
             },
             Err(_) => {
-                self.status_message =
-                    Some("Clave de Recuperación incorrecta. Verifica los caracteres.".into());
+                let msg =
+                    "Clave de recuperación incorrecta. Revisa el formato e inténtalo de nuevo."
+                        .to_string();
+                self.vault_error_message = Some(msg.clone());
+                self.set_status_error(msg);
             }
         }
     }
@@ -95,21 +112,29 @@ impl AppState {
                 Ok(v) => {
                     self.vault = Some(v);
                     self.vault_needs_recovery_key = false;
+                    self.vault_error_message = None;
                     self.vault_saved_in_keychain = true;
                     let _ = std::fs::write(root.join("vault.keychain.enabled"), b"1");
                     self.refresh_patients_list();
-                    self.status_message =
-                        Some("Vault desbloqueada con el Keychain del sistema.".into());
+                    self.set_status_ok("Vault desbloqueada con el Keychain del sistema.");
                 }
                 Err(e) => {
-                    self.status_message = Some(format!("Error abriendo vault: {e}"));
+                    let msg = match e {
+                        VaultError::DecryptionFailed => {
+                            "No se pudo descifrar el vault con la clave del Keychain. Usa tu Clave de Recuperación.".to_string()
+                        }
+                        other => format!("No se pudo abrir el vault: {other}"),
+                    };
+                    self.vault_error_message = Some(msg.clone());
+                    self.set_status_error(msg);
                 }
             },
             Err(_) => {
-                self.status_message = Some(
+                let msg =
                     "No se encontró la clave en el Keychain. Ingresa tu Clave de Recuperación."
-                        .into(),
-                );
+                        .to_string();
+                self.vault_error_message = Some(msg.clone());
+                self.set_status_error(msg);
             }
         }
     }
@@ -133,8 +158,13 @@ impl AppState {
     }
 
     pub fn delete_patient_and_media(&mut self, pid: i64) {
-        if let Some(ref vault) = self.vault {
-            let _ = vault.delete_patient(pid);
+        if let Some(ref vault) = self.vault
+            && let Err(e) = vault.delete_patient(pid)
+        {
+            let msg = format!("No se pudo eliminar el paciente: {e}");
+            self.vault_error_message = Some(msg.clone());
+            self.set_status_error(msg);
+            return;
         }
         delete_patient_media(&Self::vault_root_dir(), pid);
         if self.active_patient_id == Some(pid) {
@@ -142,6 +172,7 @@ impl AppState {
             self.active_visit_id = None;
             self.visits_cache.clear();
         }
+        self.vault_error_message = None;
         self.refresh_patients_list();
     }
 

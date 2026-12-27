@@ -1,7 +1,7 @@
 use eframe::egui::{self, Align, Color32, Layout, RichText, Ui, Vec2};
 
 use crate::state::WorkspaceMode;
-use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, TEXT_MUTED};
+use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, TEXT_MUTED};
 
 use super::{OrthoCraftApp, card_frame};
 
@@ -140,14 +140,18 @@ impl OrthoCraftApp {
                 if self.state.vault_needs_recovery_key {
                     ui.add_space(6.0);
                     card_frame(ui, |ui| {
+                        let mut submit = false;
                         ui.horizontal(|ui| {
-                            ui.add(
+                            let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.state.vault_recovery_input)
                                     .hint_text("OC-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX")
                                     .desired_width(300.0),
                             );
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                submit = true;
+                            }
                             if ui.button("Desbloquear Vault").clicked() {
-                                self.state.unlock_vault_with_recovery_key();
+                                submit = true;
                             }
                             if ui
                                 .small_button("Usar Keychain")
@@ -157,12 +161,27 @@ impl OrthoCraftApp {
                                 self.state.try_unlock_vault_with_keychain();
                             }
                         });
+                        if submit {
+                            self.state.unlock_vault_with_recovery_key();
+                        }
+                        if let Some(ref err) = self.state.vault_error_message {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(err)
+                                    .strong()
+                                    .size(11.5)
+                                    .color(ACCENT_ROSE),
+                            );
+                        }
                         ui.checkbox(
                             &mut self.state.vault_remember_in_keychain,
                             "Guardar clave en el Keychain del sistema para desbloqueo automático",
                         );
                     });
                     return;
+                }
+                if let Some(ref err) = self.state.vault_error_message {
+                    ui.label(RichText::new(err).strong().size(11.5).color(ACCENT_ROSE));
                 }
                 ui.separator();
 
@@ -182,21 +201,174 @@ impl OrthoCraftApp {
                                     .desired_width(60.0),
                             );
                             if ui.button("Crear").clicked() && !self.state.new_patient_name.trim().is_empty() {
-                                let age = self.state.new_patient_age.trim().parse::<u8>().ok();
-                                let name = self.state.new_patient_name.clone();
-                                let notes = self.state.new_patient_notes.clone();
-                                if let Some(ref vault) = self.state.vault
-                                    && let Ok(pid) = vault.create_patient(&name, age, &notes)
-                                {
-                                    self.state.active_patient_id = Some(pid);
-                                    self.state.active_visit_id = None;
-                                    self.state.new_patient_name.clear();
-                                    self.state.new_patient_age.clear();
-                                    self.state.new_patient_notes.clear();
-                                    self.state.refresh_patients_list();
+                                match orthocraft_vault::validate_patient_age(&self.state.new_patient_age) {
+                                    Ok(age) => {
+                                        self.state.patient_form_error = None;
+                                        let name = self.state.new_patient_name.clone();
+                                        let notes = self.state.new_patient_notes.clone();
+                                        if let Some(ref vault) = self.state.vault {
+                                            match vault.create_patient(&name, age, &notes) {
+                                                Ok(pid) => {
+                                                    self.state.active_patient_id = Some(pid);
+                                                    self.state.active_visit_id = None;
+                                                    self.state.new_patient_name.clear();
+                                                    self.state.new_patient_age.clear();
+                                                    self.state.new_patient_dob_year = None;
+                                                    self.state.new_patient_dob_month = None;
+                                                    self.state.new_patient_dob_day = None;
+                                                    self.state.new_patient_notes.clear();
+                                                    self.state.refresh_patients_list();
+                                                    self.state.set_status_ok(format!("Paciente '{name}' creado."));
+                                                }
+                                                Err(e) => {
+                                                    let msg = format!("No se pudo crear el paciente: {e}");
+                                                    self.state.patient_form_error = Some(msg.clone());
+                                                    self.state.set_status_error(msg);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(msg) => {
+                                        self.state.patient_form_error = Some(msg.clone());
+                                        self.state.set_status_error(msg);
+                                    }
                                 }
                             }
                         });
+                        // Date of birth selector (auto-calculates validated age 0..=120)
+                        let today = orthocraft_vault::today_ymd();
+                        let mut dob_changed = false;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("F. nac.:").size(11.0).color(TEXT_MUTED));
+                            let max_days = match (
+                                self.state.new_patient_dob_year,
+                                self.state.new_patient_dob_month,
+                            ) {
+                                (Some(y), Some(m)) => orthocraft_vault::days_in_month(y, m).max(1),
+                                (_, Some(m)) => orthocraft_vault::days_in_month(2024, m).max(1),
+                                _ => 31,
+                            };
+                            if let Some(d) = self.state.new_patient_dob_day
+                                && d > max_days
+                            {
+                                self.state.new_patient_dob_day = Some(max_days);
+                            }
+                            let day_lbl = self
+                                .state
+                                .new_patient_dob_day
+                                .map_or_else(|| "Día".to_string(), |d| format!("{d:02}"));
+                            egui::ComboBox::from_id_salt("patient_dob_day")
+                                .selected_text(day_lbl)
+                                .width(52.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(&mut self.state.new_patient_dob_day, None, "—")
+                                        .clicked()
+                                    {
+                                        dob_changed = true;
+                                    }
+                                    for d in 1..=max_days {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.state.new_patient_dob_day,
+                                                Some(d),
+                                                format!("{d:02}"),
+                                            )
+                                            .clicked()
+                                        {
+                                            dob_changed = true;
+                                        }
+                                    }
+                                });
+                            let month_lbl = self
+                                .state
+                                .new_patient_dob_month
+                                .map_or_else(|| "Mes".to_string(), |m| format!("{m:02}"));
+                            egui::ComboBox::from_id_salt("patient_dob_month")
+                                .selected_text(month_lbl)
+                                .width(54.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(&mut self.state.new_patient_dob_month, None, "—")
+                                        .clicked()
+                                    {
+                                        dob_changed = true;
+                                    }
+                                    for m in 1..=12u8 {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.state.new_patient_dob_month,
+                                                Some(m),
+                                                format!("{m:02}"),
+                                            )
+                                            .clicked()
+                                        {
+                                            dob_changed = true;
+                                        }
+                                    }
+                                });
+                            let year_lbl = self
+                                .state
+                                .new_patient_dob_year
+                                .map_or_else(|| "Año".to_string(), |y| y.to_string());
+                            egui::ComboBox::from_id_salt("patient_dob_year")
+                                .selected_text(year_lbl)
+                                .width(64.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_value(&mut self.state.new_patient_dob_year, None, "—")
+                                        .clicked()
+                                    {
+                                        dob_changed = true;
+                                    }
+                                    for y in ((today.0 - 120)..=today.0).rev() {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.state.new_patient_dob_year,
+                                                Some(y),
+                                                y.to_string(),
+                                            )
+                                            .clicked()
+                                        {
+                                            dob_changed = true;
+                                        }
+                                    }
+                                });
+                            if (self.state.new_patient_dob_day.is_some()
+                                || self.state.new_patient_dob_month.is_some()
+                                || self.state.new_patient_dob_year.is_some())
+                                && ui
+                                    .small_button("✕")
+                                    .on_hover_text("Limpiar fecha de nacimiento")
+                                    .clicked()
+                            {
+                                self.state.new_patient_dob_day = None;
+                                self.state.new_patient_dob_month = None;
+                                self.state.new_patient_dob_year = None;
+                                self.state.patient_form_error = None;
+                            }
+                        });
+                        if dob_changed
+                            && let (Some(y), Some(m), Some(d)) = (
+                                self.state.new_patient_dob_year,
+                                self.state.new_patient_dob_month,
+                                self.state.new_patient_dob_day,
+                            )
+                        {
+                            match orthocraft_vault::compute_age_from_dob(y, m, d, today) {
+                                Ok(age) => {
+                                    self.state.new_patient_age = age.to_string();
+                                    self.state.patient_form_error = None;
+                                }
+                                Err(msg) => {
+                                    self.state.new_patient_age.clear();
+                                    self.state.patient_form_error = Some(msg);
+                                }
+                            }
+                        }
+                        if let Some(ref err) = self.state.patient_form_error {
+                            ui.label(RichText::new(err).strong().size(11.0).color(ACCENT_ROSE));
+                        }
                         ui.add(
                             egui::TextEdit::singleline(&mut self.state.new_patient_notes)
                                 .hint_text("Notas breves (opcional)")
@@ -262,6 +434,7 @@ impl OrthoCraftApp {
                     });
                     if let Some(pid) = self.state.active_patient_id {
                         card_frame(&mut cols[1], |ui| {
+                            let today_v = orthocraft_vault::today_ymd();
                             ui.horizontal(|ui| {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.state.new_visit_label)
@@ -276,24 +449,111 @@ impl OrthoCraftApp {
                                     } else {
                                         self.state.new_visit_label.trim()
                                     };
-                                    if let Some(ref vault) = self.state.vault
-                                        && let Ok(vid) = vault.create_visit(pid, label, "2026-12-26", &snap)
-                                    {
-                                        self.state.active_visit_id = Some(vid);
-                                        self.state.loaded_visit_id = Some(vid);
-                                        self.state.status_message = Some(format!("Visita '{label}' guardada localmente."));
-                                        self.state.refresh_patients_list();
+                                    let max_d = orthocraft_vault::days_in_month(
+                                        self.state.new_visit_year,
+                                        self.state.new_visit_month,
+                                    )
+                                    .max(1);
+                                    let safe_day = self.state.new_visit_day.clamp(1, max_d);
+                                    let date_iso = format!(
+                                        "{:04}-{:02}-{:02}",
+                                        self.state.new_visit_year,
+                                        self.state.new_visit_month,
+                                        safe_day
+                                    );
+                                    if let Some(ref vault) = self.state.vault {
+                                        match vault.create_visit(pid, label, &date_iso, &snap) {
+                                            Ok(vid) => {
+                                                self.state.active_visit_id = Some(vid);
+                                                self.state.loaded_visit_id = Some(vid);
+                                                self.state.vault_error_message = None;
+                                                self.state.set_status_ok(format!(
+                                                    "Visita '{label}' ({date_iso}) guardada localmente."
+                                                ));
+                                                self.state.refresh_patients_list();
+                                            }
+                                            Err(e) => {
+                                                let msg = format!("No se pudo guardar la visita: {e}");
+                                                self.state.vault_error_message = Some(msg.clone());
+                                                self.state.set_status_error(msg);
+                                            }
+                                        }
                                     }
+                                }
+                            });
+                            // Visit date selector (Día / Mes / Año) saved as YYYY-MM-DD for progress simulation
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Fecha:").size(11.0).color(TEXT_MUTED));
+                                let max_days = orthocraft_vault::days_in_month(
+                                    self.state.new_visit_year,
+                                    self.state.new_visit_month,
+                                )
+                                .max(1);
+                                if self.state.new_visit_day > max_days {
+                                    self.state.new_visit_day = max_days;
+                                }
+                                egui::ComboBox::from_id_salt("visit_date_day")
+                                    .selected_text(format!("{:02}", self.state.new_visit_day))
+                                    .width(48.0)
+                                    .show_ui(ui, |ui| {
+                                        for d in 1..=max_days {
+                                            ui.selectable_value(
+                                                &mut self.state.new_visit_day,
+                                                d,
+                                                format!("{d:02}"),
+                                            );
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("visit_date_month")
+                                    .selected_text(format!("{:02}", self.state.new_visit_month))
+                                    .width(48.0)
+                                    .show_ui(ui, |ui| {
+                                        for m in 1..=12u8 {
+                                            ui.selectable_value(
+                                                &mut self.state.new_visit_month,
+                                                m,
+                                                format!("{m:02}"),
+                                            );
+                                        }
+                                    });
+                                egui::ComboBox::from_id_salt("visit_date_year")
+                                    .selected_text(self.state.new_visit_year.to_string())
+                                    .width(62.0)
+                                    .show_ui(ui, |ui| {
+                                        for y in (1990..=(today_v.0 + 1)).rev() {
+                                            ui.selectable_value(
+                                                &mut self.state.new_visit_year,
+                                                y,
+                                                y.to_string(),
+                                            );
+                                        }
+                                    });
+                                if ui
+                                    .small_button("Hoy")
+                                    .on_hover_text("Establecer la fecha de hoy")
+                                    .clicked()
+                                {
+                                    self.state.new_visit_year = today_v.0;
+                                    self.state.new_visit_month = today_v.1;
+                                    self.state.new_visit_day = today_v.2;
                                 }
                             });
                             if let Some(vid) = self.state.active_visit_id
                                 && ui.small_button("Sobrescribir visita activa con estado actual").clicked()
                             {
                                 let snap = self.state.build_visit_snapshot();
-                                if let Some(ref vault) = self.state.vault
-                                    && vault.save_visit_snapshot(vid, &snap).is_ok()
-                                {
-                                    self.state.status_message = Some("Visita activa actualizada.".into());
+                                if let Some(ref vault) = self.state.vault {
+                                    match vault.save_visit_snapshot(vid, &snap) {
+                                        Ok(()) => {
+                                            self.state.vault_error_message = None;
+                                            self.state.set_status_ok("Visita activa actualizada.");
+                                        }
+                                        Err(e) => {
+                                            let msg = format!("No se pudo actualizar la visita: {e}");
+                                            self.state.vault_error_message = Some(msg.clone());
+                                            self.state.set_status_error(msg);
+                                        }
+                                    }
                                 }
                             }
                         });
@@ -327,17 +587,22 @@ impl OrthoCraftApp {
                 });
             });
 
-        if let Some(vid) = load_visit_id {
-            let snap_opt = self
-                .state
-                .vault
-                .as_ref()
-                .and_then(|v| v.load_visit_snapshot(vid).ok());
-            if let Some(snap) = snap_opt {
-                self.state.active_visit_id = Some(vid);
-                self.state.restore_visit_snapshot(ctx, snap);
-                self.state.show_welcome = false;
-                open = false;
+        if let Some(vid) = load_visit_id
+            && let Some(ref vault) = self.state.vault
+        {
+            match vault.load_visit_snapshot(vid) {
+                Ok(snap) => {
+                    self.state.active_visit_id = Some(vid);
+                    self.state.vault_error_message = None;
+                    self.state.restore_visit_snapshot(ctx, snap);
+                    self.state.show_welcome = false;
+                    open = false;
+                }
+                Err(e) => {
+                    let msg = format!("No se pudo cargar la visita: {e}");
+                    self.state.vault_error_message = Some(msg.clone());
+                    self.state.set_status_error(msg);
+                }
             }
         }
         if close_window {

@@ -225,7 +225,7 @@ impl AppState {
             return;
         };
         let Some(arch) = self.arch_mut(kind) else {
-            self.status_message = Some(format!("Carga primero el {}.", kind.label()));
+            self.set_status_error(format!("Carga primero el {}.", kind.label()));
             return;
         };
         let seg = heuristic_arch_segmentation(&arch.mesh, kind);
@@ -235,10 +235,17 @@ impl AppState {
         arch.using_vertex_colors = true;
         arch.segmentation = Some(seg);
         arch.seg_source = Some(SegmentationSource::GeometricFallback);
-        self.status_message = Some(format!(
-            "Segmentación geométrica ({}): {count} coronas FDI detectadas (sin IA).",
-            kind.label()
-        ));
+        if count == 0 {
+            self.set_status_error(format!(
+                "Segmentación geométrica ({}): no se detectaron coronas.",
+                kind.label()
+            ));
+        } else {
+            self.set_status_ok(format!(
+                "Segmentación geométrica ({}): {count} coronas FDI detectadas (sin IA).",
+                kind.label()
+            ));
+        }
     }
 
     /// Launches `iMeshSegNet` ONNX segmentation on a background thread so the 3D viewport stays 60fps.

@@ -77,11 +77,13 @@ impl MeshSegmentation {
             ArchKind::Upper => &[13, 12, 11, 21, 22, 23],
             ArchKind::Lower => &[43, 42, 41, 31, 32, 33],
         };
-        self.tooth_widths_mm
+        let sum: f64 = self
+            .tooth_widths_mm
             .iter()
             .filter(|(fdi, _)| targets.contains(fdi))
             .map(|(_, w)| *w)
-            .sum()
+            .sum();
+        if sum == 0.0 { 0.0 } else { sum }
     }
 
     /// Sum of mesiodistal widths of the 12 teeth (1st molar to 1st molar).
@@ -90,11 +92,13 @@ impl MeshSegmentation {
             ArchKind::Upper => &[16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26],
             ArchKind::Lower => &[46, 45, 44, 43, 42, 41, 31, 32, 33, 34, 35, 36],
         };
-        self.tooth_widths_mm
+        let sum: f64 = self
+            .tooth_widths_mm
             .iter()
             .filter(|(fdi, _)| targets.contains(fdi))
             .map(|(_, w)| *w)
-            .sum()
+            .sum();
+        if sum == 0.0 { 0.0 } else { sum }
     }
 
     /// Computes the 3D crown mesiodistal chords, arch perimeter curve, and transverse chords
