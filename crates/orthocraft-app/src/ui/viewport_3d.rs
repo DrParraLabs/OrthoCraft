@@ -237,19 +237,20 @@ impl OrthoCraftApp {
             let hit = match self.state.tool_mode {
                 ToolMode::MeasurePointToPoint => self.state.raycast_visible(ray),
                 ToolMode::PickIcpPair => {
-                    let target = if self.state.icp_pairs_moving.len()
-                        == self.state.icp_pairs_fixed.len()
-                    {
-                        self.state.icp_moving_arch
-                    } else {
-                        match self.state.icp_moving_arch {
-                            ArchKind::Upper => ArchKind::Lower,
-                            ArchKind::Lower => ArchKind::Upper,
-                        }
-                    };
+                    let target =
+                        if self.state.icp_pairs_moving.len() == self.state.icp_pairs_fixed.len() {
+                            self.state.icp_moving_arch
+                        } else {
+                            match self.state.icp_moving_arch {
+                                ArchKind::Upper => ArchKind::Lower,
+                                ArchKind::Lower => ArchKind::Upper,
+                            }
+                        };
                     self.state.raycast_arch(target, ray)
                 }
-                ToolMode::PaintToothLabel => self.state.raycast_arch(self.state.seg_target_arch, ray),
+                ToolMode::PaintToothLabel => {
+                    self.state.raycast_arch(self.state.seg_target_arch, ray)
+                }
                 ToolMode::MeasureCrownWidth => {
                     self.state.raycast_arch(self.state.manual_crown_arch, ray)
                 }

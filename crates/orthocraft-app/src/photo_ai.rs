@@ -226,8 +226,8 @@ pub fn detect_primary_face_yunet(
 fn estimate_mouth_smile_score(img: &DynamicImage, face: &DetectedFace) -> f32 {
     let (w, h) = img.dimensions();
     let x0 = (face.right_mouth[0].min(face.left_mouth[0]) * w as f32) as u32;
-    let x1 = ((face.right_mouth[0].max(face.left_mouth[0]) * w as f32) as u32)
-        .min(w.saturating_sub(1));
+    let x1 =
+        ((face.right_mouth[0].max(face.left_mouth[0]) * w as f32) as u32).min(w.saturating_sub(1));
     let ym = (0.5 * (face.right_mouth[1] + face.left_mouth[1]) * h as f32) as u32;
     let pad_y = ((face.bbox[3] * h as f32) * 0.08).max(4.0) as u32;
     let y0 = ym.saturating_sub(pad_y);

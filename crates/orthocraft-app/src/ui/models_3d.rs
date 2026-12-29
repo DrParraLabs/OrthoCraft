@@ -54,7 +54,8 @@ impl OrthoCraftApp {
             }
         }
         if let Some(e) = last_err {
-            self.state.set_status_error(format!("Error exportando dataset: {e}"));
+            self.state
+                .set_status_error(format!("Error exportando dataset: {e}"));
         } else if exported > 0 {
             self.state.set_status_ok(format!(
                 "Dataset M–D anónimo exportado ({exported} arcada(s)). Listo para Google Colab."
@@ -444,9 +445,11 @@ impl OrthoCraftApp {
                 }
             });
             ui.label(
-                RichText::new("Intercanina: punta cuspídea (3–3) · Medición horizontal en plano oclusal")
-                    .size(10.0)
-                    .color(TEXT_MUTED),
+                RichText::new(
+                    "Intercanina: punta cuspídea (3–3) · Medición horizontal en plano oclusal",
+                )
+                .size(10.0)
+                .color(TEXT_MUTED),
             );
             ui.separator();
 
@@ -680,11 +683,9 @@ impl OrthoCraftApp {
                         .collect::<Vec<_>>()
                         .join(", ");
                     ui.label(
-                        RichText::new(format!(
-                            "⚠ Bolton anterior bloqueado: faltan FDI [{list}]"
-                        ))
-                        .size(10.5)
-                        .color(ACCENT_AMBER),
+                        RichText::new(format!("⚠ Bolton anterior bloqueado: faltan FDI [{list}]"))
+                            .size(10.5)
+                            .color(ACCENT_AMBER),
                     );
                 }
             }
@@ -723,7 +724,10 @@ impl OrthoCraftApp {
                     .iter()
                     .any(|(a, _, _, _)| *a == ArchKind::Upper)
                 {
-                    missing.extend(self.state.missing_fdi_for(ArchKind::Upper, &UPPER_BOLTON_12));
+                    missing.extend(
+                        self.state
+                            .missing_fdi_for(ArchKind::Upper, &UPPER_BOLTON_12),
+                    );
                 }
                 if self
                     .state
@@ -731,7 +735,10 @@ impl OrthoCraftApp {
                     .iter()
                     .any(|(a, _, _, _)| *a == ArchKind::Lower)
                 {
-                    missing.extend(self.state.missing_fdi_for(ArchKind::Lower, &LOWER_BOLTON_12));
+                    missing.extend(
+                        self.state
+                            .missing_fdi_for(ArchKind::Lower, &LOWER_BOLTON_12),
+                    );
                 }
                 if !missing.is_empty() {
                     let list = missing
@@ -740,11 +747,9 @@ impl OrthoCraftApp {
                         .collect::<Vec<_>>()
                         .join(", ");
                     ui.label(
-                        RichText::new(format!(
-                            "⚠ Bolton total bloqueado: faltan FDI [{list}]"
-                        ))
-                        .size(10.5)
-                        .color(ACCENT_AMBER),
+                        RichText::new(format!("⚠ Bolton total bloqueado: faltan FDI [{list}]"))
+                            .size(10.5)
+                            .color(ACCENT_AMBER),
                     );
                 }
             }
@@ -811,8 +816,16 @@ impl OrthoCraftApp {
             );
             if self.state.visits_cache.len() >= 2 {
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.state.icp_compare_arch, ArchKind::Upper, "Superior");
-                    ui.radio_value(&mut self.state.icp_compare_arch, ArchKind::Lower, "Inferior");
+                    ui.radio_value(
+                        &mut self.state.icp_compare_arch,
+                        ArchKind::Upper,
+                        "Superior",
+                    );
+                    ui.radio_value(
+                        &mut self.state.icp_compare_arch,
+                        ArchKind::Lower,
+                        "Inferior",
+                    );
                 });
 
                 // Default selection: oldest -> reference, newest -> moving
@@ -856,7 +869,11 @@ impl OrthoCraftApp {
                     .map(|v| format!("{} · {}", v.label, v.date_iso))
                     .unwrap_or_else(|| "Elegir fecha…".to_string());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Después (Móvil):").size(11.0).color(TEXT_MUTED));
+                    ui.label(
+                        RichText::new("Después (Móvil):")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
                     egui::ComboBox::from_id_salt("icp_mov_visit")
                         .selected_text(mov_lbl)
                         .width(190.0)

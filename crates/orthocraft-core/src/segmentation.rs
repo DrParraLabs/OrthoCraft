@@ -251,26 +251,10 @@ impl MeshSegmentation {
                     .as_ref()
                     .map(|c| c.tangent_3d(c.theta_of(c_l)))
                     .unwrap_or(-e_ap);
-                let a = find_molar_landmark(
-                    pts_r,
-                    c_r,
-                    arch_center,
-                    e_lr,
-                    e_ap,
-                    n_occ,
-                    t_r,
-                    criterion,
-                );
-                let b = find_molar_landmark(
-                    pts_l,
-                    c_l,
-                    arch_center,
-                    e_lr,
-                    e_ap,
-                    n_occ,
-                    t_l,
-                    criterion,
-                );
+                let a =
+                    find_molar_landmark(pts_r, c_r, arch_center, e_lr, e_ap, n_occ, t_r, criterion);
+                let b =
+                    find_molar_landmark(pts_l, c_l, arch_center, e_lr, e_ap, n_occ, t_l, criterion);
                 (a, b, horizontal_distance(a, b, n_occ))
             });
 
@@ -699,7 +683,10 @@ fn compute_clean_crown_clusters(
         if indices.len() < 4 {
             continue;
         }
-        let pts: Vec<DVec3> = indices.into_iter().map(|vi| mesh.positions[vi as usize]).collect();
+        let pts: Vec<DVec3> = indices
+            .into_iter()
+            .map(|vi| mesh.positions[vi as usize])
+            .collect();
         let mean = pts.iter().copied().sum::<DVec3>() / (pts.len() as f64);
         centroids.insert(fdi, mean);
         clean.insert(fdi, pts);
@@ -824,7 +811,8 @@ pub fn export_crown_md_dataset_json(
     if centroids.is_empty() {
         return None;
     }
-    let (_, e_lr, e_ap, n_occ) = compute_arch_frame(mesh, Some(&seg.vertex_labels), fdi_14, &centroids);
+    let (_, e_lr, e_ap, n_occ) =
+        compute_arch_frame(mesh, Some(&seg.vertex_labels), fdi_14, &centroids);
     let to_local = |p: DVec3, center: DVec3, inv_scale: f64| -> [f64; 3] {
         let d = p - center;
         [
@@ -1386,7 +1374,11 @@ fn compute_curve_perimeter_from_chords(
                     min_th = min_th.min(curve.theta_of(c));
                 }
             }
-            if min_th.is_finite() { min_th } else { return (0.0, Vec::new()); }
+            if min_th.is_finite() {
+                min_th
+            } else {
+                return (0.0, Vec::new());
+            }
         }
     };
 
@@ -1403,7 +1395,11 @@ fn compute_curve_perimeter_from_chords(
                     max_th = max_th.max(curve.theta_of(c));
                 }
             }
-            if max_th.is_finite() { max_th } else { return (0.0, Vec::new()); }
+            if max_th.is_finite() {
+                max_th
+            } else {
+                return (0.0, Vec::new());
+            }
         }
     };
 
@@ -1522,8 +1518,7 @@ fn compute_crown_contact_chord(
 
     // Robust outer 10% centroids (calibrated against 118 human-labeled teeth)
     let end_n = (md_pairs.len() / 10).max(1);
-    let pm_raw: DVec3 =
-        md_pairs[..end_n].iter().map(|(_, p)| *p).sum::<DVec3>() / (end_n as f64);
+    let pm_raw: DVec3 = md_pairs[..end_n].iter().map(|(_, p)| *p).sum::<DVec3>() / (end_n as f64);
     let pd_raw: DVec3 = md_pairs[md_pairs.len() - end_n..]
         .iter()
         .map(|(_, p)| *p)
@@ -1763,8 +1758,16 @@ mod tests {
         };
         assert!(!ov_fossa.crown_chords.is_empty());
         for &(_, a, b, _) in &ov_fossa.crown_chords {
-            assert!(snap_dist(a) < 1e-9, "mesial/distal A not snapped: {}", snap_dist(a));
-            assert!(snap_dist(b) < 1e-9, "mesial/distal B not snapped: {}", snap_dist(b));
+            assert!(
+                snap_dist(a) < 1e-9,
+                "mesial/distal A not snapped: {}",
+                snap_dist(a)
+            );
+            assert!(
+                snap_dist(b) < 1e-9,
+                "mesial/distal B not snapped: {}",
+                snap_dist(b)
+            );
         }
         let (ic_a, ic_b, _) = ov_fossa.intercanine_chord.expect("intercanine chord");
         assert!(snap_dist(ic_a) < 1e-9);
@@ -1802,8 +1805,9 @@ mod tests {
             crowded_crowns.push((fdi, c_j - tang * 3.0, c_j + tang * 3.0));
         }
         // Verify curve does NOT shrink backward into the palate at the incisors
-        let (len_norm, poly_norm) = estimate_arch_perimeter_from_crowns(ArchKind::Upper, &normal_crowns)
-            .expect("normal perimeter");
+        let (len_norm, poly_norm) =
+            estimate_arch_perimeter_from_crowns(ArchKind::Upper, &normal_crowns)
+                .expect("normal perimeter");
         let incisor_11 = normal_crowns
             .iter()
             .find(|(f, _, _)| *f == 11)

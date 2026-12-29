@@ -299,9 +299,8 @@ impl CephUiState {
                     match res {
                         Ok(path) => {
                             self.onnx_model_path = path.display().to_string();
-                            self.status = Some(
-                                "Modelo CEPHA29 descargado y listo para auto-trazar.".into(),
-                            );
+                            self.status =
+                                Some("Modelo CEPHA29 descargado y listo para auto-trazar.".into());
                         }
                         Err(err) => {
                             self.status = Some(format!("Error al descargar modelo: {err}"));

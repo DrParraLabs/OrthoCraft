@@ -152,7 +152,9 @@ fn main() {
                 Some(s) => match s.parse::<f64>() {
                     Ok(v) if v.is_finite() && v > 0.0 => v,
                     _ => {
-                        eprintln!("Error: altura_mm inválida '{s}' (se esperaba número finito > 0)");
+                        eprintln!(
+                            "Error: altura_mm inválida '{s}' (se esperaba número finito > 0)"
+                        );
                         std::process::exit(EXIT_USAGE);
                     }
                 },

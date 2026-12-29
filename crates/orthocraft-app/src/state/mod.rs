@@ -445,7 +445,11 @@ impl AppState {
     /// (identical to `<16hex>.enc` for encrypted vault files, and safe against filename leaks).
     /// Returns `None` during read-only preview / ICP comparison when writing should be skipped;
     /// for read-only lookups pass `allow_preview = true`.
-    pub fn arch_seg_cache_key_with_mode(&self, kind: ArchKind, allow_preview: bool) -> Option<String> {
+    pub fn arch_seg_cache_key_with_mode(
+        &self,
+        kind: ArchKind,
+        allow_preview: bool,
+    ) -> Option<String> {
         if !allow_preview && (self.icp_compare_active || self.viewing_prev_models_visit.is_some()) {
             return None;
         }

@@ -249,14 +249,14 @@ impl RadiographsUiState {
                                 Some("Detector panorámico ONNX instalado y listo.".into());
                         }
                         Err(e) => {
-                            self.status =
-                                Some(format!("Error descargando modelo panorámico: {e}"));
+                            self.status = Some(format!("Error descargando modelo panorámico: {e}"));
                         }
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.pano_model_dl_rx = None;
-                    self.status = Some("La descarga del detector panorámico se interrumpió.".into());
+                    self.status =
+                        Some("La descarga del detector panorámico se interrumpió.".into());
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }

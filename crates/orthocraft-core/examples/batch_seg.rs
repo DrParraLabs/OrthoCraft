@@ -40,9 +40,8 @@ fn main() {
     entries.sort();
 
     println!("Segmenting {} STL files with iMeshSegNet...", entries.len());
-    let mut csv = String::from(
-        "id,arch,tris,crowns,ic_mm,im_fossa_mm,avail_mm,req_10_mm,disc_mm,secs\n",
-    );
+    let mut csv =
+        String::from("id,arch,tris,crowns,ic_mm,im_fossa_mm,avail_mm,req_10_mm,disc_mm,secs\n");
 
     for path in &entries {
         let t0 = Instant::now();
@@ -135,5 +134,8 @@ fn main() {
     }
 
     fs::write(out_dir.join("summary.csv"), csv).expect("write summary.csv");
-    println!("Done! Saved work JSONs + summary.csv to {}", out_dir.display());
+    println!(
+        "Done! Saved work JSONs + summary.csv to {}",
+        out_dir.display()
+    );
 }

@@ -167,12 +167,8 @@ impl UserPreferences {
                 .filter(|x| x.is_finite())
                 .unwrap_or(d)
         };
-        let get_str = |k: &str, d: &str| {
-            obj.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or(d)
-                .to_string()
-        };
+        let get_str =
+            |k: &str, d: &str| obj.get(k).and_then(Value::as_str).unwrap_or(d).to_string();
 
         Some(Self {
             intermolar_criterion: obj
@@ -307,11 +303,9 @@ mod tests {
         assert_eq!(parsed, custom);
 
         // Partial JSON falls back cleanly to defaults
-        let partial = UserPreferences::from_json_str(
-            r#"{"intermolar_criterion":"mesiobuccal_cusp"}"#,
-            &base,
-        )
-        .expect("partial prefs");
+        let partial =
+            UserPreferences::from_json_str(r#"{"intermolar_criterion":"mesiobuccal_cusp"}"#, &base)
+                .expect("partial prefs");
         assert_eq!(
             partial.intermolar_criterion,
             IntermolarCriterion::MesiobuccalCusp

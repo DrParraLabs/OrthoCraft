@@ -243,9 +243,9 @@ impl AppState {
         let criterion = self.intermolar_criterion;
         for kind in [ArchKind::Upper, ArchKind::Lower] {
             let new_overlay = self.arch(kind).and_then(|arch| {
-                arch.segmentation
-                    .as_ref()
-                    .map(|seg| seg.compute_arch_analysis_with_criterion(&arch.mesh, kind, criterion))
+                arch.segmentation.as_ref().map(|seg| {
+                    seg.compute_arch_analysis_with_criterion(&arch.mesh, kind, criterion)
+                })
             });
             if let Some(ov) = new_overlay
                 && let Some(arch) = self.arch_mut(kind)

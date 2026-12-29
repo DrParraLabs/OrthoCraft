@@ -89,10 +89,7 @@ pub fn store_patient_media(
     std::fs::create_dir_all(&dest_dir)?;
     let bytes = std::fs::read(source)?;
     let hash = sha256_hex_prefix(&bytes, 12);
-    let ext = source
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("bin");
+    let ext = source.extension().and_then(|e| e.to_str()).unwrap_or("bin");
     let stem = source
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1058,7 +1055,9 @@ mod tests {
         let key_b = VaultCrypto::from_raw_key([0x22; 32]);
         {
             let vault_a = PatientVault::open_encrypted_file(&db_path, key_a).unwrap();
-            vault_a.create_patient("Secreto A", Some(18), "nota").unwrap();
+            vault_a
+                .create_patient("Secreto A", Some(18), "nota")
+                .unwrap();
         }
 
         let res = PatientVault::open_encrypted_file(&db_path, key_b);

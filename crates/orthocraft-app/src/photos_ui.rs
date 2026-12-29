@@ -329,8 +329,7 @@ impl PhotosUiState {
                             });
                             self.folder_thumbs.clear();
                             for (idx, r) in raws.into_iter().enumerate() {
-                                let color_img =
-                                    ColorImage::from_rgba_unmultiplied(r.size, &r.rgba);
+                                let color_img = ColorImage::from_rgba_unmultiplied(r.size, &r.rgba);
                                 let tex = ctx.load_texture(
                                     format!("folder_thumb_{idx}_{}", r.filename),
                                     color_img,

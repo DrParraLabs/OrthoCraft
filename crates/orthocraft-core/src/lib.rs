@@ -27,10 +27,10 @@ pub use registration::{
 };
 pub use segmentation::{
     ArchAnalysisOverlay, IntermolarCriterion, LABEL_GINGIVA, LOWER_FDI_14, MeshSegmentation,
-    SampledFaceFeatures, UPPER_FDI_14, compute_tooth_widths_mm, estimate_arch_perimeter_from_crowns,
-    export_crown_md_dataset_json, fdi_to_color, heuristic_arch_segmentation,
-    paint_segmentation_brush, propagate_and_smooth_labels, sample_mesh_for_segmentation,
-    smooth_triangle_labels,
+    SampledFaceFeatures, UPPER_FDI_14, compute_tooth_widths_mm,
+    estimate_arch_perimeter_from_crowns, export_crown_md_dataset_json, fdi_to_color,
+    heuristic_arch_segmentation, paint_segmentation_brush, propagate_and_smooth_labels,
+    sample_mesh_for_segmentation, smooth_triangle_labels,
 };
 pub use simulator::{AlignmentSimulation, ArchForm, ToothAlignmentPlan};
 pub use stl::{load_stl_from_bytes, load_stl_from_path, save_binary_stl, write_binary_stl_bytes};
