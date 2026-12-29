@@ -201,13 +201,11 @@ impl MeshBvh {
 
         let mut best_t = f64::INFINITY;
         let mut best_hit: Option<RaycastHit> = None;
-        let mut stack = [0usize; 64];
-        let mut stack_ptr = 1usize;
-        stack[0] = 0;
+        let mut stack = Vec::with_capacity(64);
+        stack.push(0usize);
 
-        while stack_ptr > 0 {
-            stack_ptr -= 1;
-            let node = &self.nodes[stack[stack_ptr]];
+        while let Some(node_idx) = stack.pop() {
+            let node = &self.nodes[node_idx];
             if !ray_intersects_aabb(ray.origin, inv_dir, node.aabb, best_t) {
                 continue;
             }
@@ -239,11 +237,8 @@ impl MeshBvh {
             } else {
                 let left = node.start_or_left as usize;
                 let right = left + 1;
-                if stack_ptr + 2 <= stack.len() {
-                    stack[stack_ptr] = right;
-                    stack[stack_ptr + 1] = left;
-                    stack_ptr += 2;
-                }
+                stack.push(right);
+                stack.push(left);
             }
         }
 
@@ -258,13 +253,11 @@ impl MeshBvh {
 
         let mut best_dist_sq = f64::INFINITY;
         let mut best_pt = DVec3::ZERO;
-        let mut stack = [0usize; 64];
-        let mut stack_ptr = 1usize;
-        stack[0] = 0;
+        let mut stack = Vec::with_capacity(64);
+        stack.push(0usize);
 
-        while stack_ptr > 0 {
-            stack_ptr -= 1;
-            let node = &self.nodes[stack[stack_ptr]];
+        while let Some(node_idx) = stack.pop() {
+            let node = &self.nodes[node_idx];
             if node.aabb.distance_sq_to_point(query) >= best_dist_sq {
                 continue;
             }
@@ -289,16 +282,13 @@ impl MeshBvh {
                 let right = left + 1;
                 let d_left = self.nodes[left].aabb.distance_sq_to_point(query);
                 let d_right = self.nodes[right].aabb.distance_sq_to_point(query);
-                if stack_ptr + 2 <= stack.len() {
-                    // Visit closer child first to prune faster
-                    if d_left < d_right {
-                        stack[stack_ptr] = right;
-                        stack[stack_ptr + 1] = left;
-                    } else {
-                        stack[stack_ptr] = left;
-                        stack[stack_ptr + 1] = right;
-                    }
-                    stack_ptr += 2;
+                // Visit closer child first to prune faster
+                if d_left < d_right {
+                    stack.push(right);
+                    stack.push(left);
+                } else {
+                    stack.push(left);
+                    stack.push(right);
                 }
             }
         }

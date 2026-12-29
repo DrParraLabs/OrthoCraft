@@ -1,9 +1,12 @@
 use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Ui};
-use orthocraft_core::{ArchForm, ArchKind, BaseStyle, LABEL_GINGIVA, LOWER_FDI_14, UPPER_FDI_14};
+use orthocraft_core::{
+    ArchForm, ArchKind, BaseStyle, IntermolarCriterion, LABEL_GINGIVA, LOWER_FDI_14, UPPER_FDI_14,
+};
 use orthocraft_ortho::MeasurementLinkTarget;
 
 use crate::state::{
-    LOWER_BOLTON_12, OrthoMeasureMode, SegmentationSource, ToolMode, UPPER_BOLTON_12, UndoAction3D,
+    LOWER_BOLTON_12, MissingToothPolicy, OrthoMeasureMode, SegmentationSource, ToolMode,
+    UPPER_BOLTON_12, UndoAction3D,
 };
 use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, TEXT_MUTED};
 
@@ -12,6 +15,53 @@ use super::{
 };
 
 impl OrthoCraftApp {
+    fn export_crown_dataset_dialog(&mut self) {
+        let mut exported = 0usize;
+        let mut last_err: Option<String> = None;
+        for kind in [ArchKind::Upper, ArchKind::Lower] {
+            let crowns: Vec<(u8, glam::DVec3, glam::DVec3)> = self
+                .state
+                .manual_crowns
+                .iter()
+                .filter(|(a, _, _, _)| *a == kind)
+                .map(|(_, f, a, b)| (*f, *a, *b))
+                .collect();
+            if crowns.is_empty() {
+                continue;
+            }
+            let json_opt = self.state.arch(kind).and_then(|arch| {
+                arch.segmentation.as_ref().and_then(|seg| {
+                    orthocraft_core::export_crown_md_dataset_json(&arch.mesh, seg, kind, &crowns)
+                })
+            });
+            let Some(json_str) = json_opt else {
+                continue;
+            };
+            let default_name = match kind {
+                ArchKind::Upper => "dataset_sup_md.json",
+                ArchKind::Lower => "dataset_inf_md.json",
+            };
+            if let Some(dest) = rfd::FileDialog::new()
+                .set_title(format!("Exportar dataset M–D anónimo — {}", kind.label()))
+                .set_file_name(default_name)
+                .add_filter("JSON", &["json"])
+                .save_file()
+            {
+                match std::fs::write(&dest, json_str) {
+                    Ok(()) => exported += 1,
+                    Err(e) => last_err = Some(e.to_string()),
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            self.state.set_status_error(format!("Error exportando dataset: {e}"));
+        } else if exported > 0 {
+            self.state.set_status_ok(format!(
+                "Dataset M–D anónimo exportado ({exported} arcada(s)). Listo para Google Colab."
+            ));
+        }
+    }
+
     pub(super) fn draw_ruler_measurements_list(&mut self, ui: &mut Ui) {
         if self.state.measurements.is_empty() {
             ui.label(
@@ -74,6 +124,7 @@ impl OrthoCraftApp {
 
         if let Some(id) = delete_id {
             self.state.measurements.retain(|m| m.id != id);
+            self.state.clear_measurement_links_for(id);
         }
         if let Some((id, target)) = link_request {
             self.state.link_measurement(id, target);
@@ -85,9 +136,18 @@ impl OrthoCraftApp {
         let mut open_picker = false;
         let mut clear_arch = false;
 
+        let card_title = if self.state.icp_compare_active {
+            match kind {
+                ArchKind::Upper => "Antes (Referencia)",
+                ArchKind::Lower => "Después (Móvil)",
+            }
+        } else {
+            kind.label()
+        };
+
         card_frame(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(kind.label()).strong().size(13.5));
+                ui.label(RichText::new(card_title).strong().size(13.5));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.state.arch(kind).is_some() && ui.small_button("Quitar").clicked() {
                         clear_arch = true;
@@ -121,7 +181,13 @@ impl OrthoCraftApp {
         });
 
         if clear_arch {
-            self.state.clear_arch(kind);
+            if self.state.icp_compare_active {
+                self.state.exit_icp_compare_mode();
+            } else if self.state.viewing_prev_models_visit.is_some() {
+                self.state.exit_prev_models_preview();
+            } else {
+                self.state.clear_arch(kind);
+            }
         }
         if open_picker
             && let Some(path) = rfd::FileDialog::new()
@@ -129,6 +195,11 @@ impl OrthoCraftApp {
                 .add_filter("Modelos STL", &["stl", "STL"])
                 .pick_file()
         {
+            if self.state.icp_compare_active || self.state.viewing_prev_models_visit.is_some() {
+                self.state.icp_compare_active = false;
+                self.state.viewing_prev_models_visit = None;
+                self.state.pre_preview_ortho_backup = None;
+            }
             self.state.load_arch_from_path(kind, &path);
         }
     }
@@ -206,6 +277,16 @@ impl OrthoCraftApp {
                             self.state.recompute_from_manual_crowns();
                         }
                     });
+                    if !self.state.manual_crowns.is_empty()
+                        && ui
+                            .small_button("Exportar dataset M–D…")
+                            .on_hover_text(
+                                "Guarda un JSON anónimo (512 puntos por corona + tus puntos M–D finales, sin datos del paciente) para entrenar modelos en Google Colab.",
+                            )
+                            .clicked()
+                    {
+                        self.export_crown_dataset_dialog();
+                    }
                     ui.label(
                         RichText::new("Auto-calcula al cargar el STL si iMeshSegNet está instalado. Arrastra cualquier punto ámbar sobre el STL para afinarlo.")
                             .size(10.5)
@@ -321,6 +402,13 @@ impl OrthoCraftApp {
                     .color(TEXT_MUTED),
                 );
             }
+            ui.label(
+                RichText::new(
+                    "⚠ Valores automáticos orientativos: pueden diferir de la realidad anatómica. Se recomienda revisar y ajustar manualmente los puntos antes de usarlos clínicamente.",
+                )
+                .size(10.0)
+                .color(ACCENT_AMBER),
+            );
         });
 
         ui.add_space(8.0);
@@ -332,6 +420,36 @@ impl OrthoCraftApp {
                 .size(13.5),
         );
         card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Criterio Intermolar:")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+                let prev_crit = self.state.intermolar_criterion;
+                egui::ComboBox::from_id_salt("im_criterion_combo")
+                    .selected_text(self.state.intermolar_criterion.label())
+                    .width(175.0)
+                    .show_ui(ui, |ui| {
+                        for crit in IntermolarCriterion::ALL {
+                            ui.selectable_value(
+                                &mut self.state.intermolar_criterion,
+                                crit,
+                                crit.label(),
+                            );
+                        }
+                    });
+                if self.state.intermolar_criterion != prev_crit {
+                    self.state.refresh_intermolar_criterion();
+                }
+            });
+            ui.label(
+                RichText::new("Intercanina: punta cuspídea (3–3) · Medición horizontal en plano oclusal")
+                    .size(10.0)
+                    .color(TEXT_MUTED),
+            );
+            ui.separator();
+
             opt_mm_row(
                 ui,
                 "Intercanina Superior:",
@@ -390,13 +508,89 @@ impl OrthoCraftApp {
                 &mut self.state.upper_discrepancy,
                 self.state.upper_avail_link,
             );
+            let has_u_crowns = self
+                .state
+                .manual_crowns
+                .iter()
+                .any(|(a, _, _, _)| *a == ArchKind::Upper);
+            if has_u_crowns {
+                let miss_u10 = self
+                    .state
+                    .missing_fdi_for(ArchKind::Upper, &[15, 14, 13, 12, 11, 21, 22, 23, 24, 25]);
+                if !miss_u10.is_empty() {
+                    let list = miss_u10
+                        .iter()
+                        .map(|f| f.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    match self.state.missing_tooth_policy {
+                        MissingToothPolicy::BlockUntilComplete => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "⚠ Faltan piezas 5–5 sup.: {list} (bloqueado)"
+                                ))
+                                .size(10.5)
+                                .color(ACCENT_AMBER),
+                            );
+                        }
+                        MissingToothPolicy::EstimateContralateral => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "ℹ Estimado 5–5 sup. con piezas faltantes: {list}"
+                                ))
+                                .size(10.5)
+                                .color(ACCENT_TEAL),
+                            );
+                        }
+                    }
+                }
+            }
+
             ui.separator();
+
             draw_discrepancy_block(
                 ui,
                 "Maxilar Inferior",
                 &mut self.state.lower_discrepancy,
                 self.state.lower_avail_link,
             );
+            let has_l_crowns = self
+                .state
+                .manual_crowns
+                .iter()
+                .any(|(a, _, _, _)| *a == ArchKind::Lower);
+            if has_l_crowns {
+                let miss_l10 = self
+                    .state
+                    .missing_fdi_for(ArchKind::Lower, &[45, 44, 43, 42, 41, 31, 32, 33, 34, 35]);
+                if !miss_l10.is_empty() {
+                    let list = miss_l10
+                        .iter()
+                        .map(|f| f.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    match self.state.missing_tooth_policy {
+                        MissingToothPolicy::BlockUntilComplete => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "⚠ Faltan piezas 5–5 inf.: {list} (bloqueado)"
+                                ))
+                                .size(10.5)
+                                .color(ACCENT_AMBER),
+                            );
+                        }
+                        MissingToothPolicy::EstimateContralateral => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "ℹ Estimado 5–5 inf. con piezas faltantes: {list}"
+                                ))
+                                .size(10.5)
+                                .color(ACCENT_TEAL),
+                            );
+                        }
+                    }
+                }
+            }
         });
 
         ui.add_space(10.0);
@@ -404,6 +598,32 @@ impl OrthoCraftApp {
         // 3. Índice de Bolton
         ui.label(RichText::new("Índice de Bolton").strong().size(13.5));
         card_frame(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Si faltan piezas:")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+                let prev_policy = self.state.missing_tooth_policy;
+                egui::ComboBox::from_id_salt("missing_tooth_policy_combo")
+                    .selected_text(self.state.missing_tooth_policy.label())
+                    .width(190.0)
+                    .show_ui(ui, |ui| {
+                        for policy in MissingToothPolicy::ALL {
+                            ui.selectable_value(
+                                &mut self.state.missing_tooth_policy,
+                                policy,
+                                policy.label(),
+                            );
+                        }
+                    });
+                if self.state.missing_tooth_policy != prev_policy {
+                    self.state.recompute_from_manual_crowns();
+                    self.state.save_user_preferences();
+                }
+            });
+            ui.separator();
+
             ui.label(
                 RichText::new("Anterior (6 dientes: 3 a 3)")
                     .strong()
@@ -429,6 +649,44 @@ impl OrthoCraftApp {
                     ant.diagnosis,
                     ant.excess_mm,
                 );
+            } else if self.state.missing_tooth_policy == MissingToothPolicy::BlockUntilComplete {
+                let mut missing = Vec::new();
+                if self
+                    .state
+                    .manual_crowns
+                    .iter()
+                    .any(|(a, _, _, _)| *a == ArchKind::Upper)
+                {
+                    missing.extend(
+                        self.state
+                            .missing_fdi_for(ArchKind::Upper, &[13, 12, 11, 21, 22, 23]),
+                    );
+                }
+                if self
+                    .state
+                    .manual_crowns
+                    .iter()
+                    .any(|(a, _, _, _)| *a == ArchKind::Lower)
+                {
+                    missing.extend(
+                        self.state
+                            .missing_fdi_for(ArchKind::Lower, &[43, 42, 41, 31, 32, 33]),
+                    );
+                }
+                if !missing.is_empty() {
+                    let list = missing
+                        .iter()
+                        .map(|f| f.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ Bolton anterior bloqueado: faltan FDI [{list}]"
+                        ))
+                        .size(10.5)
+                        .color(ACCENT_AMBER),
+                    );
+                }
             }
 
             ui.separator();
@@ -457,6 +715,51 @@ impl OrthoCraftApp {
                     ov.diagnosis,
                     ov.excess_mm,
                 );
+            } else if self.state.missing_tooth_policy == MissingToothPolicy::BlockUntilComplete {
+                let mut missing = Vec::new();
+                if self
+                    .state
+                    .manual_crowns
+                    .iter()
+                    .any(|(a, _, _, _)| *a == ArchKind::Upper)
+                {
+                    missing.extend(self.state.missing_fdi_for(ArchKind::Upper, &UPPER_BOLTON_12));
+                }
+                if self
+                    .state
+                    .manual_crowns
+                    .iter()
+                    .any(|(a, _, _, _)| *a == ArchKind::Lower)
+                {
+                    missing.extend(self.state.missing_fdi_for(ArchKind::Lower, &LOWER_BOLTON_12));
+                }
+                if !missing.is_empty() {
+                    let list = missing
+                        .iter()
+                        .map(|f| f.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ Bolton total bloqueado: faltan FDI [{list}]"
+                        ))
+                        .size(10.5)
+                        .color(ACCENT_AMBER),
+                    );
+                }
+            }
+
+            if self.state.missing_tooth_policy == MissingToothPolicy::EstimateContralateral
+                && !self.state.bolton_est_notes.is_empty()
+            {
+                ui.add_space(4.0);
+                for note in &self.state.bolton_est_notes {
+                    ui.label(
+                        RichText::new(format!("ℹ {note}"))
+                            .size(10.0)
+                            .color(ACCENT_TEAL),
+                    );
+                }
             }
         });
     }
@@ -501,19 +804,147 @@ impl OrthoCraftApp {
         ui.add_space(6.0);
 
         card_frame(ui, |ui| {
+            ui.label(
+                RichText::new("Comparar 2 fechas (misma arcada)")
+                    .strong()
+                    .size(12.5),
+            );
+            if self.state.visits_cache.len() >= 2 {
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut self.state.icp_compare_arch, ArchKind::Upper, "Superior");
+                    ui.radio_value(&mut self.state.icp_compare_arch, ArchKind::Lower, "Inferior");
+                });
+
+                // Default selection: oldest -> reference, newest -> moving
+                if self.state.icp_ref_visit_id.is_none()
+                    && let Some(oldest) = self.state.visits_cache.last()
+                {
+                    self.state.icp_ref_visit_id = Some(oldest.id);
+                }
+                if self.state.icp_mov_visit_id.is_none()
+                    && let Some(newest) = self.state.visits_cache.first()
+                {
+                    self.state.icp_mov_visit_id = Some(newest.id);
+                }
+
+                let ref_lbl = self
+                    .state
+                    .icp_ref_visit_id
+                    .and_then(|id| self.state.visits_cache.iter().find(|v| v.id == id))
+                    .map(|v| format!("{} · {}", v.label, v.date_iso))
+                    .unwrap_or_else(|| "Elegir fecha…".to_string());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Antes (Ref.):").size(11.0).color(TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("icp_ref_visit")
+                        .selected_text(ref_lbl)
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            for v in &self.state.visits_cache {
+                                ui.selectable_value(
+                                    &mut self.state.icp_ref_visit_id,
+                                    Some(v.id),
+                                    format!("{} · {}", v.label, v.date_iso),
+                                );
+                            }
+                        });
+                });
+
+                let mov_lbl = self
+                    .state
+                    .icp_mov_visit_id
+                    .and_then(|id| self.state.visits_cache.iter().find(|v| v.id == id))
+                    .map(|v| format!("{} · {}", v.label, v.date_iso))
+                    .unwrap_or_else(|| "Elegir fecha…".to_string());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Después (Móvil):").size(11.0).color(TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("icp_mov_visit")
+                        .selected_text(mov_lbl)
+                        .width(190.0)
+                        .show_ui(ui, |ui| {
+                            for v in &self.state.visits_cache {
+                                ui.selectable_value(
+                                    &mut self.state.icp_mov_visit_id,
+                                    Some(v.id),
+                                    format!("{} · {}", v.label, v.date_iso),
+                                );
+                            }
+                        });
+                });
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Cargar par de fechas")
+                        .on_hover_text(
+                            "Carga la misma arcada de ambas fechas en el visor (pausa el autoguardado mientras comparas)",
+                        )
+                        .clicked()
+                        && let (Some(r), Some(m)) =
+                            (self.state.icp_ref_visit_id, self.state.icp_mov_visit_id)
+                    {
+                        self.state
+                            .load_icp_visit_pair(self.state.icp_compare_arch, r, m);
+                    }
+                    if self.state.icp_compare_active
+                        && ui.small_button("Salir de comparación").clicked()
+                    {
+                        self.state.exit_icp_compare_mode();
+                    }
+                });
+
+                if self.state.icp_compare_active {
+                    ui.label(
+                        RichText::new("● Modo comparación activo (autoguardado en pausa)")
+                            .size(10.5)
+                            .color(ACCENT_AMBER),
+                    );
+                }
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Guarda al menos 2 visitas con STL en distintas fechas para comparar la misma arcada (Antes vs. Después).",
+                    )
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+            }
+        });
+
+        ui.add_space(6.0);
+
+        card_frame(ui, |ui| {
+            let (lbl_a, lbl_b) = if self.state.icp_compare_active {
+                ("Después (sobre Antes)", "Antes (sobre Después)")
+            } else {
+                ("Inferior (sobre Sup.)", "Superior (sobre Inf.)")
+            };
             ui.label(RichText::new("Modelo móvil a alinear:").size(12.0));
+            let prev_moving = self.state.icp_moving_arch;
             ui.horizontal(|ui| {
-                ui.radio_value(
-                    &mut self.state.icp_moving_arch,
-                    ArchKind::Lower,
-                    "Inferior (sobre Sup.)",
-                );
-                ui.radio_value(
-                    &mut self.state.icp_moving_arch,
-                    ArchKind::Upper,
-                    "Superior (sobre Inf.)",
-                );
+                ui.radio_value(&mut self.state.icp_moving_arch, ArchKind::Lower, lbl_a);
+                ui.radio_value(&mut self.state.icp_moving_arch, ArchKind::Upper, lbl_b);
             });
+            if self.state.icp_moving_arch != prev_moving {
+                std::mem::swap(
+                    &mut self.state.icp_pairs_moving,
+                    &mut self.state.icp_pairs_fixed,
+                );
+                self.state.last_vertex_distances = None;
+                if self.state.heatmap_enabled {
+                    if let Some(wgpu) = self.state.wgpu_state.clone()
+                        && let Some(old_arch) = self.state.arch_mut(prev_moving)
+                        && old_arch.using_vertex_colors
+                    {
+                        orthocraft_render::renderer::update_mesh_vertices(
+                            &wgpu,
+                            old_arch.gpu_handle,
+                            &old_arch.mesh,
+                            None,
+                        );
+                        old_arch.using_vertex_colors = false;
+                    }
+                    self.state.refresh_heatmap();
+                }
+            }
             ui.label(
                 RichText::new(
                     "El modelo seleccionado se moverá hasta calzar sobre el modelo fijo.",
@@ -666,6 +1097,27 @@ impl OrthoCraftApp {
             }
 
             if self.state.heatmap_enabled {
+                if let Some(ref dists) = self.state.last_vertex_distances
+                    && !dists.is_empty()
+                {
+                    let mut sum = 0.0_f64;
+                    let mut max_d = 0.0_f32;
+                    for &d in dists {
+                        sum += d as f64;
+                        if d > max_d {
+                            max_d = d;
+                        }
+                    }
+                    let mean_d = sum / dists.len() as f64;
+                    ui.label(
+                        RichText::new(format!(
+                            "Media: {mean_d:.2} mm · Máx.: {max_d:.2} mm ({} vért.)",
+                            dists.len()
+                        ))
+                        .size(11.0)
+                        .color(ACCENT_TEAL),
+                    );
+                }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
@@ -927,7 +1379,12 @@ impl OrthoCraftApp {
             ui.label(RichText::new("Forma de arco ideal:").size(12.0));
             ui.horizontal(|ui| {
                 for form in [ArchForm::Ovoid, ArchForm::Square, ArchForm::Tapered] {
-                    ui.radio_value(&mut self.state.sim_arch_form, form, form.label());
+                    if ui
+                        .radio_value(&mut self.state.sim_arch_form, form, form.label())
+                        .changed()
+                    {
+                        self.state.save_user_preferences();
+                    }
                 }
             });
 
@@ -1061,30 +1518,50 @@ impl OrthoCraftApp {
                 ui.separator();
 
                 let prev_nat = self.state.sim_natural_color;
-                ui.checkbox(
-                    &mut self.state.sim_natural_color,
-                    "Color dental natural (presentación)",
-                );
+                if ui
+                    .checkbox(
+                        &mut self.state.sim_natural_color,
+                        "Color dental natural (presentación)",
+                    )
+                    .changed()
+                {
+                    self.state.save_user_preferences();
+                }
                 if self.state.sim_natural_color != prev_nat {
                     self.state
                         .apply_simulation_progress(kind, self.state.sim_progress);
                 }
-                ui.checkbox(
-                    &mut self.state.sim_show_ideal_curve,
-                    "Mostrar curva de arco ideal",
-                );
-                ui.checkbox(
-                    &mut self.state.sim_show_vertical_axes,
-                    "Mostrar ejes verticales por diente",
-                );
+                if ui
+                    .checkbox(
+                        &mut self.state.sim_show_ideal_curve,
+                        "Mostrar curva de arco ideal",
+                    )
+                    .changed()
+                {
+                    self.state.save_user_preferences();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.state.sim_show_vertical_axes,
+                        "Mostrar ejes verticales por diente",
+                    )
+                    .changed()
+                {
+                    self.state.save_user_preferences();
+                }
                 if sim.used_3d_templates {
-                    ui.checkbox(
-                        &mut self.state.sim_show_3d_roots,
-                        format!(
-                            "Mostrar raíces 3D anatómicas ({} ajustadas)",
-                            sim.fitted_template_count
-                        ),
-                    );
+                    if ui
+                        .checkbox(
+                            &mut self.state.sim_show_3d_roots,
+                            format!(
+                                "Mostrar raíces 3D anatómicas ({} ajustadas)",
+                                sim.fitted_template_count
+                            ),
+                        )
+                        .changed()
+                    {
+                        self.state.save_user_preferences();
+                    }
                     ui.label(
                         RichText::new(orthocraft_core::DUNDEE_ATLAS_ATTRIBUTION)
                             .size(9.5)
@@ -1175,6 +1652,7 @@ impl OrthoCraftApp {
                             .clicked()
                         {
                             self.state.base_height_mm = 5.0;
+                            self.state.save_user_preferences();
                         }
                         if ui
                             .selectable_value(
@@ -1185,6 +1663,7 @@ impl OrthoCraftApp {
                             .clicked()
                         {
                             self.state.base_height_mm = 12.0;
+                            self.state.save_user_preferences();
                         }
                     });
             });
@@ -1192,11 +1671,16 @@ impl OrthoCraftApp {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Altura base:").size(11.5));
-                ui.add(
-                    egui::Slider::new(&mut self.state.base_height_mm, 2.0..=25.0)
-                        .suffix(" mm")
-                        .step_by(0.5),
-                );
+                if ui
+                    .add(
+                        egui::Slider::new(&mut self.state.base_height_mm, 2.0..=25.0)
+                            .suffix(" mm")
+                            .step_by(0.5),
+                    )
+                    .drag_stopped()
+                {
+                    self.state.save_user_preferences();
+                }
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Recorte gingival:").size(11.5));
@@ -1224,18 +1708,28 @@ impl OrthoCraftApp {
 
             ui.separator();
 
-            ui.checkbox(
-                &mut self.state.base_hollow,
-                "Vaciado interno (ahorro de resina SLA/DLP)",
-            );
+            if ui
+                .checkbox(
+                    &mut self.state.base_hollow,
+                    "Vaciado interno (ahorro de resina SLA/DLP)",
+                )
+                .changed()
+            {
+                self.state.save_user_preferences();
+            }
             if self.state.base_hollow {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Espesor pared:").size(11.5).color(TEXT_MUTED));
-                    ui.add(
-                        egui::Slider::new(&mut self.state.base_wall_mm, 1.5..=4.5)
-                            .suffix(" mm")
-                            .step_by(0.1),
-                    );
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut self.state.base_wall_mm, 1.5..=4.5)
+                                .suffix(" mm")
+                                .step_by(0.1),
+                        )
+                        .drag_stopped()
+                    {
+                        self.state.save_user_preferences();
+                    }
                 });
             }
 

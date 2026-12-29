@@ -142,7 +142,22 @@ impl LandmarkDetector for Cepha29OnnxDetector {
 
         let hm_h = dims[2];
         let hm_w = dims[3];
-        let hm_plane = hm_h * hm_w;
+        let Some(hm_plane) = hm_h.checked_mul(hm_w) else {
+            return Err(DetectorError::InvalidOutput(
+                "Dimensiones de heatmap inválidas (overflow)".into(),
+            ));
+        };
+        let Some(required) = hm_plane.checked_mul(29) else {
+            return Err(DetectorError::InvalidOutput(
+                "Dimensiones de heatmap inválidas (overflow)".into(),
+            ));
+        };
+        if hm_h == 0 || hm_w == 0 || data.len() < required {
+            return Err(DetectorError::InvalidOutput(format!(
+                "Heatmap CEPHA29 inválido o truncado: {dims:?}, len={}",
+                data.len()
+            )));
+        }
         let scale_x = orig_w / hm_w as f64;
         let scale_y = orig_h / hm_h as f64;
 

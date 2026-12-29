@@ -136,6 +136,28 @@ impl VaultCrypto {
         Ok(crypto)
     }
 
+    /// Unlocks an existing vault using the OS Keychain WITHOUT ever creating a new header
+    /// or overwriting an existing Keychain entry. Returns `Err(VaultError::RecoveryKeyRequired)`
+    /// if `vault.header.json` is missing or the Keychain key does not match the header.
+    pub fn unlock_with_keychain_only(vault_root: &Path) -> Result<Self, VaultError> {
+        let header_path = vault_root.join(HEADER_FILENAME);
+        if !header_path.exists() {
+            return Err(VaultError::RecoveryKeyRequired);
+        }
+        let header_json = std::fs::read_to_string(&header_path)?;
+        let header: VaultHeader = serde_json::from_str(&header_json)?;
+        let key = load_key_from_keychain().ok_or(VaultError::RecoveryKeyRequired)?;
+        let fp = compute_fingerprint(&key);
+        if fp != header.key_fingerprint {
+            return Err(VaultError::RecoveryKeyRequired);
+        }
+        Ok(Self {
+            master_key: Zeroizing::new(key),
+            fingerprint: fp,
+            legacy_plaintext_reads: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
     /// Initializes a new encrypted vault or unlocks an existing one via the OS Keychain.
     ///
     /// Returns `(crypto, Some(recovery_key))` ONLY on initial creation so the UI can display
@@ -461,12 +483,45 @@ fn decrypt_raw(key: &[u8; 32], data: &[u8], aad: &[u8]) -> Result<Vec<u8>, Vault
 }
 
 fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), VaultError> {
-    if let Some(parent) = dest.parent() {
+    use std::io::Write as _;
+    use std::sync::atomic::AtomicU64;
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = dest.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, dest)?;
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault_file");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dest.with_file_name(format!("{fname}.tmp_{}_{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<(), std::io::Error> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+
+    if let Err(first_err) = std::fs::rename(&tmp, dest) {
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+            if let Err(second_err) = std::fs::rename(&tmp, dest) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(second_err.into());
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(first_err.into());
+        }
+    }
     Ok(())
 }
 

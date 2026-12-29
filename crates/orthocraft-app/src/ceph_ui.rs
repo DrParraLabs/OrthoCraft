@@ -194,6 +194,30 @@ fn parse_bridge_json(raw: &str) -> Result<Vec<PredictedLandmark>, DetectorError>
 }
 
 impl CephUiState {
+    pub fn clear_image(&mut self) {
+        self.image_name = None;
+        self.image_path = None;
+        self.image_bytes = None;
+        self.image_size = [0, 0];
+        self.texture = None;
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+    }
+
+    pub fn clear_case(&mut self) {
+        self.clear_image();
+        self.points.clear();
+        self.confidences.clear();
+        self.undo_stack.clear();
+        self.active_landmark = None;
+        self.dragging_landmark = None;
+        self.calibration_pts.clear();
+        self.calibration = None;
+        self.trace_rx = None;
+        self.status = None;
+        self.show_xi_warning = false;
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
@@ -239,6 +263,7 @@ impl CephUiState {
         path_str: &str,
         raw_bytes: Vec<u8>,
     ) {
+        self.trace_rx = None;
         match image::load_from_memory(&raw_bytes) {
             Ok(dyn_img) => {
                 let rgba = dyn_img.to_rgba8();
@@ -267,41 +292,56 @@ impl CephUiState {
     }
 
     pub fn poll_background_tasks(&mut self) {
-        if let Some(ref rx) = self.download_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.download_rx = None;
-            match res {
-                Ok(path) => {
-                    self.onnx_model_path = path.display().to_string();
-                    self.status =
-                        Some("Modelo CEPHA29 descargado y listo para auto-trazar.".into());
+        if let Some(ref rx) = self.download_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.download_rx = None;
+                    match res {
+                        Ok(path) => {
+                            self.onnx_model_path = path.display().to_string();
+                            self.status = Some(
+                                "Modelo CEPHA29 descargado y listo para auto-trazar.".into(),
+                            );
+                        }
+                        Err(err) => {
+                            self.status = Some(format!("Error al descargar modelo: {err}"));
+                        }
+                    }
                 }
-                Err(err) => {
-                    self.status = Some(format!("Error al descargar modelo: {err}"));
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.download_rx = None;
+                    self.status = Some("La descarga de CEPHA29 se interrumpió.".into());
                 }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
 
-        if let Some(ref rx) = self.trace_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.trace_rx = None;
-            match res {
-                Ok(preds) => {
-                    self.push_undo();
-                    let count = preds.len();
-                    for p in preds {
-                        self.points.insert(p.id, [p.x_px, p.y_px]);
-                        self.confidences.insert(p.id, p.confidence);
+        if let Some(ref rx) = self.trace_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.trace_rx = None;
+                    match res {
+                        Ok(preds) => {
+                            self.push_undo();
+                            let count = preds.len();
+                            for p in preds {
+                                self.points.insert(p.id, [p.x_px, p.y_px]);
+                                self.confidences.insert(p.id, p.confidence);
+                            }
+                            self.status = Some(format!(
+                                "Auto-trazado CEPHA29: {count} puntos detectados. Revisa ★ PT y ★ Xi."
+                            ));
+                        }
+                        Err(err) => {
+                            self.status = Some(err);
+                        }
                     }
-                    self.status = Some(format!(
-                        "Auto-trazado CEPHA29: {count} puntos detectados. Revisa ★ PT y ★ Xi."
-                    ));
                 }
-                Err(err) => {
-                    self.status = Some(err);
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.trace_rx = None;
+                    self.status = Some("El auto-trazado CEPHA29 se interrumpió.".into());
                 }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -642,8 +682,15 @@ pub fn draw_ceph_side_panel(ui: &mut Ui, ceph: &mut CephUiState) {
                                 .save_file()
                             {
                                 let md = export_markdown(&report, ceph.calibration);
-                                let _ = std::fs::write(&path, md);
-                                ceph.status = Some("Informe Markdown exportado.".into());
+                                match std::fs::write(&path, md) {
+                                    Ok(()) => {
+                                        ceph.status = Some("Informe Markdown exportado.".into());
+                                    }
+                                    Err(err) => {
+                                        ceph.status =
+                                            Some(format!("Error exportando Markdown: {err}"));
+                                    }
+                                }
                             }
                         }
                     }
@@ -659,8 +706,14 @@ pub fn draw_ceph_side_panel(ui: &mut Ui, ceph: &mut CephUiState) {
                                 .save_file()
                             {
                                 let pdf = export_pdf_bytes(&report, ceph.calibration);
-                                let _ = std::fs::write(&path, pdf);
-                                ceph.status = Some("Informe PDF exportado.".into());
+                                match std::fs::write(&path, pdf) {
+                                    Ok(()) => {
+                                        ceph.status = Some("Informe PDF exportado.".into());
+                                    }
+                                    Err(err) => {
+                                        ceph.status = Some(format!("Error exportando PDF: {err}"));
+                                    }
+                                }
                             }
                         }
                     }
@@ -814,7 +867,8 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
 
     if let Some(drag_id) = ceph.dragging_landmark {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        if let Some(pos) = pointer_pos {
+        let pointer_moved = ui.input(|i| i.pointer.delta().length_sq() > 0.0);
+        if pointer_moved && let Some(pos) = pointer_pos {
             let px_x = ((pos.x - img_rect.min.x) / fit_scale) as f64;
             let px_y = ((pos.y - img_rect.min.y) / fit_scale) as f64;
             ceph.points.insert(drag_id, [px_x, px_y]);

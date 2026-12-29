@@ -57,13 +57,46 @@ impl OrthoCraftApp {
             None
         };
 
+        let hovered_arch_hit: Option<(ArchKind, usize)> = if hovered_crown_hit.is_none()
+            && self.state.show_analysis_overlay
+            && self.state.tool_mode == ToolMode::Navigate
+            && response.hovered()
+            && let Some(screen_pos) = pointer_pos
+        {
+            let mut best: Option<(ArchKind, usize, f32)> = None;
+            for kind in [ArchKind::Upper, ArchKind::Lower] {
+                if !self.state.arch(kind).is_some_and(|a| a.visible) {
+                    continue;
+                }
+                for (idx, &pt) in self.state.arch_curve_pts(kind).iter().enumerate() {
+                    if let Some([x, y]) =
+                        self.state
+                            .camera
+                            .project_to_viewport(pt, rect.width(), rect.height())
+                    {
+                        let sp = Pos2::new(rect.min.x + x, rect.min.y + y);
+                        let d = sp.distance(screen_pos);
+                        if d <= 10.0 && best.is_none_or(|b| d < b.2) {
+                            best = Some((kind, idx, d));
+                        }
+                    }
+                }
+            }
+            best.map(|(k, i, _)| (k, i))
+        } else {
+            None
+        };
+
         if primary_pressed && let Some(hit) = hovered_crown_hit {
             let prev = self.state.manual_crowns.clone();
             self.state.push_undo_3d(UndoAction3D::CrownsSnapshot(prev));
             self.state.dragging_crown_pt = Some(hit);
+        } else if primary_pressed && let Some(hit) = hovered_arch_hit {
+            self.state.dragging_arch_pt = Some(hit);
         }
         if !primary_down {
             self.state.dragging_crown_pt = None;
+            self.state.dragging_arch_pt = None;
         }
 
         if let Some((idx, is_end)) = self.state.dragging_crown_pt {
@@ -76,7 +109,12 @@ impl OrthoCraftApp {
                     .state
                     .camera
                     .ndc_to_ray(ndc_x as f64, ndc_y as f64, aspect);
-                if let Some(hit) = self.state.raycast_visible(ray)
+                self.state.ensure_bvh_fresh();
+                let target_arch = self.state.manual_crowns.get(idx).map(|e| e.0);
+                let hit = target_arch
+                    .and_then(|kind| self.state.raycast_arch(kind, ray))
+                    .or_else(|| self.state.raycast_visible(ray));
+                if let Some(hit) = hit
                     && let Some(entry) = self.state.manual_crowns.get_mut(idx)
                 {
                     if is_end {
@@ -90,8 +128,38 @@ impl OrthoCraftApp {
                     self.state.status_message = Some(format!("Ajustando FDI {fdi}: {w:.2} mm"));
                 }
             }
+        } else if let Some((kind, idx)) = self.state.dragging_arch_pt {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if let Some(pos) = pointer_pos {
+                let ndc_x = ((pos.x - rect.min.x) / rect.width().max(1.0)) * 2.0 - 1.0;
+                let ndc_y = 1.0 - ((pos.y - rect.min.y) / rect.height().max(1.0)) * 2.0;
+                let aspect = (rect.width() / rect.height().max(1.0)) as f64;
+                let ray = self
+                    .state
+                    .camera
+                    .ndc_to_ray(ndc_x as f64, ndc_y as f64, aspect);
+                self.state.ensure_bvh_fresh();
+                let hit = self
+                    .state
+                    .raycast_arch(kind, ray)
+                    .or_else(|| self.state.raycast_visible(ray));
+                if let Some(hit) = hit
+                    && let Some(pt) = self.state.arch_curve_pts_mut(kind).get_mut(idx)
+                {
+                    *pt = hit.point;
+                    self.state.recompute_arch_curve_from_ctrl_pts(kind);
+                    let avail = match kind {
+                        ArchKind::Upper => self.state.upper_discrepancy.available_space_mm,
+                        ArchKind::Lower => self.state.lower_discrepancy.available_space_mm,
+                    };
+                    self.state.status_message = Some(format!(
+                        "Ajustando perímetro ({}): {avail:.1} mm disponible",
+                        kind.label()
+                    ));
+                }
+            }
         } else {
-            if hovered_crown_hit.is_some() {
+            if hovered_crown_hit.is_some() || hovered_arch_hit.is_some() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
 
@@ -165,7 +233,29 @@ impl OrthoCraftApp {
                 .state
                 .camera
                 .ndc_to_ray(ndc_x as f64, ndc_y as f64, aspect);
-            if let Some(hit) = self.state.raycast_visible(ray) {
+            self.state.ensure_bvh_fresh();
+            let hit = match self.state.tool_mode {
+                ToolMode::MeasurePointToPoint => self.state.raycast_visible(ray),
+                ToolMode::PickIcpPair => {
+                    let target = if self.state.icp_pairs_moving.len()
+                        == self.state.icp_pairs_fixed.len()
+                    {
+                        self.state.icp_moving_arch
+                    } else {
+                        match self.state.icp_moving_arch {
+                            ArchKind::Upper => ArchKind::Lower,
+                            ArchKind::Lower => ArchKind::Upper,
+                        }
+                    };
+                    self.state.raycast_arch(target, ray)
+                }
+                ToolMode::PaintToothLabel => self.state.raycast_arch(self.state.seg_target_arch, ray),
+                ToolMode::MeasureCrownWidth => {
+                    self.state.raycast_arch(self.state.manual_crown_arch, ray)
+                }
+                ToolMode::Navigate => None,
+            };
+            if let Some(hit) = hit {
                 match self.state.tool_mode {
                     ToolMode::MeasurePointToPoint => self.state.add_measurement_point(hit.point),
                     ToolMode::PickIcpPair => self.state.add_icp_pick(hit.point),
@@ -269,9 +359,18 @@ impl OrthoCraftApp {
                         ui.spacing_mut().slider_width = 78.0;
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
+                        let (upper_lbl, lower_lbl) = if self.state.icp_compare_active {
+                            ("Antes", "Después")
+                        } else {
+                            ("Sup.", "Inf.")
+                        };
+
                         if let Some(ref mut upper) = self.state.upper {
                             ui.horizontal(|ui| {
-                                ui.checkbox(&mut upper.visible, RichText::new("Sup.").size(11.5).strong());
+                                ui.checkbox(
+                                    &mut upper.visible,
+                                    RichText::new(upper_lbl).size(11.5).strong(),
+                                );
                                 ui.add(
                                     egui::Slider::new(&mut upper.alpha, 0.15..=1.0)
                                         .show_value(true)
@@ -282,7 +381,10 @@ impl OrthoCraftApp {
 
                         if let Some(ref mut lower) = self.state.lower {
                             ui.horizontal(|ui| {
-                                ui.checkbox(&mut lower.visible, RichText::new("Inf.").size(11.5).strong());
+                                ui.checkbox(
+                                    &mut lower.visible,
+                                    RichText::new(lower_lbl).size(11.5).strong(),
+                                );
                                 ui.add(
                                     egui::Slider::new(&mut lower.alpha, 0.15..=1.0)
                                         .show_value(true)
@@ -351,6 +453,7 @@ impl OrthoCraftApp {
                                     .clicked()
                                 {
                                     self.state.show_analysis_overlay = !self.state.show_analysis_overlay;
+                                    self.state.save_user_preferences();
                                 }
                             }
                         });
@@ -480,7 +583,10 @@ impl OrthoCraftApp {
 
         // Draw 3D orthodontic arch perimeter & transverse widths (crown chords are drawn above from unified list)
         if self.state.show_analysis_overlay {
-            for arch in [&self.state.upper, &self.state.lower].into_iter().flatten() {
+            for kind in [ArchKind::Upper, ArchKind::Lower] {
+                let Some(arch) = self.state.arch(kind) else {
+                    continue;
+                };
                 if !arch.visible {
                     continue;
                 }
@@ -488,10 +594,16 @@ impl OrthoCraftApp {
                     continue;
                 };
 
-                // 1. Arch perimeter curve (Espacio Disponible — Emerald)
+                // 1. Arch perimeter curve (Espacio Disponible — Emerald, editable via 7 control points)
                 for seg in ov.arch_perimeter_curve.windows(2) {
                     if let (Some(a), Some(b)) = (project(seg[0]), project(seg[1])) {
                         painter.line_segment([a, b], Stroke::new(2.2, ACCENT_EMERALD));
+                    }
+                }
+                for &cp in self.state.arch_curve_pts(kind) {
+                    if let Some(sp) = project(cp) {
+                        painter.circle_filled(sp, 4.5, ACCENT_EMERALD);
+                        painter.circle_stroke(sp, 5.5, Stroke::new(1.1, Color32::WHITE));
                     }
                 }
 

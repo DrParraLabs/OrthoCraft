@@ -87,12 +87,19 @@ pub fn store_patient_media(
         return Ok(source.to_path_buf());
     }
     std::fs::create_dir_all(&dest_dir)?;
-    let filename = source
-        .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new("file.bin"));
-    let dest = dest_dir.join(filename);
-    if source != dest {
-        std::fs::copy(source, &dest)?;
+    let bytes = std::fs::read(source)?;
+    let hash = sha256_hex_prefix(&bytes, 12);
+    let ext = source
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin");
+    let stem = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let dest = dest_dir.join(format!("{stem}_{hash}.{ext}"));
+    if !dest.exists() {
+        std::fs::write(&dest, bytes)?;
     }
     Ok(dest)
 }
@@ -400,6 +407,7 @@ impl PatientVault {
 
     pub fn open_encrypted_file(path: &Path, crypto: VaultCrypto) -> Result<Self, VaultError> {
         let vault = Self::open_file_with_crypto(path, Some(crypto))?;
+        vault.verify_crypto_against_existing_rows()?;
         vault.migrate_plaintext_rows()?;
         Ok(vault)
     }
@@ -409,6 +417,7 @@ impl PatientVault {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000;")?;
         let vault = Self { conn, crypto };
         vault.init_schema()?;
         Ok(vault)
@@ -437,7 +446,40 @@ impl PatientVault {
 
     /// Flushes any pending SQLite WAL frames into `vault.db` before exporting a backup bundle.
     pub fn checkpoint(&self) -> Result<(), VaultError> {
-        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |_row| Ok(()))?;
+        Ok(())
+    }
+
+    /// Validates that `self.crypto` can decrypt at least one existing encrypted row before any
+    /// plaintext migration runs, so a mismatched key fails fast instead of splitting `vault.db`.
+    fn verify_crypto_against_existing_rows(&self) -> Result<(), VaultError> {
+        let Some(ref crypto) = self.crypto else {
+            return Ok(());
+        };
+        if let Ok(enc_name) = self.conn.query_row(
+            "SELECT code_or_name FROM patients WHERE code_or_name LIKE 'OCENC1:%' LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            crypto.decrypt_string_compat(&enc_name, b"patient:name")?;
+            return Ok(());
+        }
+        if let Ok(enc_notes) = self.conn.query_row(
+            "SELECT notes FROM patients WHERE notes LIKE 'OCENC1:%' LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            crypto.decrypt_string_compat(&enc_notes, b"patient:notes")?;
+            return Ok(());
+        }
+        if let Ok(enc_snap) = self.conn.query_row(
+            "SELECT snapshot_json FROM visits WHERE snapshot_json LIKE 'OCENC1:%' LIMIT 1",
+            [],
+            |r| r.get::<_, String>(0),
+        ) {
+            crypto.decrypt_string_compat(&enc_snap, b"visit:snapshot")?;
+        }
         Ok(())
     }
 
@@ -453,32 +495,45 @@ impl PatientVault {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
-        for (id, name, notes) in patients {
-            if !name.starts_with("OCENC1:") || (!notes.is_empty() && !notes.starts_with("OCENC1:"))
-            {
-                let enc_name = crypto.encrypt_string(&name, b"patient:name")?;
-                let enc_notes = crypto.encrypt_string(&notes, b"patient:notes")?;
-                self.conn.execute(
-                    "UPDATE patients SET code_or_name = ?1, notes = ?2 WHERE id = ?3",
-                    params![enc_name, enc_notes, id],
-                )?;
-            }
-        }
 
         let mut vstmt = self.conn.prepare("SELECT id, snapshot_json FROM visits")?;
         let visits: Vec<(i64, String)> = vstmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         drop(vstmt);
+
+        let tx = self.conn.unchecked_transaction()?;
+        for (id, name, notes) in patients {
+            let name_plain = !name.starts_with("OCENC1:");
+            let notes_plain = !notes.is_empty() && !notes.starts_with("OCENC1:");
+            if name_plain || notes_plain {
+                let enc_name = if name_plain {
+                    crypto.encrypt_string(&name, b"patient:name")?
+                } else {
+                    name
+                };
+                let enc_notes = if notes_plain {
+                    crypto.encrypt_string(&notes, b"patient:notes")?
+                } else {
+                    notes
+                };
+                tx.execute(
+                    "UPDATE patients SET code_or_name = ?1, notes = ?2 WHERE id = ?3",
+                    params![enc_name, enc_notes, id],
+                )?;
+            }
+        }
+
         for (vid, js) in visits {
             if !js.starts_with("OCENC1:") {
                 let enc_js = crypto.encrypt_string(&js, b"visit:snapshot")?;
-                self.conn.execute(
+                tx.execute(
                     "UPDATE visits SET snapshot_json = ?1 WHERE id = ?2",
                     params![enc_js, vid],
                 )?;
             }
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -558,12 +613,13 @@ impl PatientVault {
     }
 
     pub fn delete_patient(&self, patient_id: i64) -> Result<(), VaultError> {
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "DELETE FROM visits WHERE patient_id = ?1",
             params![patient_id],
         )?;
-        self.conn
-            .execute("DELETE FROM patients WHERE id = ?1", params![patient_id])?;
+        tx.execute("DELETE FROM patients WHERE id = ?1", params![patient_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -965,5 +1021,49 @@ mod tests {
         assert!(compute_age_from_dob(1905, 12, 27, today).is_err()); // 121 years
         assert!(compute_age_from_dob(2026, 2, 29, today).is_err()); // invalid non-leap
         assert!(compute_age_from_dob(2026, 13, 1, today).is_err()); // invalid month
+    }
+
+    #[test]
+    fn migrate_plaintext_rows_does_not_double_encrypt_existing_column() {
+        let crypto = VaultCrypto::from_raw_key([0x33; 32]);
+        let vault = PatientVault::open_in_memory_encrypted(crypto.clone()).unwrap();
+        let enc_name = crypto
+            .encrypt_string("Paciente Mixto", b"patient:name")
+            .unwrap();
+        vault
+            .conn
+            .execute(
+                "INSERT INTO patients (code_or_name, age_years, notes) VALUES (?1, ?2, ?3)",
+                params![enc_name, 22i64, "nota plana legacy"],
+            )
+            .unwrap();
+
+        vault.migrate_plaintext_rows().unwrap();
+
+        let patients = vault.list_patients().unwrap();
+        assert_eq!(patients.len(), 1);
+        assert_eq!(patients[0].code_or_name, "Paciente Mixto");
+        assert_eq!(patients[0].notes, "nota plana legacy");
+    }
+
+    #[test]
+    fn open_encrypted_file_rejects_wrong_key_immediately() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let db_path = std::env::temp_dir().join(format!("orthocraft_wrong_key_{unique}.db"));
+
+        let key_a = VaultCrypto::from_raw_key([0x11; 32]);
+        let key_b = VaultCrypto::from_raw_key([0x22; 32]);
+        {
+            let vault_a = PatientVault::open_encrypted_file(&db_path, key_a).unwrap();
+            vault_a.create_patient("Secreto A", Some(18), "nota").unwrap();
+        }
+
+        let res = PatientVault::open_encrypted_file(&db_path, key_b);
+        assert!(matches!(res, Err(VaultError::DecryptionFailed)));
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

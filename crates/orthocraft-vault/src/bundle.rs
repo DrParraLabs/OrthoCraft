@@ -101,8 +101,17 @@ pub fn export_vault_bundle(vault_root: &Path, dest_file: &Path) -> Result<usize,
     // Deterministic order
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let tmp_dest = dest_file.with_extension("orthovault.tmp");
+    if let Some(parent) = dest_file.parent()
+        && !parent.as_os_str().is_empty()
     {
+        std::fs::create_dir_all(parent)?;
+    }
+    let fname = dest_file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("backup.orthovault");
+    let tmp_dest = dest_file.with_file_name(format!("{fname}.tmp_{}", std::process::id()));
+    let write_res = (|| -> Result<(), VaultError> {
         let mut f = std::fs::File::create(&tmp_dest)?;
         f.write_all(BUNDLE_MAGIC)?;
         f.write_all(&(entries.len() as u32).to_le_bytes())?;
@@ -116,8 +125,24 @@ pub fn export_vault_bundle(vault_root: &Path, dest_file: &Path) -> Result<usize,
             f.write_all(&data)?;
         }
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_dest);
+        return Err(e);
     }
-    std::fs::rename(&tmp_dest, dest_file)?;
+    if let Err(first_err) = std::fs::rename(&tmp_dest, dest_file) {
+        if dest_file.exists() {
+            let _ = std::fs::remove_file(dest_file);
+            if let Err(second_err) = std::fs::rename(&tmp_dest, dest_file) {
+                let _ = std::fs::remove_file(&tmp_dest);
+                return Err(second_err.into());
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_dest);
+            return Err(first_err.into());
+        }
+    }
     Ok(entries.len())
 }
 
@@ -139,12 +164,21 @@ pub fn import_vault_bundle(
         )));
     }
 
+    const MAX_BUNDLE_ENTRIES: usize = 100_000;
+    const MAX_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+
     let mut count_buf = [0u8; 4];
     f.read_exact(&mut count_buf)?;
     let count = u32::from_le_bytes(count_buf) as usize;
+    if count > MAX_BUNDLE_ENTRIES {
+        return Err(VaultError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "El archivo .orthovault excede el límite de entradas permitido",
+        )));
+    }
 
     // Parse & validate all entries in memory/stream before writing
-    let mut parsed: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(count);
+    let mut parsed: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(count.min(1024));
     let mut has_header = false;
     let mut has_db = false;
 
@@ -172,11 +206,23 @@ pub fn import_vault_bundle(
             has_header = true;
         } else if rel_str == "vault.db" {
             has_db = true;
+        } else if !rel_str.starts_with("patients/") {
+            return Err(VaultError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Ruta no permitida en .orthovault (solo vault.header.json, vault.db y patients/)",
+            )));
         }
 
         let mut dlen_buf = [0u8; 8];
         f.read_exact(&mut dlen_buf)?;
-        let dlen = u64::from_le_bytes(dlen_buf) as usize;
+        let dlen_u64 = u64::from_le_bytes(dlen_buf);
+        if dlen_u64 > MAX_ENTRY_BYTES {
+            return Err(VaultError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Entrada demasiado grande dentro del archivo .orthovault",
+            )));
+        }
+        let dlen = dlen_u64 as usize;
         let mut data = vec![0u8; dlen];
         f.read_exact(&mut data)?;
 
@@ -196,16 +242,76 @@ pub fn import_vault_bundle(
     for sidecar in ["vault.db-wal", "vault.db-shm"] {
         let p = target_vault_root.join(sidecar);
         if p.exists() {
-            let _ = std::fs::remove_file(p);
+            std::fs::remove_file(&p)?;
         }
     }
 
-    for (rel, data) in &parsed {
-        let dest = target_vault_root.join(rel);
-        if let Some(parent) = dest.parent() {
+    // Clear stale keychain opt-in marker and pre-existing patients/ media so orphaned files
+    // from a previous vault never collide on patient IDs or leak into future exports.
+    let kc_marker = target_vault_root.join("vault.keychain.enabled");
+    if kc_marker.exists() {
+        let _ = std::fs::remove_file(&kc_marker);
+    }
+    let patients_dir = target_vault_root.join("patients");
+    if patients_dir.exists() {
+        std::fs::remove_dir_all(&patients_dir)?;
+    }
+
+    let write_file_atomic = |dest: &Path, data: &[u8]| -> Result<(), VaultError> {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&dest, data)?;
+        let fname = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("vault_entry");
+        let tmp = dest.with_file_name(format!("{fname}.tmp_{}", std::process::id()));
+        let wres = (|| -> Result<(), std::io::Error> {
+            let mut out = std::fs::File::create(&tmp)?;
+            out.write_all(data)?;
+            out.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = wres {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        if let Err(first_err) = std::fs::rename(&tmp, dest) {
+            if dest.exists() {
+                let _ = std::fs::remove_file(dest);
+                if let Err(second_err) = std::fs::rename(&tmp, dest) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(second_err.into());
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(first_err.into());
+            }
+        }
+        Ok(())
+    };
+
+    // Write patients/** and vault.db first; commit vault.header.json last
+    let mut header_data: Option<&[u8]> = None;
+    for (rel, data) in &parsed {
+        if rel == Path::new("vault.header.json") {
+            header_data = Some(data.as_slice());
+            continue;
+        }
+        let dest = target_vault_root.join(rel);
+        if rel == Path::new("vault.db") {
+            write_file_atomic(&dest, data)?;
+        } else {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dest, data)?;
+        }
+    }
+    if let Some(hbytes) = header_data {
+        write_file_atomic(&target_vault_root.join("vault.header.json"), hbytes)?;
     }
 
     Ok(parsed.len())

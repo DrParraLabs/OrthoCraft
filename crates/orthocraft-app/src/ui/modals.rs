@@ -209,8 +209,12 @@ impl OrthoCraftApp {
                                         if let Some(ref vault) = self.state.vault {
                                             match vault.create_patient(&name, age, &notes) {
                                                 Ok(pid) => {
+                                                    self.state.flush_pending_autosave();
+                                                    self.state.clear_workspace();
                                                     self.state.active_patient_id = Some(pid);
                                                     self.state.active_visit_id = None;
+                                                    self.state.loaded_visit_id = None;
+                                                    self.state.visits_cache.clear();
                                                     self.state.new_patient_name.clear();
                                                     self.state.new_patient_age.clear();
                                                     self.state.new_patient_dob_year = None;
@@ -218,7 +222,9 @@ impl OrthoCraftApp {
                                                     self.state.new_patient_dob_day = None;
                                                     self.state.new_patient_notes.clear();
                                                     self.state.refresh_patients_list();
-                                                    self.state.set_status_ok(format!("Paciente '{name}' creado."));
+                                                    self.state.set_status_ok(format!(
+                                                        "Paciente '{name}' creado (ficha en blanco)."
+                                                    ));
                                                 }
                                                 Err(e) => {
                                                     let msg = format!("No se pudo crear el paciente: {e}");
@@ -399,10 +405,15 @@ impl OrthoCraftApp {
                         }
                     });
 
-                    if let Some(pid) = select_pid {
+                    if let Some(pid) = select_pid
+                        && self.state.active_patient_id != Some(pid)
+                    {
+                        self.state.flush_pending_autosave();
+                        self.state.clear_workspace();
                         self.state.active_patient_id = Some(pid);
                         self.state.active_visit_id = None;
                         self.state.loaded_visit_id = None;
+                        self.state.visits_cache.clear();
                         self.state.refresh_patients_list();
                     }
                     if let Some(pid) = delete_pid {
@@ -439,10 +450,74 @@ impl OrthoCraftApp {
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.state.new_visit_label)
                                         .hint_text("Ej. Inicial / Control 6m")
-                                        .desired_width(175.0),
+                                        .desired_width(135.0),
                                 );
-                                if ui.button("Guardar nueva").clicked() {
-                                    self.state.sync_active_patient_media_and_autosave();
+                                if ui
+                                    .button("Nueva en blanco")
+                                    .on_hover_text(
+                                        "Crea un nuevo registro vacío para esta fecha y limpia la vista actual",
+                                    )
+                                    .clicked()
+                                {
+                                    self.state.flush_pending_autosave();
+                                    let label = if self.state.new_visit_label.trim().is_empty() {
+                                        "Visita"
+                                    } else {
+                                        self.state.new_visit_label.trim()
+                                    }
+                                    .to_string();
+                                    let max_d = orthocraft_vault::days_in_month(
+                                        self.state.new_visit_year,
+                                        self.state.new_visit_month,
+                                    )
+                                    .max(1);
+                                    let safe_day = self.state.new_visit_day.clamp(1, max_d);
+                                    let date_iso = format!(
+                                        "{:04}-{:02}-{:02}",
+                                        self.state.new_visit_year,
+                                        self.state.new_visit_month,
+                                        safe_day
+                                    );
+                                    let empty_snap = orthocraft_vault::VisitSnapshot::default();
+                                    if let Some(ref vault) = self.state.vault {
+                                        match vault.create_visit(pid, &label, &date_iso, &empty_snap) {
+                                            Ok(vid) => {
+                                                self.state.clear_workspace();
+                                                self.state.active_visit_id = Some(vid);
+                                                self.state.loaded_visit_id = Some(vid);
+                                                self.state.vault_error_message = None;
+                                                self.state.set_status_ok(format!(
+                                                    "Nuevo registro '{label}' ({date_iso}) creado en blanco."
+                                                ));
+                                                self.state.refresh_patients_list();
+                                            }
+                                            Err(e) => {
+                                                let msg = format!("No se pudo crear la visita: {e}");
+                                                self.state.vault_error_message = Some(msg.clone());
+                                                self.state.set_status_error(msg);
+                                            }
+                                        }
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.state.icp_compare_active
+                                            && self.state.viewing_prev_models_visit.is_none(),
+                                        egui::Button::new("Guardar actual").small(),
+                                    )
+                                    .on_hover_text(
+                                        if self.state.icp_compare_active
+                                            || self.state.viewing_prev_models_visit.is_some()
+                                        {
+                                            "Sal del modo comparación o vista previa antes de guardar una visita"
+                                        } else {
+                                            "Guarda los modelos, radiografías y fotos actuales como una nueva visita"
+                                        },
+                                    )
+                                    .clicked()
+                                {
+                                    self.state.ensure_vault_open();
+                                    self.state.archive_active_patient_media();
                                     let snap = self.state.build_visit_snapshot();
                                     let label = if self.state.new_visit_label.trim().is_empty() {
                                         "Visita"
@@ -466,6 +541,8 @@ impl OrthoCraftApp {
                                             Ok(vid) => {
                                                 self.state.active_visit_id = Some(vid);
                                                 self.state.loaded_visit_id = Some(vid);
+                                                self.state.viewing_prev_models_visit = None;
+                                                self.state.pre_preview_ortho_backup = None;
                                                 self.state.vault_error_message = None;
                                                 self.state.set_status_ok(format!(
                                                     "Visita '{label}' ({date_iso}) guardada localmente."
@@ -539,13 +616,19 @@ impl OrthoCraftApp {
                                 }
                             });
                             if let Some(vid) = self.state.active_visit_id
+                                && self.state.loaded_visit_id == Some(vid)
+                                && !self.state.icp_compare_active
+                                && self.state.viewing_prev_models_visit.is_none()
                                 && ui.small_button("Sobrescribir visita activa con estado actual").clicked()
                             {
+                                self.state.ensure_vault_open();
+                                self.state.archive_active_patient_media();
                                 let snap = self.state.build_visit_snapshot();
                                 if let Some(ref vault) = self.state.vault {
                                     match vault.save_visit_snapshot(vid, &snap) {
                                         Ok(()) => {
                                             self.state.vault_error_message = None;
+                                            self.state.last_saved_snapshot_hash = None;
                                             self.state.set_status_ok("Visita activa actualizada.");
                                         }
                                         Err(e) => {
@@ -561,13 +644,13 @@ impl OrthoCraftApp {
                         cols[1].add_space(6.0);
                         egui::ScrollArea::vertical().id_salt("visits_scroll").show(&mut cols[1], |ui| {
                             for v in &self.state.visits_cache {
-                                let is_active = self.state.active_visit_id == Some(v.id);
+                                let is_active = self.state.loaded_visit_id == Some(v.id);
                                 ui.horizontal(|ui| {
                                     if ui
                                         .selectable_label(is_active, format!("{} · {}", v.label, v.date_iso))
                                         .clicked()
                                     {
-                                        self.state.active_visit_id = Some(v.id);
+                                        load_visit_id = Some(v.id);
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if ui.small_button("Cargar").clicked() {
@@ -587,21 +670,22 @@ impl OrthoCraftApp {
                 });
             });
 
-        if let Some(vid) = load_visit_id
-            && let Some(ref vault) = self.state.vault
-        {
-            match vault.load_visit_snapshot(vid) {
-                Ok(snap) => {
-                    self.state.active_visit_id = Some(vid);
-                    self.state.vault_error_message = None;
-                    self.state.restore_visit_snapshot(ctx, snap);
-                    self.state.show_welcome = false;
-                    open = false;
-                }
-                Err(e) => {
-                    let msg = format!("No se pudo cargar la visita: {e}");
-                    self.state.vault_error_message = Some(msg.clone());
-                    self.state.set_status_error(msg);
+        if let Some(vid) = load_visit_id {
+            self.state.flush_pending_autosave();
+            if let Some(ref vault) = self.state.vault {
+                match vault.load_visit_snapshot(vid) {
+                    Ok(snap) => {
+                        self.state.active_visit_id = Some(vid);
+                        self.state.vault_error_message = None;
+                        self.state.restore_visit_snapshot(ctx, snap);
+                        self.state.show_welcome = false;
+                        open = false;
+                    }
+                    Err(e) => {
+                        let msg = format!("No se pudo cargar la visita: {e}");
+                        self.state.vault_error_message = Some(msg.clone());
+                        self.state.set_status_error(msg);
+                    }
                 }
             }
         }
@@ -644,6 +728,7 @@ impl OrthoCraftApp {
                                         .pick_file()
                                 {
                                     self.state.ceph_ui.onnx_model_path = path.display().to_string();
+                                    self.state.save_user_preferences();
                                 }
                                 ui.label(RichText::new("✓ Instalado").strong().color(ACCENT_EMERALD));
                             } else if ui
@@ -677,6 +762,7 @@ impl OrthoCraftApp {
                                         .pick_file()
                                 {
                                     self.state.seg_onnx_path = path.display().to_string();
+                                    self.state.save_user_preferences();
                                 }
                                 ui.label(RichText::new("✓ Instalado").strong().color(ACCENT_EMERALD));
                             } else if ui.button("Seleccionar .onnx…").clicked()
@@ -685,6 +771,7 @@ impl OrthoCraftApp {
                                     .pick_file()
                             {
                                 self.state.seg_onnx_path = path.display().to_string();
+                                self.state.save_user_preferences();
                             }
                         });
                     });
@@ -891,6 +978,7 @@ impl OrthoCraftApp {
                             .add_sized([230.0, 28.0], egui::Button::new("1. Fotografías Clínicas"))
                             .clicked()
                         {
+                            self.state.enter_quick_analysis();
                             self.state.workspace_mode = WorkspaceMode::ClinicalPhotos;
                             self.state.show_welcome = false;
                         }
@@ -898,6 +986,7 @@ impl OrthoCraftApp {
                             .add_sized([230.0, 28.0], egui::Button::new("2. Radiografías (2D)"))
                             .clicked()
                         {
+                            self.state.enter_quick_analysis();
                             self.state.workspace_mode = WorkspaceMode::Cephalometry2D;
                             self.state.show_welcome = false;
                         }
@@ -905,6 +994,7 @@ impl OrthoCraftApp {
                             .add_sized([230.0, 28.0], egui::Button::new("3. Modelos 3D (STL)"))
                             .clicked()
                         {
+                            self.state.enter_quick_analysis();
                             self.state.workspace_mode = WorkspaceMode::Models3D;
                             self.state.show_welcome = false;
                         }

@@ -450,9 +450,13 @@ pub fn update_mesh_vertices(
     let Some(gpu_mesh) = res.meshes.get(&handle) else {
         return false;
     };
+    let bytes = bytemuck::cast_slice(&vertices);
+    if bytes.len() as u64 != gpu_mesh.vertex_buffer.size() {
+        return false;
+    }
     render_state
         .queue
-        .write_buffer(&gpu_mesh.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
+        .write_buffer(&gpu_mesh.vertex_buffer, 0, bytes);
     true
 }
 

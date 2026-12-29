@@ -45,10 +45,15 @@ fn main() {
                 std::process::exit(EXIT_USAGE);
             };
             let parse_req = |s: &str, name: &str| -> f64 {
-                s.parse::<f64>().unwrap_or_else(|_| {
-                    eprintln!("Error: argumento inválido '{name}' = '{s}' (se esperaba número)");
-                    std::process::exit(EXIT_USAGE);
-                })
+                match s.parse::<f64>() {
+                    Ok(v) if v.is_finite() => v,
+                    _ => {
+                        eprintln!(
+                            "Error: argumento inválido '{name}' = '{s}' (se esperaba número finito)"
+                        );
+                        std::process::exit(EXIT_USAGE);
+                    }
+                }
             };
             let u6 = parse_req(u6_s, "u6");
             let l6 = parse_req(l6_s, "l6");
@@ -67,10 +72,15 @@ fn main() {
                 std::process::exit(EXIT_USAGE);
             };
             let trim: f64 = match args.get(3) {
-                Some(s) => s.parse::<f64>().unwrap_or_else(|_| {
-                    eprintln!("Error: trim_ratio inválido '{s}'");
-                    std::process::exit(EXIT_USAGE);
-                }),
+                Some(s) => match s.parse::<f64>() {
+                    Ok(v) if v.is_finite() && (0.05..=1.0).contains(&v) => v,
+                    _ => {
+                        eprintln!(
+                            "Error: trim_ratio inválido '{s}' (se esperaba número entre 0.05 y 1.0)"
+                        );
+                        std::process::exit(EXIT_USAGE);
+                    }
+                },
                 None => 0.80,
             };
             print_json_result(cmd_icp(&json!({
@@ -85,10 +95,7 @@ fn main() {
                 std::process::exit(EXIT_USAGE);
             };
             let arch_norm = arch.to_lowercase();
-            if !matches!(
-                arch_norm.as_str(),
-                "upper" | "superior" | "lower" | "inferior"
-            ) {
+            if parse_arch(&arch_norm).is_err() {
                 eprintln!("Error: arcada inválida '{arch}' (valores válidos: upper, lower)");
                 std::process::exit(EXIT_USAGE);
             }
@@ -112,11 +119,12 @@ fn main() {
                 eprintln!("JSON inválido: {e}");
                 std::process::exit(1);
             });
-            let px_per_mm: Option<f64> = args.get(2).map(|s| {
-                s.parse::<f64>().unwrap_or_else(|_| {
-                    eprintln!("Error: px_per_mm inválido '{s}'");
+            let px_per_mm: Option<f64> = args.get(2).map(|s| match s.parse::<f64>() {
+                Ok(v) if v.is_finite() && v > 0.0 => v,
+                _ => {
+                    eprintln!("Error: px_per_mm inválido '{s}' (se esperaba número finito > 0)");
                     std::process::exit(EXIT_USAGE);
-                })
+                }
             });
             print_json_result(cmd_ceph(&json!({
                 "landmarks": landmarks,
@@ -131,12 +139,23 @@ fn main() {
                 std::process::exit(EXIT_USAGE);
             };
             let arch = args.get(3).map(String::as_str).unwrap_or("upper");
+            if let Err(err) = parse_arch(arch) {
+                eprintln!("Error: {err}");
+                std::process::exit(EXIT_USAGE);
+            }
             let style = args.get(4).map(String::as_str).unwrap_or("horseshoe");
+            if let Err(err) = parse_base_style(style) {
+                eprintln!("Error: {err}");
+                std::process::exit(EXIT_USAGE);
+            }
             let height: f64 = match args.get(5) {
-                Some(s) => s.parse::<f64>().unwrap_or_else(|_| {
-                    eprintln!("Error: altura_mm inválida '{s}'");
-                    std::process::exit(EXIT_USAGE);
-                }),
+                Some(s) => match s.parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 => v,
+                    _ => {
+                        eprintln!("Error: altura_mm inválida '{s}' (se esperaba número finito > 0)");
+                        std::process::exit(EXIT_USAGE);
+                    }
+                },
                 None => 5.0,
             };
             let hollow: bool = args
@@ -258,6 +277,26 @@ fn cmd_bolton(params: &Value) -> Result<Value, String> {
     }))
 }
 
+fn parse_arch(s: &str) -> Result<ArchKind, String> {
+    match s.trim().to_lowercase().as_str() {
+        "upper" | "superior" => Ok(ArchKind::Upper),
+        "lower" | "inferior" => Ok(ArchKind::Lower),
+        other => Err(format!(
+            "arcada inválida '{other}' (valores válidos: upper, lower)"
+        )),
+    }
+}
+
+fn parse_base_style(s: &str) -> Result<BaseStyle, String> {
+    match s.trim().to_lowercase().as_str() {
+        "horseshoe" | "herradura" => Ok(BaseStyle::Horseshoe),
+        "study" | "estudio" | "abo" => Ok(BaseStyle::Study),
+        other => Err(format!(
+            "estilo de zócalo inválido '{other}' (valores válidos: horseshoe, study)"
+        )),
+    }
+}
+
 fn cmd_icp(params: &Value) -> Result<Value, String> {
     let moving_path = params["moving_path"]
         .as_str()
@@ -265,7 +304,13 @@ fn cmd_icp(params: &Value) -> Result<Value, String> {
     let ref_path = params["reference_path"]
         .as_str()
         .ok_or("falta 'reference_path'")?;
-    let trim_ratio = params["trim_ratio"].as_f64().unwrap_or(0.80);
+    let trim_ratio = match params.get("trim_ratio") {
+        None | Some(Value::Null) => 0.80,
+        Some(v) => v
+            .as_f64()
+            .filter(|t| t.is_finite() && (0.05..=1.0).contains(t))
+            .ok_or("trim_ratio inválido (se esperaba número entre 0.05 y 1.0)")?,
+    };
 
     let moving = load_stl_from_path(Path::new(moving_path)).map_err(|e| e.to_string())?;
     let reference = load_stl_from_path(Path::new(ref_path)).map_err(|e| e.to_string())?;
@@ -293,14 +338,14 @@ fn cmd_icp(params: &Value) -> Result<Value, String> {
 
 fn cmd_segment(params: &Value) -> Result<Value, String> {
     let path = params["path"].as_str().ok_or("falta 'path'")?;
-    let kind = match params["arch"]
-        .as_str()
-        .unwrap_or("upper")
-        .to_lowercase()
-        .as_str()
-    {
-        "lower" | "inferior" => ArchKind::Lower,
-        _ => ArchKind::Upper,
+    let kind = match params.get("arch") {
+        None | Some(Value::Null) => ArchKind::Upper,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or("'arch' debe ser una cadena ('upper' o 'lower')")?;
+            parse_arch(s)?
+        }
     };
     let mesh = load_stl_from_path(Path::new(path)).map_err(|e| e.to_string())?;
     let seg = if let Some(onnx) = params["onnx_path"].as_str().filter(|s| !s.is_empty()) {
@@ -366,23 +411,23 @@ fn cmd_build_base(params: &Value) -> Result<Value, String> {
     let output_path = params["output_path"]
         .as_str()
         .ok_or("falta 'output_path'")?;
-    let arch = match params["arch"]
-        .as_str()
-        .unwrap_or("upper")
-        .to_lowercase()
-        .as_str()
-    {
-        "lower" | "inferior" => ArchKind::Lower,
-        _ => ArchKind::Upper,
+    let arch = match params.get("arch") {
+        None | Some(Value::Null) => ArchKind::Upper,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or("'arch' debe ser una cadena ('upper' o 'lower')")?;
+            parse_arch(s)?
+        }
     };
-    let style = match params["style"]
-        .as_str()
-        .unwrap_or("horseshoe")
-        .to_lowercase()
-        .as_str()
-    {
-        "study" | "estudio" | "abo" => BaseStyle::Study,
-        _ => BaseStyle::Horseshoe,
+    let style = match params.get("style") {
+        None | Some(Value::Null) => BaseStyle::Horseshoe,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or("'style' debe ser una cadena ('horseshoe' o 'study')")?;
+            parse_base_style(s)?
+        }
     };
     let mesh = load_stl_from_path(Path::new(input_path)).map_err(|e| e.to_string())?;
     let sz = mesh.aabb.size();
@@ -438,6 +483,13 @@ fn run_mcp_stdio() {
             continue;
         }
         let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            let err_resp = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "Parse error" }
+            });
+            let _ = writeln!(stdout, "{}", serde_json::to_string(&err_resp).unwrap());
+            let _ = stdout.flush();
             continue;
         };
         let id = req.get("id").cloned();

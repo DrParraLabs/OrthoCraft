@@ -252,3 +252,161 @@ fn golden_bjork_jarabak_hand_calculated_polygon() {
     assert!((sum.value.unwrap() - 396.0).abs() < 1e-6);
     assert_eq!(sum.is_within_norm(), Some(true));
 }
+
+fn mirror_x(points: &HashMap<LandmarkId, [f64; 2]>, axis_x: f64) -> HashMap<LandmarkId, [f64; 2]> {
+    points
+        .iter()
+        .map(|(&id, &[x, y])| (id, [axis_x - x, y]))
+        .collect()
+}
+
+/// Verifies Ricketts Facial Axis preserves brachyfacial (>90°) and dolichofacial (<90°) values
+/// identically on both right-facing and left-facing (mirrored) cephalograms.
+#[test]
+fn golden_ricketts_facial_axis_brachy_and_dolicho_and_mirror_invariance() {
+    let s6 = 6.0_f64.to_radians().sin();
+    let c6 = 6.0_f64.to_radians().cos();
+
+    for (gn, expected) in [
+        ([50.0 + 100.0 * s6, 100.0 * c6], 96.0),
+        ([50.0 - 100.0 * s6, 100.0 * c6], 84.0),
+    ] {
+        let mut pts = HashMap::new();
+        pts.insert(LandmarkId::Ba, [0.0, 0.0]);
+        pts.insert(LandmarkId::N, [100.0, 0.0]);
+        pts.insert(LandmarkId::PT, [50.0, 0.0]);
+        pts.insert(LandmarkId::Gn, gn);
+
+        let right = evaluate_cephalometry(&pts, None);
+        let fa_r = find_metric(&right, "Eje facial (N–Ba / PT–Gn)")
+            .value
+            .unwrap();
+        assert!(
+            (fa_r - expected).abs() < 1e-6,
+            "right-facing expected {expected}, got {fa_r}"
+        );
+
+        let left = evaluate_cephalometry(&mirror_x(&pts, 500.0), None);
+        let fa_l = find_metric(&left, "Eje facial (N–Ba / PT–Gn)")
+            .value
+            .unwrap();
+        assert!(
+            (fa_l - expected).abs() < 1e-6,
+            "left-facing expected {expected}, got {fa_l}"
+        );
+    }
+}
+
+/// Verifies incisor inclinations preserve sign and full [0°, 180°] range for both normal
+/// proclined cases and Class II div 2 retroclined / bimaxillary protrusion cases, identically
+/// on right-facing and left-facing cephalograms.
+#[test]
+fn golden_incisor_inclinations_proclined_retroclined_and_mirror_invariance() {
+    // 1. Normal proclined case
+    let mut normal = HashMap::new();
+    normal.insert(LandmarkId::S, [0.0, 0.0]);
+    normal.insert(LandmarkId::N, [100.0, 0.0]);
+    normal.insert(LandmarkId::A, [100.0, 100.0]);
+    normal.insert(LandmarkId::B, [100.0, 200.0]);
+    normal.insert(LandmarkId::Pog, [100.0, 250.0]);
+    normal.insert(LandmarkId::Po, [0.0, 50.0]);
+    normal.insert(LandmarkId::Or, [100.0, 50.0]);
+    normal.insert(LandmarkId::PNS, [0.0, 90.0]);
+    normal.insert(LandmarkId::ANS, [100.0, 90.0]);
+
+    let r22 = 22.0_f64.to_radians();
+    let r25 = 25.0_f64.to_radians();
+    // Upper root->tip downward-forward at +22° from +Y (also 112° from Or->Po; use +21° for U1-FH? Check exact: +22° gives 112°!)
+    normal.insert(LandmarkId::U1Root, [100.0, 100.0]);
+    normal.insert(
+        LandmarkId::U1Tip,
+        [100.0 + 100.0 * r22.sin(), 100.0 + 100.0 * r22.cos()],
+    );
+    // Lower root->tip upward-forward at +25° from -Y
+    normal.insert(LandmarkId::L1Root, [100.0, 260.0]);
+    normal.insert(
+        LandmarkId::L1Tip,
+        [100.0 + 100.0 * r25.sin(), 260.0 - 100.0 * r25.cos()],
+    );
+
+    let check_case = |pts: &HashMap<LandmarkId, [f64; 2]>, expected: &[(&str, f64)]| {
+        for (facing, map) in [("right", pts.clone()), ("left", mirror_x(pts, 500.0))] {
+            let report = evaluate_cephalometry(&map, None);
+            for &(name, exp) in expected {
+                let got = find_metric(&report, name).value.unwrap();
+                assert!(
+                    (got - exp).abs() < 1e-6,
+                    "{facing}-facing '{name}': expected {exp}, got {got}"
+                );
+            }
+        }
+    };
+
+    check_case(
+        &normal,
+        &[
+            ("U1–NA (°)", 22.0),
+            ("L1–NB (°)", 25.0),
+            ("L1–A-Pog (°)", 25.0),
+            ("U1–FH", 112.0),
+            ("U1–PP (ANS–PNS)", 112.0),
+            ("Interincisal", 133.0),
+        ],
+    );
+
+    // 2. Retroclined Class II div 2 (negative inclinations, U1–FH < 90°, U1–PP < 90°)
+    let mut retro = HashMap::new();
+    retro.insert(LandmarkId::S, [0.0, 0.0]);
+    retro.insert(LandmarkId::N, [100.0, 0.0]);
+    retro.insert(LandmarkId::A, [100.0, 100.0]);
+    retro.insert(LandmarkId::B, [100.0, 200.0]);
+    retro.insert(LandmarkId::Pog, [100.0, 250.0]);
+    retro.insert(LandmarkId::Po, [0.0, 50.0]);
+    retro.insert(LandmarkId::Or, [100.0, 50.0]);
+    retro.insert(LandmarkId::PNS, [0.0, 90.0]);
+    retro.insert(LandmarkId::ANS, [100.0, 90.0]);
+
+    let r6 = 6.0_f64.to_radians();
+    let r4 = 4.0_f64.to_radians();
+    // Test exact U1-NA = -6°, U1-FH = 84°, U1-PP = 84°
+    retro.insert(LandmarkId::U1Root, [100.0, 100.0]);
+    retro.insert(
+        LandmarkId::U1Tip,
+        [100.0 - 100.0 * r6.sin(), 100.0 + 100.0 * r6.cos()],
+    );
+    retro.insert(LandmarkId::L1Root, [100.0, 260.0]);
+    retro.insert(
+        LandmarkId::L1Tip,
+        [100.0 - 100.0 * r4.sin(), 260.0 - 100.0 * r4.cos()],
+    );
+    check_case(
+        &retro,
+        &[
+            ("U1–NA (°)", -6.0),
+            ("L1–NB (°)", -4.0),
+            ("L1–A-Pog (°)", -4.0),
+            ("U1–FH", 84.0),
+            ("U1–PP (ANS–PNS)", 84.0),
+        ],
+    );
+
+    // 3. Bimaxillary protrusion (Interincisal = 80° < 90°, never folded to 100°)
+    let mut bipro = HashMap::new();
+    let r50 = 50.0_f64.to_radians();
+    bipro.insert(LandmarkId::U1Root, [100.0, 100.0]);
+    bipro.insert(
+        LandmarkId::U1Tip,
+        [100.0 + 100.0 * r50.sin(), 100.0 + 100.0 * r50.cos()],
+    );
+    bipro.insert(LandmarkId::L1Root, [100.0, 260.0]);
+    bipro.insert(
+        LandmarkId::L1Tip,
+        [100.0 + 100.0 * r50.sin(), 260.0 - 100.0 * r50.cos()],
+    );
+    bipro.insert(LandmarkId::N, [100.0, 0.0]);
+    bipro.insert(LandmarkId::S, [0.0, 0.0]);
+    bipro.insert(LandmarkId::A, [100.0, 100.0]);
+    bipro.insert(LandmarkId::B, [100.0, 200.0]);
+    bipro.insert(LandmarkId::Pog, [100.0, 250.0]);
+    check_case(&bipro, &[("Interincisal", 80.0)]);
+}

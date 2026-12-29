@@ -54,6 +54,10 @@ fn missing_required_args_exit_2() {
         vec!["ceph"],
         vec!["build-base"],
         vec!["build-base", "in.stl"],
+        vec!["build-base", "in.stl", "out.stl", "invalid_arch"],
+        vec!["build-base", "in.stl", "out.stl", "upper", "invalid_style"],
+        vec!["icp", "a.stl", "b.stl", "NaN"],
+        vec!["icp", "a.stl", "b.stl", "0.0"],
     ] {
         let out = cli_bin().args(&args).output().expect("run cli");
         assert_eq!(

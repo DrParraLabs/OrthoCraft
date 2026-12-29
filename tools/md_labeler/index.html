@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <title>OrthoCraft — Anotador M–D (Independiente)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #0f1218;
+      color: #e6ebf2;
+      display: flex;
+      height: 100vh;
+      overflow: hidden;
+    }
+    #sidebar {
+      width: 310px;
+      background: #161b24;
+      border-right: 1px solid #262e3d;
+      display: flex;
+      flex-direction: column;
+      padding: 14px;
+      gap: 10px;
+      overflow-y: auto;
+    }
+    h1 { font-size: 15px; font-weight: 650; color: #38bdf8; }
+    .sub { font-size: 11px; color: #8c98ad; line-height: 1.35; }
+    .card {
+      background: #1d2431;
+      border: 1px solid #2b3547;
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .row { display: flex; gap: 6px; align-items: center; }
+    button, select {
+      background: #253042;
+      color: #e6ebf2;
+      border: 1px solid #334157;
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { background: #2f3e56; }
+    button.primary { background: #0284c7; border-color: #0ea5e9; font-weight: 600; }
+    button.primary:hover { background: #0369a1; }
+    button.save { background: #059669; border-color: #10b981; font-weight: 600; }
+    button.save:hover { background: #047857; }
+    select { width: 100%; }
+    #fdi-list {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 5px;
+    }
+    .fdi-btn {
+      font-size: 11px;
+      padding: 5px 4px;
+      text-align: center;
+      border-radius: 5px;
+      background: #212a39;
+      border: 1px solid #303c52;
+    }
+    .fdi-btn.done { border-color: #10b981; color: #6ee7b7; }
+    .fdi-btn.active { background: #d97706; border-color: #fbbf24; color: #fff; font-weight: 700; }
+    #crown-summary { font-size: 11px; color: #cbd5e1; max-height: 150px; overflow-y: auto; line-height: 1.5; }
+    #viewport { flex: 1; position: relative; }
+    #hud {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      background: rgba(15, 18, 24, 0.85);
+      border: 1px solid #2b3547;
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 12px;
+      pointer-events: none;
+    }
+    #status { font-size: 11px; color: #38bdf8; min-height: 16px; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://esm.sh/three@0.170.0",
+        "three/addons/": "https://esm.sh/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <aside id="sidebar">
+    <div>
+      <h1>Anotador M–D (Independiente)</h1>
+      <div class="sub">Corrige puntos mesiodistales directo sobre STL. Cero vault, cero pacientes.</div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content: space-between;">
+        <strong style="font-size: 12px;">Caso</strong>
+        <span id="progress-txt" class="sub">0 / 0</span>
+      </div>
+      <select id="case-select"></select>
+      <div class="row">
+        <button id="prev-btn" style="flex:1">← Anterior</button>
+        <button id="next-btn" style="flex:1">Siguiente →</button>
+      </div>
+      <div class="row">
+        <label class="sub">Arcada:</label>
+        <select id="arch-select" style="flex:1">
+          <option value="upper">Superior (16–26)</option>
+          <option value="lower">Inferior (46–36)</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content: space-between;">
+        <strong style="font-size: 12px;">Diente FDI activo</strong>
+        <span id="pending-txt" class="sub">Clic: Mesial</span>
+      </div>
+      <div id="fdi-list"></div>
+      <div class="row">
+        <button id="del-fdi-btn" style="flex:1">Borrar FDI actual</button>
+        <button id="clear-btn" style="flex:1">Limpiar todo</button>
+      </div>
+      <div class="sub">
+        • Arrastra un punto ámbar para moverlo.<br/>
+        • Clic (sin arrastrar) en el STL coloca Mesial → Distal del FDI activo y avanza solo.<br/>
+        • Rotar: arrastrar · Pan: clic derecho · Zoom: rueda.
+      </div>
+    </div>
+
+    <div class="card">
+      <strong style="font-size: 12px;">Medidas actuales (mm)</strong>
+      <div id="crown-summary">Sin puntos todavía.</div>
+    </div>
+
+    <div class="card">
+      <button id="save-btn" class="primary">Guardar JSON</button>
+      <button id="save-next-btn" class="save">Guardar y siguiente →</button>
+      <div id="status"></div>
+    </div>
+  </aside>
+
+  <main id="viewport">
+    <div id="hud">Cargando visor 3D…</div>
+  </main>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { STLLoader } from 'three/addons/loaders/STLLoader.js';
+
+    const UPPER_FDI = [16, 15, 14, 13, 12, 11, 21, 22, 23, 24, 25, 26];
+    const LOWER_FDI = [46, 45, 44, 43, 42, 41, 31, 32, 33, 34, 35, 36];
+
+    const viewport = document.getElementById('viewport');
+    const hud = document.getElementById('hud');
+    const statusEl = document.getElementById('status');
+    const caseSelect = document.getElementById('case-select');
+    const archSelect = document.getElementById('arch-select');
+    const progressTxt = document.getElementById('progress-txt');
+    const pendingTxt = document.getElementById('pending-txt');
+    const fdiListEl = document.getElementById('fdi-list');
+    const crownSummaryEl = document.getElementById('crown-summary');
+
+    // Scene setup
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0f1218);
+    const camera = new THREE.PerspectiveCamera(40, viewport.clientWidth / viewport.clientHeight, 0.1, 2000);
+    camera.position.set(0, -60, 80);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.setSize(viewport.clientWidth, viewport.clientHeight);
+    viewport.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+
+    scene.add(new THREE.HemisphereLight(0xffffff, 0x334155, 1.1));
+    const dir1 = new THREE.DirectionalLight(0xffffff, 0.9);
+    dir1.position.set(40, 40, 100);
+    scene.add(dir1);
+    const dir2 = new THREE.DirectionalLight(0x94a3b8, 0.45);
+    dir2.position.set(-50, -40, -60);
+    scene.add(dir2);
+
+    const stlLoader = new STLLoader();
+    const raycaster = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+
+    let meshObj = null;
+    const markersGroup = new THREE.Group();
+    scene.add(markersGroup);
+
+    let cases = [];
+    let currentIdx = 0;
+    let currentArch = 'upper';
+    let activeFdi = 16;
+    let pendingPt = null;
+    // fdi -> { pa: [x,y,z], pb: [x,y,z] }
+    let crowns = {};
+    // draggable sphere meshes
+    let handleMeshes = [];
+    let draggingHandle = null;
+    let downPos = null;
+
+    function fdiOrder() {
+      return currentArch === 'upper' ? UPPER_FDI : LOWER_FDI;
+    }
+
+    function setStatus(msg, isErr = false) {
+      statusEl.textContent = msg;
+      statusEl.style.color = isErr ? '#fb7185' : '#38bdf8';
+    }
+
+    function vecDist(a, b) {
+      return Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2]);
+    }
+
+    function rebuildMarkers() {
+      while (markersGroup.children.length) markersGroup.remove(markersGroup.children[0]);
+      handleMeshes = [];
+
+      const sphereGeo = new THREE.SphereGeometry(0.55, 14, 14);
+      const matAmber = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
+      const matActive = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
+      const lineMat = new THREE.LineBasicMaterial({ color: 0xfbbf24 });
+
+      for (const [fdiStr, pair] of Object.entries(crowns)) {
+        const fdi = Number(fdiStr);
+        const pa = new THREE.Vector3(...pair.pa);
+        const pb = new THREE.Vector3(...pair.pb);
+        const lineGeo = new THREE.BufferGeometry().setFromPoints([pa, pb]);
+        markersGroup.add(new THREE.Line(lineGeo, lineMat));
+
+        for (const [end, v] of [['pa', pa], ['pb', pb]]) {
+          const s = new THREE.Mesh(sphereGeo, fdi === activeFdi ? matActive : matAmber);
+          s.position.copy(v);
+          s.userData = { fdi, end };
+          markersGroup.add(s);
+          handleMeshes.push(s);
+        }
+      }
+
+      if (pendingPt) {
+        const s = new THREE.Mesh(sphereGeo, new THREE.MeshBasicMaterial({ color: 0x10b981 }));
+        s.position.set(...pendingPt);
+        markersGroup.add(s);
+      }
+
+      renderFdiButtons();
+      renderSummary();
+    }
+
+    function renderFdiButtons() {
+      fdiListEl.innerHTML = '';
+      for (const fdi of fdiOrder()) {
+        const btn = document.createElement('button');
+        btn.className = 'fdi-btn' + (crowns[fdi] ? ' done' : '') + (fdi === activeFdi ? ' active' : '');
+        btn.textContent = crowns[fdi] ? `${fdi} ✓` : `${fdi}`;
+        btn.onclick = () => {
+          activeFdi = fdi;
+          pendingPt = null;
+          pendingTxt.textContent = 'Clic: Mesial';
+          rebuildMarkers();
+        };
+        fdiListEl.appendChild(btn);
+      }
+    }
+
+    function renderSummary() {
+      const list = fdiOrder().filter((f) => crowns[f]);
+      if (!list.length) {
+        crownSummaryEl.textContent = 'Sin puntos todavía.';
+        return;
+      }
+      crownSummaryEl.innerHTML = list
+        .map((f) => `<div><strong>FDI ${f}:</strong> ${vecDist(crowns[f].pa, crowns[f].pb).toFixed(2)} mm</div>`)
+        .join('');
+    }
+
+    function fitCamera(obj) {
+      const box = new THREE.Box3().setFromObject(obj);
+      const center = box.getCenter(new THREE.Vector3());
+      const size = box.getSize(new THREE.Vector3());
+      const maxDim = Math.max(size.x, size.y, size.z, 1);
+      controls.target.copy(center);
+      camera.position.set(center.x, center.y - maxDim * 0.25, center.z + maxDim * 1.45);
+      controls.update();
+    }
+
+    async function loadCase(idx) {
+      if (idx < 0 || idx >= cases.length) return;
+      currentIdx = idx;
+      const c = cases[idx];
+      caseSelect.value = String(idx);
+      currentArch = c.arch || 'upper';
+      archSelect.value = currentArch;
+      activeFdi = fdiOrder()[0];
+      pendingPt = null;
+      crowns = {};
+
+      progressTxt.textContent = `${idx + 1} / ${cases.length} (${cases.filter((x) => x.saved).length} ✓)`;
+      hud.textContent = `Cargando ${c.stl_file}…`;
+      setStatus('');
+
+      if (meshObj) {
+        scene.remove(meshObj);
+        meshObj.geometry.dispose();
+        meshObj = null;
+      }
+
+      const [geo, workRes] = await Promise.all([
+        stlLoader.loadAsync(`/stl/${encodeURIComponent(c.stl_file)}`),
+        fetch(`/api/work/${encodeURIComponent(c.id)}`).then((r) => r.json()),
+      ]);
+
+      geo.computeVertexNormals();
+      const mat = new THREE.MeshStandardMaterial({
+        color: 0xd8d2c5,
+        roughness: 0.45,
+        metalness: 0.05,
+        side: THREE.DoubleSide,
+      });
+      meshObj = new THREE.Mesh(geo, mat);
+      scene.add(meshObj);
+      fitCamera(meshObj);
+
+      if (workRes && Array.isArray(workRes.crowns)) {
+        for (const item of workRes.crowns) {
+          crowns[item.fdi] = { pa: item.p_a, pb: item.p_b };
+        }
+      }
+      rebuildMarkers();
+      hud.textContent = `${c.stl_file} · ${Object.keys(crowns).length}/12 dientes`;
+    }
+
+    async function saveCurrent(goNext = false) {
+      const c = cases[currentIdx];
+      if (!c) return;
+      const crownList = fdiOrder()
+        .filter((f) => crowns[f])
+        .map((f) => ({
+          fdi: f,
+          p_a: crowns[f].pa,
+          p_b: crowns[f].pb,
+          width_mm: vecDist(crowns[f].pa, crowns[f].pb),
+        }));
+      const payload = {
+        version: 1,
+        id: c.id,
+        stl_file: c.stl_file,
+        arch: currentArch,
+        crowns: crownList,
+      };
+      const res = await fetch(`/api/save/${encodeURIComponent(c.id)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }).then((r) => r.json());
+      if (res.ok) {
+        c.saved = true;
+        setStatus(`✓ Guardado (${crownList.length} dientes).`);
+        progressTxt.textContent = `${currentIdx + 1} / ${cases.length} (${cases.filter((x) => x.saved).length} ✓)`;
+        if (goNext && currentIdx + 1 < cases.length) {
+          await loadCase(currentIdx + 1);
+        }
+      } else {
+        setStatus(`Error: ${res.error}`, true);
+      }
+    }
+
+    function updatePointer(ev) {
+      const rect = renderer.domElement.getBoundingClientRect();
+      pointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+      pointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+    }
+
+    renderer.domElement.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      downPos = { x: ev.clientX, y: ev.clientY };
+      updatePointer(ev);
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(handleMeshes, false);
+      if (hits.length) {
+        draggingHandle = hits[0].object;
+        controls.enabled = false;
+      }
+    });
+
+    renderer.domElement.addEventListener('pointermove', (ev) => {
+      if (!draggingHandle || !meshObj) return;
+      updatePointer(ev);
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObject(meshObj, false);
+      if (hits.length) {
+        const p = hits[0].point;
+        const { fdi, end } = draggingHandle.userData;
+        crowns[fdi][end] = [p.x, p.y, p.z];
+        rebuildMarkers();
+      }
+    });
+
+    window.addEventListener('pointerup', (ev) => {
+      if (draggingHandle) {
+        draggingHandle = null;
+        controls.enabled = true;
+        return;
+      }
+      if (!downPos || ev.button !== 0 || !meshObj) return;
+      const moved = Math.hypot(ev.clientX - downPos.x, ev.clientY - downPos.y);
+      downPos = null;
+      if (moved > 4) return; // was an orbit drag
+
+      updatePointer(ev);
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObject(meshObj, false);
+      if (!hits.length) return;
+      const p = hits[0].point;
+      const pt = [p.x, p.y, p.z];
+
+      if (!pendingPt) {
+        pendingPt = pt;
+        pendingTxt.textContent = 'Clic: Distal';
+      } else {
+        crowns[activeFdi] = { pa: pendingPt, pb: pt };
+        pendingPt = null;
+        const order = fdiOrder();
+        const curPos = order.indexOf(activeFdi);
+        if (curPos >= 0 && curPos + 1 < order.length) activeFdi = order[curPos + 1];
+        pendingTxt.textContent = 'Clic: Mesial';
+      }
+      rebuildMarkers();
+      hud.textContent = `${cases[currentIdx].stl_file} · ${Object.keys(crowns).length}/12 dientes`;
+    });
+
+    document.getElementById('prev-btn').onclick = () => loadCase(currentIdx - 1);
+    document.getElementById('next-btn').onclick = () => loadCase(currentIdx + 1);
+    document.getElementById('save-btn').onclick = () => saveCurrent(false);
+    document.getElementById('save-next-btn').onclick = () => saveCurrent(true);
+    document.getElementById('del-fdi-btn').onclick = () => {
+      delete crowns[activeFdi];
+      pendingPt = null;
+      rebuildMarkers();
+    };
+    document.getElementById('clear-btn').onclick = () => {
+      crowns = {};
+      pendingPt = null;
+      rebuildMarkers();
+    };
+    archSelect.onchange = () => {
+      currentArch = archSelect.value;
+      activeFdi = fdiOrder()[0];
+      pendingPt = null;
+      rebuildMarkers();
+    };
+    caseSelect.onchange = () => loadCase(Number(caseSelect.value));
+
+    window.addEventListener('keydown', (ev) => {
+      if (ev.key === 'ArrowRight') loadCase(currentIdx + 1);
+      if (ev.key === 'ArrowLeft') loadCase(currentIdx - 1);
+      if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 's') {
+        ev.preventDefault();
+        saveCurrent(false);
+      }
+    });
+
+    window.addEventListener('resize', () => {
+      camera.aspect = viewport.clientWidth / viewport.clientHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(viewport.clientWidth, viewport.clientHeight);
+    });
+
+    function animate() {
+      requestAnimationFrame(animate);
+      controls.update();
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    // Boot
+    const data = await fetch('/api/cases').then((r) => r.json());
+    cases = data.cases || [];
+    caseSelect.innerHTML = '';
+    cases.forEach((c, i) => {
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = `${c.saved ? '✓ ' : ''}${c.stl_file}`;
+      caseSelect.appendChild(opt);
+    });
+    if (cases.length) {
+      await loadCase(0);
+    } else {
+      hud.textContent = 'No se encontraron STL en la carpeta indicada.';
+    }
+  </script>
+</body>
+</html>

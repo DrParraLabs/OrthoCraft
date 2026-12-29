@@ -26,8 +26,9 @@ pub use registration::{
     kabsch_rigid_transform, trimmed_icp,
 };
 pub use segmentation::{
-    ArchAnalysisOverlay, LABEL_GINGIVA, LOWER_FDI_14, MeshSegmentation, SampledFaceFeatures,
-    UPPER_FDI_14, compute_tooth_widths_mm, fdi_to_color, heuristic_arch_segmentation,
+    ArchAnalysisOverlay, IntermolarCriterion, LABEL_GINGIVA, LOWER_FDI_14, MeshSegmentation,
+    SampledFaceFeatures, UPPER_FDI_14, compute_tooth_widths_mm, estimate_arch_perimeter_from_crowns,
+    export_crown_md_dataset_json, fdi_to_color, heuristic_arch_segmentation,
     paint_segmentation_brush, propagate_and_smooth_labels, sample_mesh_for_segmentation,
     smooth_triangle_labels,
 };

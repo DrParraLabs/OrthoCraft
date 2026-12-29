@@ -226,7 +226,8 @@ pub fn detect_primary_face_yunet(
 fn estimate_mouth_smile_score(img: &DynamicImage, face: &DetectedFace) -> f32 {
     let (w, h) = img.dimensions();
     let x0 = (face.right_mouth[0].min(face.left_mouth[0]) * w as f32) as u32;
-    let x1 = (face.right_mouth[0].max(face.left_mouth[0]) * w as f32) as u32;
+    let x1 = ((face.right_mouth[0].max(face.left_mouth[0]) * w as f32) as u32)
+        .min(w.saturating_sub(1));
     let ym = (0.5 * (face.right_mouth[1] + face.left_mouth[1]) * h as f32) as u32;
     let pad_y = ((face.bbox[3] * h as f32) * 0.08).max(4.0) as u32;
     let y0 = ym.saturating_sub(pad_y);
@@ -733,6 +734,18 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
             }
         } else {
             // Apply clinical mirror/rotation protocol for intraorals (original file stays intact)
+            // and map `intra_crop` into the post-transform coordinate space used by `apply_photo_edits`.
+            let transformed_crop = cand.intra_crop.map(|[cx, cy, cw, ch]| match slot {
+                PhotoSlot::IntraoralRightLateral | PhotoSlot::IntraoralLeftLateral => {
+                    // Horizontal flip: x' = 1 - x - w
+                    [(1.0 - cx - cw).clamp(0.0, 1.0), cy, cw, ch]
+                }
+                PhotoSlot::IntraoralUpperOcclusal | PhotoSlot::IntraoralLowerOcclusal => {
+                    // 180° rotation followed by horizontal flip = vertical flip: y' = 1 - y - h
+                    [cx, (1.0 - cy - ch).clamp(0.0, 1.0), cw, ch]
+                }
+                _ => [cx, cy, cw, ch],
+            });
             match slot {
                 PhotoSlot::IntraoralRightLateral | PhotoSlot::IntraoralLeftLateral => {
                     edit.flip_horizontal = true;
@@ -743,7 +756,7 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
                 }
                 _ => {}
             }
-            edit.crop_rect = cand.intra_crop;
+            edit.crop_rect = transformed_crop;
         }
         edit
     };

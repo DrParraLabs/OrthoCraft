@@ -5,15 +5,190 @@ use glam::{DMat4, DVec3};
 use orthocraft_core::{
     AlignmentSimulation, ArchKind, IcpConfig, MeshBvh, compute_vertex_distances_mm, demo,
     distance_to_heatmap_rgb, heuristic_arch_segmentation, kabsch_rigid_transform,
-    paint_segmentation_brush, segment_mesh_onnx, trimmed_icp,
+    load_stl_from_bytes, paint_segmentation_brush, segment_mesh_onnx, trimmed_icp,
 };
 use orthocraft_render::renderer::{remove_mesh, update_mesh_vertices, upload_mesh};
-use orthocraft_vault::save_arch_segmentation_cache;
+use orthocraft_vault::{
+    read_patient_media_bytes, resolve_vault_path, save_arch_segmentation_cache,
+};
 
 use super::{AppState, BgSegResult, SegmentationSource, UndoAction3D};
 
 impl AppState {
+    /// Loads the same arch (`Upper` or `Lower`) from two different saved visits of the active
+    /// patient into the 3D viewport for longitudinal ICP superimposition & displacement heatmap.
+    /// While `icp_compare_active` is true, autosave is paused so the active visit is never
+    /// overwritten.
+    pub fn load_icp_visit_pair(&mut self, arch_kind: ArchKind, ref_vid: i64, mov_vid: i64) {
+        if !self.icp_compare_active && self.viewing_prev_models_visit.is_none() {
+            self.flush_pending_autosave();
+            self.pre_preview_ortho_backup = Some(super::Ortho3DBackup {
+                transverse: self.transverse.clone(),
+                upper_discrepancy: self.upper_discrepancy,
+                lower_discrepancy: self.lower_discrepancy,
+                bolton: self.bolton,
+                manual_crowns: self.manual_crowns.clone(),
+            });
+        }
+        if ref_vid == mov_vid {
+            self.set_status_error("Elige dos fechas distintas para comparar.");
+            return;
+        }
+        let Some(ref vault) = self.vault else {
+            self.set_status_error("Abre o selecciona un paciente con visitas guardadas.");
+            return;
+        };
+        let (ref_snap, mov_snap) = match (
+            vault.load_visit_snapshot(ref_vid),
+            vault.load_visit_snapshot(mov_vid),
+        ) {
+            (Ok(r), Ok(m)) => (r, m),
+            (Err(e), _) | (_, Err(e)) => {
+                self.set_status_error(format!("No se pudieron leer las visitas: {e}"));
+                return;
+            }
+        };
+
+        let ref_rel = match arch_kind {
+            ArchKind::Upper => ref_snap.upper_stl_path.as_deref(),
+            ArchKind::Lower => ref_snap.lower_stl_path.as_deref(),
+        };
+        let mov_rel = match arch_kind {
+            ArchKind::Upper => mov_snap.upper_stl_path.as_deref(),
+            ArchKind::Lower => mov_snap.lower_stl_path.as_deref(),
+        };
+        let (Some(ref_rel), Some(mov_rel)) = (ref_rel, mov_rel) else {
+            self.set_status_error(format!(
+                "Ambas fechas deben tener un STL de {} guardado.",
+                arch_kind.label()
+            ));
+            return;
+        };
+
+        let root = Self::vault_root_dir();
+        let ref_path = resolve_vault_path(&root, ref_rel);
+        let mov_path = resolve_vault_path(&root, mov_rel);
+        let crypto = vault.crypto();
+        let pid = self.active_patient_id;
+
+        let ref_bytes = match read_patient_media_bytes(&ref_path, crypto, pid, "stl") {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_status_error(format!("No se pudo leer STL de referencia: {e}"));
+                return;
+            }
+        };
+        let mov_bytes = match read_patient_media_bytes(&mov_path, crypto, pid, "stl") {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_status_error(format!("No se pudo leer STL móvil: {e}"));
+                return;
+            }
+        };
+
+        let ref_meta = self
+            .visits_cache
+            .iter()
+            .find(|v| v.id == ref_vid)
+            .map(|v| format!("{} · {}", v.label, v.date_iso))
+            .unwrap_or_else(|| format!("#{ref_vid}"));
+        let mov_meta = self
+            .visits_cache
+            .iter()
+            .find(|v| v.id == mov_vid)
+            .map(|v| format!("{} · {}", v.label, v.date_iso))
+            .unwrap_or_else(|| format!("#{mov_vid}"));
+
+        let ref_mesh = match load_stl_from_bytes(&format!("Ref ({ref_meta})"), &ref_bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                self.set_status_error(format!("STL de referencia inválido: {e}"));
+                return;
+            }
+        };
+        let mov_mesh = match load_stl_from_bytes(&format!("Móvil ({mov_meta})"), &mov_bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                self.set_status_error(format!("STL móvil inválido: {e}"));
+                return;
+            }
+        };
+
+        self.icp_compare_active = true;
+        self.viewing_prev_models_visit = None;
+        self.icp_compare_arch = arch_kind;
+        self.icp_ref_visit_id = Some(ref_vid);
+        self.icp_mov_visit_id = Some(mov_vid);
+        self.set_arch_mesh(ArchKind::Upper, ref_mesh);
+        self.set_arch_mesh(ArchKind::Lower, mov_mesh);
+        self.icp_moving_arch = ArchKind::Lower;
+        self.icp_pairs_moving.clear();
+        self.icp_pairs_fixed.clear();
+        self.icp_last_result = None;
+        self.heatmap_enabled = false;
+        self.last_vertex_distances = None;
+        self.set_status_ok(format!(
+            "Comparación {} lista: Ref. '{ref_meta}' vs. Móvil '{mov_meta}'.",
+            arch_kind.label()
+        ));
+    }
+
+    /// Leaves longitudinal ICP comparison mode and restores ONLY the active visit's 3D arches
+    /// and backed-up 3D orthodontic metrics, preserving any 2D Ceph/Radiograph/Photo/Ruler edits.
+    pub fn exit_icp_compare_mode(&mut self) {
+        self.icp_compare_active = false;
+        self.icp_pairs_moving.clear();
+        self.icp_pairs_fixed.clear();
+        self.icp_last_result = None;
+        self.heatmap_enabled = false;
+        self.last_vertex_distances = None;
+
+        let root = Self::vault_root_dir();
+        if let Some(vid) = self.loaded_visit_id
+            && let Some(snap) = self
+                .vault
+                .as_ref()
+                .and_then(|v| v.load_visit_snapshot(vid).ok())
+        {
+            if let Some(ref p) = snap.upper_stl_path {
+                let resolved = resolve_vault_path(&root, p);
+                if resolved.exists() {
+                    self.load_arch_from_path(ArchKind::Upper, &resolved);
+                } else {
+                    self.clear_arch(ArchKind::Upper);
+                }
+            } else {
+                self.clear_arch(ArchKind::Upper);
+            }
+            if let Some(ref p) = snap.lower_stl_path {
+                let resolved = resolve_vault_path(&root, p);
+                if resolved.exists() {
+                    self.load_arch_from_path(ArchKind::Lower, &resolved);
+                } else {
+                    self.clear_arch(ArchKind::Lower);
+                }
+            } else {
+                self.clear_arch(ArchKind::Lower);
+            }
+            self.set_status_ok("Saliste de comparación ICP; modelos 3D de la visita restaurados.");
+        } else {
+            self.clear_arch(ArchKind::Upper);
+            self.clear_arch(ArchKind::Lower);
+            self.set_status_ok("Saliste de comparación ICP.");
+        }
+        if let Some(backup) = self.pre_preview_ortho_backup.take() {
+            self.transverse = backup.transverse;
+            self.upper_discrepancy = backup.upper_discrepancy;
+            self.lower_discrepancy = backup.lower_discrepancy;
+            self.bolton = backup.bolton;
+            self.manual_crowns = backup.manual_crowns;
+        }
+    }
+
     pub fn load_icp_demo_pair(&mut self) {
+        self.icp_compare_active = false;
+        self.viewing_prev_models_visit = None;
+        self.pre_preview_ortho_backup = None;
         let reference = demo::generate_demo_arch(ArchKind::Upper);
         let mut moving = reference.clone();
         moving.name = "Demo_Despues_Desfasado.stl".to_string();
@@ -69,6 +244,9 @@ impl AppState {
         self.apply_transform_to_moving_arch(mat);
         self.icp_pairs_moving.clear();
         self.icp_pairs_fixed.clear();
+        if self.heatmap_enabled {
+            self.refresh_heatmap();
+        }
         self.status_message = Some(format!(
             "Alineación inicial Kabsch ({pairs} pares) aplicada."
         ));
@@ -168,7 +346,13 @@ impl AppState {
                     compute_vertex_distances_mm(&moving.mesh, &fixed.mesh, &fixed.bvh)
                 }
             }
-            _ => return,
+            _ => {
+                self.heatmap_enabled = false;
+                self.set_status_error(
+                    "Carga dos modelos (Referencia y Móvil) para mostrar el mapa de calor.",
+                );
+                return;
+            }
         };
 
         let max_mm = self.heatmap_max_mm;
@@ -308,7 +492,11 @@ impl AppState {
                         let Some(arch) = self.arch(msg.kind) else {
                             continue;
                         };
-                        seg.compute_arch_analysis(&arch.mesh, msg.kind)
+                        seg.compute_arch_analysis_with_criterion(
+                            &arch.mesh,
+                            msg.kind,
+                            self.intermolar_criterion,
+                        )
                     };
 
                     let should_color = msg.apply_colors_immediately
@@ -316,41 +504,52 @@ impl AppState {
 
                     let active_pid = self.active_patient_id;
                     let crypto = self.vault.as_ref().and_then(|v| v.crypto()).cloned();
+                    let seg_cache_key = self.arch_seg_cache_key(msg.kind);
+                    let mut applied = false;
                     if let Some(wgpu_state) = self.wgpu_state.clone()
                         && let Some(arch) = self.arch_mut(msg.kind)
+                        && seg.triangle_labels.len() == arch.mesh.triangle_count()
+                        && seg.vertex_labels.len() == arch.mesh.vertex_count()
                     {
                         if should_color {
                             let colors = seg.vertex_colors();
-                            update_mesh_vertices(
+                            if update_mesh_vertices(
                                 &wgpu_state,
                                 arch.gpu_handle,
                                 &arch.mesh,
                                 Some(&colors),
-                            );
-                            arch.using_vertex_colors = true;
+                            ) {
+                                arch.using_vertex_colors = true;
+                            }
                         }
-                        if let Some(pid) = active_pid {
-                            let arch_key = match msg.kind {
-                                ArchKind::Upper => "upper",
-                                ArchKind::Lower => "lower",
-                            };
+                        if let Some(pid) = active_pid
+                            && let Some(ref key) = seg_cache_key
+                        {
                             let _ = save_arch_segmentation_cache(
                                 &Self::vault_root_dir(),
                                 crypto.as_ref(),
                                 pid,
-                                arch_key,
+                                key,
                                 &seg.triangle_labels,
                             );
                         }
                         arch.segmentation = Some(seg);
                         arch.seg_source = Some(SegmentationSource::OnnxAi);
                         arch.analysis_overlay = Some(overlay.clone());
+                        applied = true;
+                    }
+                    if !applied {
+                        continue;
                     }
 
                     // Populate editable 3D crown endpoints & orthodontic metrics automatically
-                    // if the user hasn't manually placed/edited crowns for this arch yet
+                    // if the user hasn't manually placed/edited crowns (or saved Bolton metrics) yet.
                     let has_existing = self.manual_crowns.iter().any(|(a, _, _, _)| *a == msg.kind);
-                    if !has_existing {
+                    let has_saved_bolton = match msg.kind {
+                        ArchKind::Upper => self.bolton.upper_anterior_6_mm.abs() > 1e-6,
+                        ArchKind::Lower => self.bolton.lower_anterior_6_mm.abs() > 1e-6,
+                    };
+                    if !has_existing && (!has_saved_bolton || msg.apply_colors_immediately) {
                         for &(fdi, p_a, p_b, _) in &overlay.crown_chords {
                             self.manual_crowns.push((msg.kind, fdi, p_a, p_b));
                         }
@@ -364,6 +563,7 @@ impl AppState {
                                     overlay.available_space_mm;
                             }
                         }
+                        self.seed_arch_curve_pts_from_overlay(msg.kind);
                         self.recompute_from_manual_crowns();
                     }
 
@@ -406,6 +606,7 @@ impl AppState {
         };
         let active_pid = self.active_patient_id;
         let crypto = self.vault.as_ref().and_then(|v| v.crypto()).cloned();
+        let seg_cache_key = self.arch_seg_cache_key(kind);
         let Some(arch) = self.arch_mut(kind) else {
             return;
         };
@@ -413,16 +614,14 @@ impl AppState {
             return;
         };
         paint_segmentation_brush(&arch.mesh, seg, hit_point, radius, label);
-        if let Some(pid) = active_pid {
-            let arch_key = match kind {
-                ArchKind::Upper => "upper",
-                ArchKind::Lower => "lower",
-            };
+        if let Some(pid) = active_pid
+            && let Some(ref key) = seg_cache_key
+        {
             let _ = save_arch_segmentation_cache(
                 &Self::vault_root_dir(),
                 crypto.as_ref(),
                 pid,
-                arch_key,
+                key,
                 &seg.triangle_labels,
             );
         }
@@ -555,6 +754,7 @@ impl AppState {
             && let Some(ref seg) = arch.segmentation
         {
             sim.apply_at_progress(&mut arch.mesh, &seg.vertex_labels, progress as f64);
+            arch.bvh_dirty = true;
             if natural {
                 update_mesh_vertices(wgpu_state, arch.gpu_handle, &arch.mesh, None);
                 arch.using_vertex_colors = false;

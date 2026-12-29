@@ -187,6 +187,7 @@ pub fn build_printable_base(
     let loops = trace_boundary_loops(&boundary_edges);
 
     // Map each boundary vertex -> its projected vertex on the base plane
+    let scan_vert_count = positions.len();
     let mut proj_map: HashMap<u32, u32> = HashMap::with_capacity(boundary_edges.len());
     for &(a, b) in &boundary_edges {
         for v in [a, b] {
@@ -259,7 +260,7 @@ pub fn build_printable_base(
             if let Some(inner_2d) = compute_inward_offset_polygon(&work_2d, wall) {
                 // Determine safe cavity ceiling height below the occlusal/palatal surface
                 let h_ceil = compute_safe_cavity_ceiling(
-                    &source.positions,
+                    &positions[..scan_vert_count],
                     &inner_2d,
                     u_axis,
                     v_axis,
@@ -886,7 +887,7 @@ fn compute_safe_cavity_ceiling(
     // placing it at `max_mesh_h + wall_mm` guarantees it stays strictly inside the extruded base
     // and never pokes through the palate OR teeth!
     let ceil_h = if max_mesh_h.is_finite() {
-        (max_mesh_h + wall_mm).min(base_h - 1.5)
+        max_mesh_h + wall_mm
     } else {
         base_h - 2.0
     };
@@ -1126,6 +1127,25 @@ fn ear_clip_triangulate(verts: &[u32], pts: &[DVec2]) -> Vec<u32> {
             if is_reflex[removed_idx] {
                 is_reflex[removed_idx] = false;
                 reflex_list.retain(|&r| r != removed_idx);
+            }
+            if rem.len() > 3 {
+                let new_m = rem.len();
+                let prev_pos = (best_i + new_m - 1) % new_m;
+                let next_pos = best_i % new_m;
+                for pos in [prev_pos, next_pos] {
+                    let v_idx = rem[pos];
+                    let pa = pts[rem[(pos + new_m - 1) % new_m]];
+                    let pb = pts[v_idx];
+                    let pc = pts[rem[(pos + 1) % new_m]];
+                    let now_reflex = (pb - pa).perp_dot(pc - pa) <= 1e-10;
+                    if is_reflex[v_idx] && !now_reflex {
+                        is_reflex[v_idx] = false;
+                        reflex_list.retain(|&r| r != v_idx);
+                    } else if !is_reflex[v_idx] && now_reflex {
+                        is_reflex[v_idx] = true;
+                        reflex_list.push(v_idx);
+                    }
+                }
             }
         }
     }

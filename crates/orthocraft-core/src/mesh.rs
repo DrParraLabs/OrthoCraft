@@ -119,7 +119,9 @@ impl TriangleMesh {
         for &[i0, i1, i2] in indices.as_chunks::<3>().0 {
             let (i0, i1, i2) = (i0 as usize, i1 as usize, i2 as usize);
             if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
-                continue;
+                return Err(MeshError::InvalidFormat(
+                    "Triangle vertex index out of bounds".into(),
+                ));
             }
             let v0 = positions[i0];
             let v1 = positions[i1];
@@ -170,5 +172,20 @@ impl TriangleMesh {
             *n = mat.transform_vector3(*n).normalize_or_zero();
         }
         self.aabb = aabb;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_indexed_rejects_out_of_bounds_index() {
+        let res = TriangleMesh::from_indexed(
+            "bad",
+            vec![DVec3::ZERO, DVec3::X, DVec3::Y],
+            vec![0, 1, 99],
+        );
+        assert!(matches!(res, Err(MeshError::InvalidFormat(_))));
     }
 }

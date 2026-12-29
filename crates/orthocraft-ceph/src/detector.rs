@@ -54,6 +54,11 @@ pub fn decode_heatmaps(
     orig_width: usize,
     orig_height: usize,
 ) -> Result<Vec<PredictedLandmark>, DetectorError> {
+    if hm_height == 0 || hm_width == 0 {
+        return Err(DetectorError::InvalidOutput(
+            "Dimensiones de heatmap inválidas (0)".into(),
+        ));
+    }
     let expected = num_landmarks * hm_height * hm_width;
     if heatmaps.len() < expected || landmark_order.len() < num_landmarks {
         return Err(DetectorError::InvalidOutput(

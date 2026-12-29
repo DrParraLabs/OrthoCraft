@@ -80,21 +80,24 @@ pub fn export_pdf_bytes(report: &CephReport, calibration: Option<CephCalibration
 }
 
 fn ascii_sanitize(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'á' | 'Á' => 'a',
-            'é' | 'É' => 'e',
-            'í' | 'Í' => 'i',
-            'ó' | 'Ó' => 'o',
-            'ú' | 'Ú' => 'u',
-            'ñ' | 'Ñ' => 'n',
-            'ö' | 'Ö' => 'o',
-            '°' => ' ',
-            '–' | '—' => '-',
-            c if c.is_ascii() => c,
-            _ => ' ',
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            'á' | 'Á' => out.push('a'),
+            'é' | 'É' => out.push('e'),
+            'í' | 'Í' => out.push('i'),
+            'ó' | 'Ó' => out.push('o'),
+            'ú' | 'Ú' => out.push('u'),
+            'ñ' | 'Ñ' => out.push('n'),
+            'ö' | 'Ö' => out.push('o'),
+            '±' => out.push_str("+/-"),
+            '°' => out.push_str(" deg"),
+            '–' | '—' => out.push('-'),
+            c if c.is_ascii() => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
 }
 
 fn build_simple_pdf(lines: &[String]) -> Vec<u8> {

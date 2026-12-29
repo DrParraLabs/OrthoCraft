@@ -124,9 +124,13 @@ pub fn read_image_bytes_supporting_heic(path: &Path) -> Result<Vec<u8>, String> 
     if is_heic {
         #[cfg(target_os = "macos")]
         {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static HEIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+            let seq = HEIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
             let tmp = std::env::temp_dir().join(format!(
-                "orthocraft_heic_{}_{}.png",
+                "orthocraft_heic_{}_{}_{}.png",
                 std::process::id(),
+                seq,
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_nanos())
@@ -144,10 +148,10 @@ pub fn read_image_bytes_supporting_heic(path: &Path) -> Result<Vec<u8>, String> 
                 let _ = std::fs::remove_file(&tmp);
                 return Err("No se pudo convertir el archivo HEIC/HEIF.".into());
             }
-            let bytes = std::fs::read(&tmp)
-                .map_err(|e| format!("Error leyendo PNG temporal desde HEIC: {e}"))?;
+            let read_res = std::fs::read(&tmp)
+                .map_err(|e| format!("Error leyendo PNG temporal desde HEIC: {e}"));
             let _ = std::fs::remove_file(&tmp);
-            return Ok(bytes);
+            return read_res;
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -161,6 +165,29 @@ pub fn read_image_bytes_supporting_heic(path: &Path) -> Result<Vec<u8>, String> 
 }
 
 impl PhotosUiState {
+    pub fn clear_case(&mut self) {
+        self.photos.clear();
+        self.undo_stack.clear();
+        self.last_slider_undo_at = None;
+        self.folder_path = None;
+        self.folder_thumbs.clear();
+        self.folder_thumbs_rx = None;
+        self.needs_vault_sync = false;
+        self.picker_modal_slot = None;
+        self.fullscreen_slot = None;
+        self.fullscreen_last_nav = None;
+        self.fs_crop_mode = false;
+        self.fs_crop_draft = [0.1, 0.1, 0.8, 0.8];
+        self.fs_crop_drag_mode = None;
+        self.fs_uncropped_preview = None;
+        #[cfg(feature = "photo-ai")]
+        {
+            self.folder_import_rx = None;
+            self.folder_candidates.clear();
+        }
+        self.status = None;
+    }
+
     /// Scans a folder of clinical photos (`.heic/.heif/.jpg/.png`) on a background thread
     /// and generates lightweight thumbnails for the visual mini-visor picker.
     pub fn start_load_folder_gallery(&mut self, ctx: &egui::Context, folder: PathBuf) {
@@ -235,8 +262,9 @@ impl PhotosUiState {
         ctx: &egui::Context,
         paths: Vec<PathBuf>,
     ) {
+        self.folder_thumbs.clear();
+        self.folder_thumbs_rx = None;
         if paths.is_empty() {
-            self.folder_thumbs.clear();
             return;
         }
         let (tx, rx) = mpsc::channel();
@@ -290,41 +318,50 @@ impl PhotosUiState {
         if self.folder_thumbs_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
-        if let Some(ref rx) = self.folder_thumbs_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.folder_thumbs_rx = None;
-            match res {
-                Ok(raws) => {
-                    let has_unencrypted = raws
-                        .iter()
-                        .any(|r| r.path.extension().and_then(|e| e.to_str()) != Some("enc"));
-                    self.folder_thumbs.clear();
-                    for (idx, r) in raws.into_iter().enumerate() {
-                        let color_img = ColorImage::from_rgba_unmultiplied(r.size, &r.rgba);
-                        let tex = ctx.load_texture(
-                            format!("folder_thumb_{idx}_{}", r.filename),
-                            color_img,
-                            TextureOptions::LINEAR,
-                        );
-                        self.folder_thumbs.push(FolderThumb {
-                            path: r.path,
-                            filename: r.filename,
-                            texture: tex,
-                            size: r.size,
-                        });
+        if let Some(ref rx) = self.folder_thumbs_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.folder_thumbs_rx = None;
+                    match res {
+                        Ok(raws) => {
+                            let has_unencrypted = raws.iter().any(|r| {
+                                r.path.extension().and_then(|e| e.to_str()) != Some("enc")
+                            });
+                            self.folder_thumbs.clear();
+                            for (idx, r) in raws.into_iter().enumerate() {
+                                let color_img =
+                                    ColorImage::from_rgba_unmultiplied(r.size, &r.rgba);
+                                let tex = ctx.load_texture(
+                                    format!("folder_thumb_{idx}_{}", r.filename),
+                                    color_img,
+                                    TextureOptions::LINEAR,
+                                );
+                                self.folder_thumbs.push(FolderThumb {
+                                    path: r.path,
+                                    filename: r.filename,
+                                    texture: tex,
+                                    size: r.size,
+                                });
+                            }
+                            if has_unencrypted {
+                                self.needs_vault_sync = true;
+                            }
+                            self.status = Some(format!(
+                                "{} fotos cargadas en el mini-visor. Pulsa '⇄' en cualquier vista para elegir/reemplazar.",
+                                self.folder_thumbs.len()
+                            ));
+                        }
+                        Err(err) => {
+                            self.status = Some(err);
+                        }
                     }
-                    if has_unencrypted {
-                        self.needs_vault_sync = true;
-                    }
-                    self.status = Some(format!(
-                        "{} fotos cargadas en el mini-visor. Pulsa '⇄' en cualquier vista para elegir/reemplazar.",
-                        self.folder_thumbs.len()
-                    ));
                 }
-                Err(err) => {
-                    self.status = Some(err);
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.folder_thumbs_rx = None;
+                    self.status =
+                        Some("La carga de miniaturas en segundo plano se interrumpió.".into());
                 }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         #[cfg(feature = "photo-ai")]
@@ -386,43 +423,58 @@ impl PhotosUiState {
         if self.folder_import_rx.is_some() || self.model_dl_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
-        if let Some(ref rx) = self.model_dl_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.model_dl_rx = None;
-            match res {
-                Ok(()) => {
-                    self.status = Some("Modelos YuNet + CLIP instalados y listos.".into());
+        if let Some(ref rx) = self.model_dl_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.model_dl_rx = None;
+                    match res {
+                        Ok(()) => {
+                            self.status = Some("Modelos YuNet + CLIP instalados y listos.".into());
+                        }
+                        Err(e) => {
+                            self.status =
+                                Some(format!("Error descargando modelos IA de fotos: {e}"));
+                        }
+                    }
                 }
-                Err(e) => {
-                    self.status = Some(format!("Error descargando modelos IA de fotos: {e}"));
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.model_dl_rx = None;
+                    self.status = Some("La descarga de modelos IA de fotos se interrumpió.".into());
                 }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(ref rx) = self.folder_import_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.folder_import_rx = None;
-            match res {
-                Ok(imported) => {
-                    let count = imported.assignments.len();
-                    let total = imported.total_scanned;
-                    self.folder_candidates.clear();
-                    for (slot, cands) in imported.candidates_by_slot {
-                        self.folder_candidates.insert(slot, cands);
+        if let Some(ref rx) = self.folder_import_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.folder_import_rx = None;
+                    match res {
+                        Ok(imported) => {
+                            let count = imported.assignments.len();
+                            let total = imported.total_scanned;
+                            self.folder_candidates.clear();
+                            for (slot, cands) in imported.candidates_by_slot {
+                                self.folder_candidates.insert(slot, cands);
+                            }
+                            for (slot, edit, _score) in imported.assignments {
+                                let p = std::path::PathBuf::from(&edit.path);
+                                self.load_photo_into_slot(ctx, slot, &p, Some(edit));
+                            }
+                            self.needs_vault_sync = true;
+                            self.status = Some(format!(
+                                "IA: {count}/9 vistas seleccionadas y recortadas desde {total} fotos."
+                            ));
+                        }
+                        Err(err) => {
+                            self.status = Some(err);
+                        }
                     }
-                    for (slot, edit, _score) in imported.assignments {
-                        let p = std::path::PathBuf::from(&edit.path);
-                        self.load_photo_into_slot(ctx, slot, &p, Some(edit));
-                    }
-                    self.needs_vault_sync = true;
-                    self.status = Some(format!(
-                        "IA: {count}/9 vistas seleccionadas y recortadas desde {total} fotos."
-                    ));
                 }
-                Err(err) => {
-                    self.status = Some(err);
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.folder_import_rx = None;
+                    self.status = Some("El análisis IA de la carpeta se interrumpió.".into());
                 }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }

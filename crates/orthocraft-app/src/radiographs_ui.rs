@@ -179,6 +179,14 @@ impl Default for RadiographsUiState {
 }
 
 impl RadiographsUiState {
+    pub fn clear_case(&mut self) {
+        self.panoramic.clear();
+        self.frontal_pa.clear();
+        self.pano_detections.clear();
+        self.pano_infer_rx = None;
+        self.status = None;
+    }
+
     pub fn is_pano_ai_ready(&self) -> bool {
         default_pano_detector_model_path().exists()
     }
@@ -231,35 +239,51 @@ impl RadiographsUiState {
         if self.pano_model_dl_rx.is_some() || self.pano_infer_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
-        if let Some(ref rx) = self.pano_model_dl_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.pano_model_dl_rx = None;
-            match res {
-                Ok(()) => {
-                    self.status = Some("Detector panorámico ONNX instalado y listo.".into());
+        if let Some(ref rx) = self.pano_model_dl_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.pano_model_dl_rx = None;
+                    match res {
+                        Ok(()) => {
+                            self.status =
+                                Some("Detector panorámico ONNX instalado y listo.".into());
+                        }
+                        Err(e) => {
+                            self.status =
+                                Some(format!("Error descargando modelo panorámico: {e}"));
+                        }
+                    }
                 }
-                Err(e) => {
-                    self.status = Some(format!("Error descargando modelo panorámico: {e}"));
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pano_model_dl_rx = None;
+                    self.status = Some("La descarga del detector panorámico se interrumpió.".into());
                 }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(ref rx) = self.pano_infer_rx
-            && let Ok(res) = rx.try_recv()
-        {
-            self.pano_infer_rx = None;
-            match res {
-                Ok(dets) => {
-                    let n = dets.len();
-                    self.pano_detections = dets;
-                    self.pano_show_detections = true;
-                    self.status = Some(format!(
-                        "Screening IA panorámico completado: {n} hallazgo(s) sugerido(s)."
-                    ));
+        if let Some(ref rx) = self.pano_infer_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.pano_infer_rx = None;
+                    match res {
+                        Ok(dets) => {
+                            let n = dets.len();
+                            self.pano_detections = dets;
+                            self.pano_show_detections = true;
+                            self.status = Some(format!(
+                                "Screening IA panorámico completado: {n} hallazgo(s) sugerido(s)."
+                            ));
+                        }
+                        Err(e) => {
+                            self.status = Some(format!("Error en análisis panorámico IA: {e}"));
+                        }
+                    }
                 }
-                Err(e) => {
-                    self.status = Some(format!("Error en análisis panorámico IA: {e}"));
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pano_infer_rx = None;
+                    self.status = Some("El análisis panorámico IA se interrumpió.".into());
                 }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -317,6 +341,8 @@ pub fn draw_radiographs_workspace(
             draw_overview_grid_workspace(ui, rx_state, ceph_state);
         }
         RadiographSubView::Panoramic => {
+            let mut dropped_pano = false;
+            let mut drop_err = None;
             draw_single_rx_viewer(
                 ui,
                 &mut rx_state.panoramic,
@@ -324,9 +350,20 @@ pub fn draw_radiographs_workspace(
                 Some(&rx_state.pano_detections),
                 rx_state.pano_show_detections,
                 false,
+                &mut dropped_pano,
+                &mut drop_err,
             );
+            if dropped_pano {
+                rx_state.pano_infer_rx = None;
+                rx_state.pano_detections.clear();
+                rx_state.status = Some("Panorámica cargada.".into());
+            } else if let Some(err) = drop_err {
+                rx_state.status = Some(err);
+            }
         }
         RadiographSubView::FrontalPA => {
+            let mut _dropped_pa = false;
+            let mut drop_err = None;
             draw_single_rx_viewer(
                 ui,
                 &mut rx_state.frontal_pa,
@@ -334,7 +371,12 @@ pub fn draw_radiographs_workspace(
                 None,
                 false,
                 rx_state.pa_show_symmetry_grid,
+                &mut _dropped_pa,
+                &mut drop_err,
             );
+            if let Some(err) = drop_err {
+                rx_state.status = Some(err);
+            }
         }
     }
 }
@@ -428,6 +470,7 @@ fn draw_panoramic_side_panel(ui: &mut Ui, state: &mut RadiographsUiState) {
                         .load_from_path(ui.ctx(), "rx_panoramic", &path)
                     {
                         Ok(()) => {
+                            state.pano_infer_rx = None;
                             state.pano_detections.clear();
                             state.status = Some("Panorámica cargada.".into());
                         }
@@ -436,6 +479,7 @@ fn draw_panoramic_side_panel(ui: &mut Ui, state: &mut RadiographsUiState) {
                 }
                 if loaded && ui.small_button("Quitar").clicked() {
                     state.panoramic.clear();
+                    state.pano_infer_rx = None;
                     state.pano_detections.clear();
                 }
             });
@@ -679,6 +723,7 @@ fn draw_overview_grid_workspace(
                 .load_from_path(ui.ctx(), "rx_panoramic", &path)
             {
                 Ok(()) => {
+                    rx_state.pano_infer_rx = None;
                     rx_state.pano_detections.clear();
                     set_inspector_section_open(ui.ctx(), "rx_sec_pano_img", false);
                     rx_state.sub_view = RadiographSubView::Panoramic;
@@ -830,6 +875,7 @@ fn draw_rx_grid_card(
     resp.clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_single_rx_viewer(
     ui: &mut Ui,
     slot: &mut RadiographImageSlot,
@@ -837,6 +883,8 @@ fn draw_single_rx_viewer(
     detections: Option<&[PanoramicDetection]>,
     show_detections: bool,
     show_symmetry_grid: bool,
+    dropped_loaded: &mut bool,
+    drop_error: &mut Option<String>,
 ) {
     // Handle drag & drop onto viewer
     let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
@@ -848,7 +896,10 @@ fn draw_single_rx_viewer(
                 "png" | "jpg" | "jpeg" | "heic" | "heif" | "bmp" | "webp"
             )
         }) {
-            let _ = slot.load_from_path(ui.ctx(), tex_key, p);
+            match slot.load_from_path(ui.ctx(), tex_key, p) {
+                Ok(()) => *dropped_loaded = true,
+                Err(e) => *drop_error = Some(e),
+            }
         }
     }
 
@@ -1073,6 +1124,15 @@ fn run_panoramic_yolo_onnx(
     let (num_attrs, num_boxes) = if transposed { (d1, d2) } else { (d2, d1) };
     if num_attrs < 5 {
         return Ok(Vec::new());
+    }
+    let Some(needed) = num_attrs.checked_mul(num_boxes) else {
+        return Err("Dimensiones de salida YOLO panorámico inválidas (overflow).".into());
+    };
+    if data.len() < needed {
+        return Err(format!(
+            "Tensor YOLO panorámico truncado: {} < {needed}.",
+            data.len()
+        ));
     }
     let num_classes = num_attrs - 4;
     let class_names = [

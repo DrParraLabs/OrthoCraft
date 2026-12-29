@@ -98,7 +98,9 @@ pub fn evaluate_cephalometry(
         pt(LandmarkId::N),
         pt(LandmarkId::A),
     ) {
-        (Some(r), Some(t), Some(n), Some(a)) => Some(acute_line_angle(r, t, n, a)),
+        (Some(r), Some(t), Some(n), Some(a)) => {
+            signed_incisor_inclination(n, a, r, t, face_dir, false)
+        }
         _ => None,
     };
     let u1_na_mm = to_mm(
@@ -113,7 +115,9 @@ pub fn evaluate_cephalometry(
         pt(LandmarkId::N),
         pt(LandmarkId::B),
     ) {
-        (Some(r), Some(t), Some(n), Some(b)) => Some(acute_line_angle(r, t, n, b)),
+        (Some(r), Some(t), Some(n), Some(b)) => {
+            signed_incisor_inclination(b, n, r, t, face_dir, true)
+        }
         _ => None,
     };
     let l1_nb_mm = to_mm(
@@ -128,7 +132,7 @@ pub fn evaluate_cephalometry(
         pt(LandmarkId::L1Root),
         pt(LandmarkId::L1Tip),
     ) {
-        (Some(ur), Some(ut), Some(lr), Some(lt)) => Some(180.0 - acute_line_angle(ur, ut, lr, lt)),
+        (Some(ur), Some(ut), Some(lr), Some(lt)) => angle_between_vectors(ut, ur, lt, lr),
         _ => None,
     };
     let pg_nb_mm = to_mm(
@@ -160,7 +164,9 @@ pub fn evaluate_cephalometry(
         pt(LandmarkId::A),
         pt(LandmarkId::Pog),
     ) {
-        (Some(r), Some(t), Some(a), Some(pog)) => Some(acute_line_angle(r, t, a, pog)),
+        (Some(r), Some(t), Some(a), Some(pog)) => {
+            signed_incisor_inclination(pog, a, r, t, face_dir, true)
+        }
         _ => None,
     };
     let l1_apo_mm = to_mm(
@@ -179,7 +185,7 @@ pub fn evaluate_cephalometry(
         pt(LandmarkId::U1Root),
         pt(LandmarkId::U1Tip),
     ) {
-        (Some(po), Some(or), Some(r), Some(t)) => Some(180.0 - acute_line_angle(po, or, r, t)),
+        (Some(po), Some(or), Some(r), Some(t)) => angle_between_vectors(or, po, r, t),
         _ => None,
     };
     let facial_axis = match (
@@ -188,15 +194,15 @@ pub fn evaluate_cephalometry(
         pt(LandmarkId::PT),
         pt(LandmarkId::Gn),
     ) {
-        (Some(n), Some(ba), Some(p_t), Some(gn)) => Some(acute_line_angle(n, ba, p_t, gn)),
+        (Some(n), Some(ba), Some(p_t), Some(gn)) => angle_between_vectors(n, ba, p_t, gn),
         _ => None,
     };
     let lfh = match (pt(LandmarkId::ANS), pt(LandmarkId::Xi), pt(LandmarkId::Pm)) {
-        (Some(ans), Some(xi), Some(pm)) => Some(acute_line_angle(ans, xi, xi, pm)),
+        (Some(ans), Some(xi), Some(pm)) => angle_at(ans, xi, pm),
         _ => None,
     };
     let mand_arc = match (pt(LandmarkId::Pm), pt(LandmarkId::Xi), pt(LandmarkId::Co)) {
-        (Some(pm), Some(xi), Some(co)) => Some(acute_line_angle(pm, xi, xi, co)),
+        (Some(pm), Some(xi), Some(co)) => angle_at(pm, xi, co),
         _ => None,
     };
 
@@ -207,7 +213,7 @@ pub fn evaluate_cephalometry(
         pt(LandmarkId::U1Root),
         pt(LandmarkId::U1Tip),
     ) {
-        (Some(pns), Some(ans), Some(r), Some(t)) => Some(180.0 - acute_line_angle(pns, ans, r, t)),
+        (Some(pns), Some(ans), Some(r), Some(t)) => angle_between_vectors(ans, pns, r, t),
         _ => None,
     };
     let pp_gogn = match (
@@ -587,6 +593,47 @@ fn angle_at(a: [f64; 2], v: [f64; 2], c: [f64; 2]) -> Option<f64> {
     Some(cos_theta.acos().to_degrees())
 }
 
+/// Computes the full `[0.0, 180.0]` angle in degrees between directed vectors `a0 -> a1` and `b0 -> b1`.
+fn angle_between_vectors(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -> Option<f64> {
+    let v1 = [a1[0] - a0[0], a1[1] - a0[1]];
+    let v2 = [b1[0] - b0[0], b1[1] - b0[1]];
+    let d = (v1[0] * v1[0] + v1[1] * v1[1]).sqrt() * (v2[0] * v2[0] + v2[1] * v2[1]).sqrt();
+    if d <= 1e-9 {
+        return None;
+    }
+    let cos_theta = ((v1[0] * v2[0] + v1[1] * v2[1]) / d).clamp(-1.0, 1.0);
+    Some(cos_theta.acos().to_degrees())
+}
+
+/// Computes the signed inclination angle `(-180.0, 180.0]` of an incisor axis (`root -> tip`)
+/// relative to a reference vector (`ref_from -> ref_to`) pointing in the same vertical direction
+/// (downward `N -> A` for upper incisors; upward `B -> N` or `Pog -> A` for lower incisors).
+/// Positive values indicate labial proclination; negative values indicate lingual retroclination.
+fn signed_incisor_inclination(
+    ref_from: [f64; 2],
+    ref_to: [f64; 2],
+    root: [f64; 2],
+    tip: [f64; 2],
+    face_dir: f64,
+    is_lower: bool,
+) -> Option<f64> {
+    let v_ref = [ref_to[0] - ref_from[0], ref_to[1] - ref_from[1]];
+    let v_inc = [tip[0] - root[0], tip[1] - root[1]];
+    let d = (v_ref[0] * v_ref[0] + v_ref[1] * v_ref[1]).sqrt()
+        * (v_inc[0] * v_inc[0] + v_inc[1] * v_inc[1]).sqrt();
+    if d <= 1e-9 {
+        return None;
+    }
+    let dot = v_ref[0] * v_inc[0] + v_ref[1] * v_inc[1];
+    let cross = v_ref[0] * v_inc[1] - v_ref[1] * v_inc[0];
+    let signed_cross = if is_lower {
+        face_dir * cross
+    } else {
+        -face_dir * cross
+    };
+    Some(signed_cross.atan2(dot).to_degrees())
+}
+
 fn line_angle_deg(a: [f64; 2], b: [f64; 2]) -> f64 {
     (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees()
 }
@@ -605,6 +652,15 @@ fn face_direction(points: &HashMap<LandmarkId, [f64; 2]>) -> f64 {
     }
     if let (Some(u1), Some(go)) = (points.get(&LandmarkId::U1Tip), points.get(&LandmarkId::Go)) {
         return if u1[0] < go[0] { -1.0 } else { 1.0 };
+    }
+    if let (Some(n), Some(s)) = (points.get(&LandmarkId::N), points.get(&LandmarkId::S)) {
+        return if n[0] < s[0] { -1.0 } else { 1.0 };
+    }
+    if let (Some(ans), Some(pns)) = (points.get(&LandmarkId::ANS), points.get(&LandmarkId::PNS)) {
+        return if ans[0] < pns[0] { -1.0 } else { 1.0 };
+    }
+    if let (Some(or), Some(po)) = (points.get(&LandmarkId::Or), points.get(&LandmarkId::Po)) {
+        return if or[0] < po[0] { -1.0 } else { 1.0 };
     }
     1.0
 }

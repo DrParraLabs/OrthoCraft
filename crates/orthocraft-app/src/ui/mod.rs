@@ -315,7 +315,9 @@ impl OrthoCraftApp {
     fn draw_side_panel(&mut self, ui: &mut Ui) {
         // Auto-collapse "Modelos STL" once both arches are loaded (still reopenable on click)
         let both_loaded = self.state.upper.is_some() && self.state.lower.is_some();
-        if both_loaded && !self.state.models_stl_auto_collapsed {
+        let hold_open =
+            self.state.viewing_prev_models_visit.is_some() || self.state.icp_compare_active;
+        if both_loaded && !hold_open && !self.state.models_stl_auto_collapsed {
             set_inspector_section_open(ui.ctx(), "m3d_sec_models", false);
             self.state.models_stl_auto_collapsed = true;
         } else if !both_loaded {
@@ -338,6 +340,37 @@ impl OrthoCraftApp {
                 Some((stl_badge, stl_col)),
                 !both_loaded,
                 |ui| {
+                    if let Some(vid) = self.state.loaded_visit_id
+                        && let Some(v) = self.state.visits_cache.iter().find(|v| v.id == vid)
+                    {
+                        ui.label(
+                            RichText::new(format!("Registro activo: {} · {}", v.label, v.date_iso))
+                                .size(11.0)
+                                .color(ACCENT_TEAL),
+                        );
+                    }
+                    if let Some(prev_vid) = self.state.viewing_prev_models_visit {
+                        let prev_lbl = self
+                            .state
+                            .visits_cache
+                            .iter()
+                            .find(|v| v.id == prev_vid)
+                            .map(|v| format!("{} · {}", v.label, v.date_iso))
+                            .unwrap_or_else(|| format!("#{prev_vid}"));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Viendo STL de {prev_lbl} (solo lectura)"))
+                                    .size(10.5)
+                                    .color(ACCENT_AMBER),
+                            );
+                            if ui.small_button("Volver al actual").clicked() {
+                                self.state.exit_prev_models_preview();
+                            }
+                        });
+                        ui.add_space(4.0);
+                    } else if self.state.loaded_visit_id.is_some() {
+                        ui.add_space(4.0);
+                    }
                     self.draw_arch_card(ui, ArchKind::Upper);
                     ui.add_space(6.0);
                     self.draw_arch_card(ui, ArchKind::Lower);
@@ -349,6 +382,28 @@ impl OrthoCraftApp {
                             .clicked()
                         {
                             self.state.load_demo_arches();
+                        }
+                        if self.state.active_patient_id.is_some()
+                            && !self.state.visits_cache.is_empty()
+                        {
+                            let mut load_models_vid: Option<i64> = None;
+                            ui.menu_button("Ver fechas previas…", |ui| {
+                                for v in &self.state.visits_cache {
+                                    let is_active = self.state.loaded_visit_id == Some(v.id);
+                                    let lbl = if is_active {
+                                        format!("{} · {} (actual)", v.label, v.date_iso)
+                                    } else {
+                                        format!("{} · {}", v.label, v.date_iso)
+                                    };
+                                    if ui.button(lbl).clicked() {
+                                        load_models_vid = Some(v.id);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            if let Some(vid) = load_models_vid {
+                                self.state.load_visit_models_only(vid);
+                            }
                         }
                     });
                 },
@@ -368,6 +423,7 @@ impl OrthoCraftApp {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.small_button("Limpiar todas").clicked() {
                                     let prev = std::mem::take(&mut self.state.measurements);
+                                    self.state.clear_all_measurement_links();
                                     self.state
                                         .push_undo_3d(UndoAction3D::MeasurementsCleared(prev));
                                     self.state.pending_point = None;
