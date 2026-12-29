@@ -1,0 +1,9 @@
+[package]
+name = "orthocraft-dicom"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+dicom-object = "0.9"
+thiserror.workspace = true

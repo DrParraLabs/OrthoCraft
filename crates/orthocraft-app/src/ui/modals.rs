@@ -998,6 +998,14 @@ impl OrthoCraftApp {
                             self.state.workspace_mode = WorkspaceMode::Models3D;
                             self.state.show_welcome = false;
                         }
+                        if ui
+                            .add_sized([230.0, 28.0], egui::Button::new("4. CBCT / DICOM (.dcm)"))
+                            .clicked()
+                        {
+                            self.state.enter_quick_analysis();
+                            self.state.workspace_mode = WorkspaceMode::DicomCbct;
+                            self.state.show_welcome = false;
+                        }
                     });
                 });
 

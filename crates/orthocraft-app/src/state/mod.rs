@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use crate::ceph_ui::CephUiState;
+use crate::dicom_ui::DicomUiState;
 use crate::photos_ui::PhotosUiState;
 use crate::radiographs_ui::RadiographsUiState;
 use egui_wgpu::RenderState;
@@ -84,6 +85,7 @@ pub enum WorkspaceMode {
     Models3D,
     Cephalometry2D,
     ClinicalPhotos,
+    DicomCbct,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,6 +139,7 @@ pub struct AppState {
     pub camera: OrbitCamera,
     pub tool_mode: ToolMode,
     pub ceph_ui: CephUiState,
+    pub dicom_ui: DicomUiState,
     pub radiographs_ui: RadiographsUiState,
     pub photos_ui: PhotosUiState,
     pub undo_3d_stack: Vec<UndoAction3D>,
@@ -300,6 +303,7 @@ impl AppState {
             camera: OrbitCamera::default(),
             tool_mode: ToolMode::Navigate,
             ceph_ui,
+            dicom_ui: DicomUiState::default(),
             radiographs_ui: RadiographsUiState::default(),
             photos_ui: PhotosUiState::default(),
             undo_3d_stack: Vec::new(),

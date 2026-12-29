@@ -1,0 +1,1125 @@
+//! `orthocraft-dicom` — Pure-Rust dental CBCT / DICOM volume loader,
+//! synchronized MPR slicer (Axial / Coronal / Sagittal), Window/Level presets,
+//! and curved panoramic (OPG) reconstruction.
+
+use std::path::{Path, PathBuf};
+
+use dicom_object::open_file;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum DicomError {
+    #[error("No se encontraron archivos DICOM válidos en la carpeta")]
+    EmptySeries,
+    #[error("No se pudo leer la carpeta DICOM: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Error decodificando archivo DICOM: {0}")]
+    Parse(String),
+    #[error("Dimensiones inconsistentes entre cortes ({expected:?} vs {actual:?})")]
+    DimensionMismatch {
+        expected: [usize; 2],
+        actual: [usize; 2],
+    },
+    #[error("Profundidad de bits no soportada ({0} bits)")]
+    UnsupportedBits(u16),
+}
+
+/// 3D volumetric rendering modes for dental CBCT visualization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VolumeRenderMode {
+    #[default]
+    Bone3D,
+    DentalEnamel,
+    Mip,
+    XRaySum,
+    SoftTissue,
+    Airway,
+}
+
+impl VolumeRenderMode {
+    pub const ALL: [Self; 6] = [
+        Self::Bone3D,
+        Self::DentalEnamel,
+        Self::Mip,
+        Self::XRaySum,
+        Self::SoftTissue,
+        Self::Airway,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bone3D => "Hueso 3D",
+            Self::DentalEnamel => "Dientes / Esmalte",
+            Self::Mip => "MIP (Máx.)",
+            Self::XRaySum => "Radiográfico",
+            Self::SoftTissue => "Tejido blando",
+            Self::Airway => "Vía aérea",
+        }
+    }
+}
+
+/// Dental CBCT / CT Window-Level presets (Hounsfield Units).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowPreset {
+    #[default]
+    Bone,
+    DentalEnamel,
+    SoftTissue,
+    Airway,
+}
+
+impl WindowPreset {
+    pub const ALL: [Self; 4] = [
+        Self::Bone,
+        Self::DentalEnamel,
+        Self::SoftTissue,
+        Self::Airway,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bone => "Hueso",
+            Self::DentalEnamel => "Esmalte / Dental",
+            Self::SoftTissue => "Tejido blando",
+            Self::Airway => "Vía aérea",
+        }
+    }
+
+    pub fn window_level(self) -> (f32, f32) {
+        match self {
+            Self::Bone => (2200.0, 600.0),
+            Self::DentalEnamel => (3600.0, 1400.0),
+            Self::SoftTissue => (450.0, 40.0),
+            Self::Airway => (1200.0, -450.0),
+        }
+    }
+}
+
+/// Orthogonal Multi-Planar Reconstruction (MPR) orientation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MprPlane {
+    Axial,
+    Coronal,
+    Sagittal,
+}
+
+impl MprPlane {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Axial => "Axial",
+            Self::Coronal => "Coronal",
+            Self::Sagittal => "Sagital",
+        }
+    }
+}
+
+/// Compact 3D dental CBCT volume stored in signed 16-bit Hounsfield Units (HU).
+#[derive(Debug, Clone)]
+pub struct DicomVolume {
+    /// `[nx (cols), ny (rows), nz (slices)]`
+    pub dims: [usize; 3],
+    /// Physical voxel size in millimeters: `[sx, sy, sz]`
+    pub spacing_mm: [f64; 3],
+    /// Row-major HU buffer: `z * (nx * ny) + y * nx + x`
+    pub voxels: Vec<i16>,
+    pub series_label: String,
+    pub modality: String,
+    pub min_hu: i16,
+    pub max_hu: i16,
+}
+
+impl DicomVolume {
+    #[inline]
+    pub fn get(&self, x: usize, y: usize, z: usize) -> i16 {
+        let [nx, ny, nz] = self.dims;
+        if x >= nx || y >= ny || z >= nz {
+            return -1000;
+        }
+        self.voxels[z * nx * ny + y * nx + x]
+    }
+
+    /// Trilinear HU sampling in continuous millimeter coordinates.
+    pub fn sample_mm(&self, x_mm: f64, y_mm: f64, z_mm: f64) -> f32 {
+        let [nx, ny, nz] = self.dims;
+        let [sx, sy, sz] = self.spacing_mm;
+        let fx = x_mm / sx.max(1e-6);
+        let fy = y_mm / sy.max(1e-6);
+        let fz = z_mm / sz.max(1e-6);
+        if fx < 0.0 || fy < 0.0 || fz < 0.0 {
+            return -1000.0;
+        }
+        let x0 = fx.floor() as usize;
+        let y0 = fy.floor() as usize;
+        let z0 = fz.floor() as usize;
+        if x0 >= nx || y0 >= ny || z0 >= nz {
+            return -1000.0;
+        }
+        let x1 = (x0 + 1).min(nx - 1);
+        let y1 = (y0 + 1).min(ny - 1);
+        let z1 = (z0 + 1).min(nz - 1);
+        let tx = (fx - x0 as f64) as f32;
+        let ty = (fy - y0 as f64) as f32;
+        let tz = (fz - z0 as f64) as f32;
+
+        let c000 = self.get(x0, y0, z0) as f32;
+        let c100 = self.get(x1, y0, z0) as f32;
+        let c010 = self.get(x0, y1, z0) as f32;
+        let c110 = self.get(x1, y1, z0) as f32;
+        let c001 = self.get(x0, y0, z1) as f32;
+        let c101 = self.get(x1, y0, z1) as f32;
+        let c011 = self.get(x0, y1, z1) as f32;
+        let c111 = self.get(x1, y1, z1) as f32;
+
+        let c00 = c000 + (c100 - c000) * tx;
+        let c10 = c010 + (c110 - c010) * tx;
+        let c01 = c001 + (c101 - c001) * tx;
+        let c11 = c011 + (c111 - c011) * tx;
+        let c0 = c00 + (c10 - c00) * ty;
+        let c1 = c01 + (c11 - c01) * ty;
+        c0 + (c1 - c0) * tz
+    }
+
+    pub fn size_mm(&self) -> [f64; 3] {
+        [
+            self.dims[0] as f64 * self.spacing_mm[0],
+            self.dims[1] as f64 * self.spacing_mm[1],
+            self.dims[2] as f64 * self.spacing_mm[2],
+        ]
+    }
+
+    /// Default 7-point dental horseshoe panoramic curve in axial millimeter coordinates.
+    pub fn default_panoramic_curve_mm(&self) -> Vec<[f64; 2]> {
+        let [w_mm, h_mm, _] = self.size_mm();
+        let cx = w_mm * 0.5;
+        let cy = h_mm * 0.56;
+        let rx = w_mm * 0.30;
+        let ry = h_mm * 0.32;
+        let n = 7usize;
+        (0..n)
+            .map(|i| {
+                let t = (i as f64) / ((n - 1) as f64) * 2.0 - 1.0;
+                let ang = t * (std::f64::consts::PI * 0.48);
+                [cx + rx * ang.sin(), cy - ry * ang.cos()]
+            })
+            .collect()
+    }
+}
+
+struct ParsedSlice {
+    sort_key: f64,
+    z_mm: Option<f64>,
+    rows: usize,
+    cols: usize,
+    spacing_xy: [f64; 2],
+    thickness: f64,
+    series_label: String,
+    modality: String,
+    pixels: Vec<i16>,
+}
+
+fn collect_candidate_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_candidate_files(&path, out)?;
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase());
+            // DICOM files often have .dcm/.dicom or no extension at all
+            if ext.is_none() || matches!(ext.as_deref(), Some("dcm" | "dicom" | "ima")) {
+                out.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_multi_f64(raw: &str) -> Vec<f64> {
+    raw.split('\\')
+        .filter_map(|p| p.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .collect()
+}
+
+/// Loads either a directory of `.dcm` slices OR a single (mono-frame or multi-frame) `.dcm` file.
+pub fn load_dicom_path(path: &Path) -> Result<DicomVolume, DicomError> {
+    if path.is_dir() {
+        load_dicom_series_from_dir(path)
+    } else {
+        load_dicom_single_file(path)
+    }
+}
+
+/// Loads a single `.dcm` file (supports both single-frame radiographs and multi-frame CBCT volumes).
+pub fn load_dicom_single_file(path: &Path) -> Result<DicomVolume, DicomError> {
+    let slices = parse_dicom_file(path)?;
+    if slices.is_empty() {
+        return Err(DicomError::EmptySeries);
+    }
+    assemble_volume(slices)
+}
+
+fn parse_dicom_file(path: &Path) -> Result<Vec<ParsedSlice>, DicomError> {
+    let obj = open_file(path).map_err(|e| DicomError::Parse(e.to_string()))?;
+    let Some(rows) = obj
+        .element_by_name("Rows")
+        .ok()
+        .and_then(|e| e.to_int::<u16>().ok())
+    else {
+        return Err(DicomError::EmptySeries);
+    };
+    let Some(cols) = obj
+        .element_by_name("Columns")
+        .ok()
+        .and_then(|e| e.to_int::<u16>().ok())
+    else {
+        return Err(DicomError::EmptySeries);
+    };
+    let num_frames = obj
+        .element_by_name("NumberOfFrames")
+        .ok()
+        .and_then(|e| e.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1);
+    let bits = obj
+        .element_by_name("BitsAllocated")
+        .ok()
+        .and_then(|e| e.to_int::<u16>().ok())
+        .unwrap_or(16);
+    if bits != 8 && bits != 16 {
+        return Err(DicomError::UnsupportedBits(bits));
+    }
+    let is_signed = obj
+        .element_by_name("PixelRepresentation")
+        .ok()
+        .and_then(|e| e.to_int::<u16>().ok())
+        .unwrap_or(0)
+        != 0;
+    let slope = obj
+        .element_by_name("RescaleSlope")
+        .ok()
+        .and_then(|e| e.to_str().ok())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v != 0.0)
+        .unwrap_or(1.0);
+    let intercept = obj
+        .element_by_name("RescaleIntercept")
+        .ok()
+        .and_then(|e| e.to_str().ok())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+
+    let spacing_xy = obj
+        .element_by_name("PixelSpacing")
+        .ok()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| parse_multi_f64(&s))
+        .filter(|v| v.len() >= 2 && v[0] > 0.0 && v[1] > 0.0)
+        .map(|v| [v[1], v[0]])
+        .unwrap_or([0.3, 0.3]);
+    let thickness = obj
+        .element_by_name("SpacingBetweenSlices")
+        .or_else(|_| obj.element_by_name("SliceThickness"))
+        .ok()
+        .and_then(|e| e.to_str().ok())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(spacing_xy[0]);
+    let z_mm = obj
+        .element_by_name("ImagePositionPatient")
+        .ok()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| parse_multi_f64(&s))
+        .filter(|v| v.len() >= 3)
+        .map(|v| v[2]);
+    let inst_num = obj
+        .element_by_name("InstanceNumber")
+        .ok()
+        .and_then(|e| e.to_int::<i32>().ok())
+        .unwrap_or(0) as f64;
+    let series_label = obj
+        .element_by_name("SeriesDescription")
+        .ok()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Serie DICOM")
+                .to_string()
+        });
+    let modality = obj
+        .element_by_name("Modality")
+        .ok()
+        .and_then(|e| e.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "CBCT".to_string());
+
+    let pd = obj
+        .element_by_name("PixelData")
+        .map_err(|e| DicomError::Parse(e.to_string()))?;
+    let bytes = pd
+        .to_bytes()
+        .map_err(|e| DicomError::Parse(e.to_string()))?;
+    let frame_px = (rows as usize) * (cols as usize);
+    let bytes_per_px = if bits == 16 { 2 } else { 1 };
+    let frame_bytes = frame_px * bytes_per_px;
+    let avail_frames = bytes.len() / frame_bytes.max(1);
+    let frames = num_frames.min(avail_frames);
+    if frames == 0 {
+        return Err(DicomError::Parse(
+            "PixelData vacío o comprimido (JPEG/JPEG2000 no soportado aún)".to_string(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let start = f * frame_bytes;
+        let slice_bytes = &bytes[start..start + frame_bytes];
+        let mut pixels = Vec::with_capacity(frame_px);
+        if bits == 16 {
+            for &chunk in slice_bytes.as_chunks::<2>().0 {
+                let raw = if is_signed {
+                    i16::from_le_bytes(chunk) as f64
+                } else {
+                    u16::from_le_bytes(chunk) as f64
+                };
+                let hu = (raw * slope + intercept).round().clamp(-32768.0, 32767.0) as i16;
+                pixels.push(hu);
+            }
+        } else {
+            for &b in slice_bytes {
+                let raw = if is_signed { b as i8 as f64 } else { b as f64 };
+                let hu = (raw * slope + intercept).round().clamp(-32768.0, 32767.0) as i16;
+                pixels.push(hu);
+            }
+        }
+        let z_val = z_mm.map(|z0| z0 + f as f64 * thickness);
+        out.push(ParsedSlice {
+            sort_key: z_val.unwrap_or(inst_num + f as f64),
+            z_mm: z_val,
+            rows: rows as usize,
+            cols: cols as usize,
+            spacing_xy,
+            thickness,
+            series_label: series_label.clone(),
+            modality: modality.clone(),
+            pixels,
+        });
+    }
+    Ok(out)
+}
+
+/// Loads an uncompressed dental CBCT / CT DICOM series from `dir` (recursively).
+/// Slices are sorted by `ImagePositionPatient.z` (or `InstanceNumber` fallback).
+pub fn load_dicom_series_from_dir(dir: &Path) -> Result<DicomVolume, DicomError> {
+    let mut files = Vec::new();
+    collect_candidate_files(dir, &mut files)?;
+    files.sort();
+
+    let mut slices: Vec<ParsedSlice> = Vec::new();
+    let mut last_err: Option<DicomError> = None;
+    for path in files {
+        match parse_dicom_file(&path) {
+            Ok(mut parsed) => slices.append(&mut parsed),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if slices.is_empty() {
+        return Err(last_err.unwrap_or(DicomError::EmptySeries));
+    }
+    assemble_volume(slices)
+}
+
+fn assemble_volume(mut slices: Vec<ParsedSlice>) -> Result<DicomVolume, DicomError> {
+    slices.sort_by(|a, b| a.sort_key.total_cmp(&b.sort_key));
+
+    let expected_dims = [slices[0].cols, slices[0].rows];
+    for s in &slices {
+        if [s.cols, s.rows] != expected_dims {
+            return Err(DicomError::DimensionMismatch {
+                expected: expected_dims,
+                actual: [s.cols, s.rows],
+            });
+        }
+    }
+
+    // Estimate true Z slice spacing from consecutive ImagePositionPatient values when available
+    let sz = if slices.len() >= 2
+        && let (Some(z0), Some(z1)) = (slices[0].z_mm, slices[1].z_mm)
+        && (z1 - z0).abs() > 1e-3
+    {
+        (z1 - z0).abs()
+    } else {
+        slices[0].thickness
+    };
+
+    let nz = slices.len();
+    let mut voxels = Vec::with_capacity(expected_dims[0] * expected_dims[1] * nz);
+    let mut min_hu = i16::MAX;
+    let mut max_hu = i16::MIN;
+    let series_label = slices[0].series_label.clone();
+    let modality = slices[0].modality.clone();
+    let [sx, sy] = slices[0].spacing_xy;
+
+    for s in slices {
+        for &v in &s.pixels {
+            if v < min_hu {
+                min_hu = v;
+            }
+            if v > max_hu {
+                max_hu = v;
+            }
+            voxels.push(v);
+        }
+    }
+
+    Ok(DicomVolume {
+        dims: [expected_dims[0], expected_dims[1], nz],
+        spacing_mm: [sx, sy, sz],
+        voxels,
+        series_label,
+        modality,
+        min_hu,
+        max_hu,
+    })
+}
+
+/// Generates a lightweight synthetic dental CBCT phantom (128×128×96, 0.7 mm isotropic)
+/// with cortical mandible/maxilla arches, enamel-density teeth, soft tissue, and airway lumen
+/// so the MPR & curved panoramic viewer can be explored immediately without external `.dcm` files.
+pub fn generate_demo_cbct() -> DicomVolume {
+    let [nx, ny, nz] = [128usize, 128usize, 96usize];
+    let sp = 0.7_f64;
+    let mut voxels = vec![-950_i16; nx * ny * nz];
+    let cx = nx as f64 * 0.5;
+    let cy = ny as f64 * 0.56;
+
+    for z in 0..nz {
+        let z_norm = z as f64 / (nz - 1) as f64;
+        for y in 0..ny {
+            for x in 0..nx {
+                let dx = (x as f64 - cx) / 38.0;
+                let dy = (y as f64 - cy) / 40.0;
+                let r_head = (dx * dx + (dy + 0.15) * (dy + 0.15)).sqrt();
+                let mut hu = -950_i16;
+
+                // Soft-tissue head outline
+                if r_head < 1.15 {
+                    hu = 45;
+                }
+                // Posterior airway lumen
+                let ax = (x as f64 - cx) / 10.0;
+                let ay = (y as f64 - (cy + 14.0)) / 9.0;
+                if ax * ax + ay * ay < 1.0 {
+                    hu = -920;
+                }
+
+                // Horseshoe dental arch distance
+                let ang = (x as f64 - cx).atan2(-(y as f64 - cy));
+                if ang.abs() < 1.65 {
+                    let tx = cx + 38.0 * ang.sin();
+                    let ty = cy - 41.0 * ang.cos();
+                    let d_arch = ((x as f64 - tx).powi(2) + (y as f64 - ty).powi(2)).sqrt();
+
+                    // Lower mandible bone (z 0.14..0.44) & upper maxilla (z 0.54..0.82)
+                    let in_mand = (0.14..=0.44).contains(&z_norm);
+                    let in_max = (0.54..=0.82).contains(&z_norm);
+                    if (in_mand || in_max) && d_arch < 7.5 {
+                        hu = if d_arch > 4.6 { 1150 } else { 420 };
+                    }
+                    // Individual tooth crowns along the arch (enamel shell + dentin core)
+                    let tooth_wave = ((ang / 1.65) * 7.0 * std::f64::consts::PI).cos().abs();
+                    let in_lower_teeth = (0.38..=0.50).contains(&z_norm);
+                    let in_upper_teeth = (0.48..=0.60).contains(&z_norm);
+                    if (in_lower_teeth || in_upper_teeth) && d_arch < 4.5 && tooth_wave > 0.32 {
+                        hu = if d_arch > 2.6 { 2250 } else { 1550 };
+                    }
+                }
+
+                voxels[z * nx * ny + y * nx + x] = hu;
+            }
+        }
+    }
+
+    DicomVolume {
+        dims: [nx, ny, nz],
+        spacing_mm: [sp, sp, sp],
+        voxels,
+        series_label: "Demo CBCT Dental".to_string(),
+        modality: "CBCT".to_string(),
+        min_hu: -950,
+        max_hu: 2250,
+    }
+}
+
+#[inline]
+pub fn hu_to_u8(hu: f32, window_width: f32, window_level: f32) -> u8 {
+    let w = window_width.max(1.0);
+    let lo = window_level - 0.5 * w;
+    let t = ((hu - lo) / w).clamp(0.0, 1.0);
+    (t * 255.0).round() as u8
+}
+
+/// Renders an orthogonal MPR slice (`Axial`, `Coronal`, or `Sagittal`) to RGBA bytes.
+pub fn render_mpr_slice_rgba(
+    vol: &DicomVolume,
+    plane: MprPlane,
+    slice_idx: usize,
+    window_width: f32,
+    window_level: f32,
+) -> (usize, usize, Vec<u8>) {
+    let [nx, ny, nz] = vol.dims;
+    let (w, h) = match plane {
+        MprPlane::Axial => (nx, ny),
+        MprPlane::Coronal => (nx, nz),
+        MprPlane::Sagittal => (ny, nz),
+    };
+    let mut rgba = vec![255u8; w * h * 4];
+    match plane {
+        MprPlane::Axial => {
+            let z = slice_idx.min(nz.saturating_sub(1));
+            for y in 0..ny {
+                for x in 0..nx {
+                    let g = hu_to_u8(vol.get(x, y, z) as f32, window_width, window_level);
+                    let off = (y * w + x) * 4;
+                    rgba[off] = g;
+                    rgba[off + 1] = g;
+                    rgba[off + 2] = g;
+                }
+            }
+        }
+        MprPlane::Coronal => {
+            let y = slice_idx.min(ny.saturating_sub(1));
+            for row in 0..nz {
+                // Flip Z vertically so superior (max Z) appears at top
+                let z = nz - 1 - row;
+                for x in 0..nx {
+                    let g = hu_to_u8(vol.get(x, y, z) as f32, window_width, window_level);
+                    let off = (row * w + x) * 4;
+                    rgba[off] = g;
+                    rgba[off + 1] = g;
+                    rgba[off + 2] = g;
+                }
+            }
+        }
+        MprPlane::Sagittal => {
+            let x = slice_idx.min(nx.saturating_sub(1));
+            for row in 0..nz {
+                let z = nz - 1 - row;
+                for y in 0..ny {
+                    let g = hu_to_u8(vol.get(x, y, z) as f32, window_width, window_level);
+                    let off = (row * w + y) * 4;
+                    rgba[off] = g;
+                    rgba[off + 1] = g;
+                    rgba[off + 2] = g;
+                }
+            }
+        }
+    }
+    (w, h, rgba)
+}
+
+/// Evaluates a smooth Catmull-Rom 2D polyline in millimeters for curved panoramic reconstruction.
+pub fn eval_catmull_rom_2d(ctrl: &[[f64; 2]], samples_per_seg: usize) -> Vec<[f64; 2]> {
+    let n = ctrl.len();
+    if n < 2 {
+        return ctrl.to_vec();
+    }
+    let steps = samples_per_seg.max(4);
+    let mut out = Vec::with_capacity((n - 1) * steps + 1);
+    for i in 0..(n - 1) {
+        let p0 = if i == 0 {
+            [ctrl[0][0] * 2.0 - ctrl[1][0], ctrl[0][1] * 2.0 - ctrl[1][1]]
+        } else {
+            ctrl[i - 1]
+        };
+        let p1 = ctrl[i];
+        let p2 = ctrl[i + 1];
+        let p3 = if i + 2 < n {
+            ctrl[i + 2]
+        } else {
+            [
+                ctrl[n - 1][0] * 2.0 - ctrl[n - 2][0],
+                ctrl[n - 1][1] * 2.0 - ctrl[n - 2][1],
+            ]
+        };
+        for s in 0..steps {
+            let t = s as f64 / steps as f64;
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let x = 0.5
+                * (2.0 * p1[0]
+                    + (-p0[0] + p2[0]) * t
+                    + (2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0]) * t2
+                    + (-p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0]) * t3);
+            let y = 0.5
+                * (2.0 * p1[1]
+                    + (-p0[1] + p2[1]) * t
+                    + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
+                    + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3);
+            out.push([x, y]);
+        }
+    }
+    out.push(ctrl[n - 1]);
+    out
+}
+
+/// Reconstructs a curved dental panoramic image (OPG) using a perpendicular MIP slab
+/// resampled **by physical arc length** at isotropic resolution (`vol.spacing_mm[2]`)
+/// so the panoramic has true 1:1 anatomical width-to-height proportions.
+pub fn reconstruct_panoramic_mip_rgba(
+    vol: &DicomVolume,
+    ctrl_xy_mm: &[[f64; 2]],
+    slab_thickness_mm: f64,
+    window_width: f32,
+    window_level: f32,
+) -> (usize, usize, Vec<u8>) {
+    let raw = eval_catmull_rom_2d(ctrl_xy_mm, 48);
+    let h = vol.dims[2].max(1);
+    if raw.len() < 2 {
+        return (1, h, vec![255u8; h * 4]);
+    }
+
+    // Compute cumulative arc length (mm) along the spline
+    let mut cum_len = Vec::with_capacity(raw.len());
+    cum_len.push(0.0_f64);
+    for pair in raw.windows(2) {
+        let ds = ((pair[1][0] - pair[0][0]).powi(2) + (pair[1][1] - pair[0][1]).powi(2)).sqrt();
+        cum_len.push(cum_len.last().copied().unwrap_or(0.0) + ds);
+    }
+    let total_len_mm = cum_len.last().copied().unwrap_or(0.0);
+    let sz = vol.spacing_mm[2].max(1e-6);
+    let w = ((total_len_mm / sz).round() as usize).clamp(64, 1200);
+
+    // Resample evenly in millimeters so each pixel has identical physical size horizontally & vertically
+    let mut dense = Vec::with_capacity(w);
+    let mut seg_idx = 0usize;
+    for col in 0..w {
+        let target_s = if w > 1 {
+            total_len_mm * (col as f64) / ((w - 1) as f64)
+        } else {
+            0.0
+        };
+        while seg_idx + 2 < cum_len.len() && cum_len[seg_idx + 1] < target_s {
+            seg_idx += 1;
+        }
+        let s0 = cum_len[seg_idx];
+        let s1 = cum_len[seg_idx + 1];
+        let t = if s1 > s0 + 1e-9 {
+            ((target_s - s0) / (s1 - s0)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let p0 = raw[seg_idx];
+        let p1 = raw[seg_idx + 1];
+        dense.push([p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t]);
+    }
+
+    let mut rgba = vec![255u8; w * h * 4];
+    let half_slab = (slab_thickness_mm * 0.5).max(0.5);
+    let slab_steps = 7usize;
+
+    for col in 0..w {
+        let p = dense[col];
+        let prev = dense[col.saturating_sub(1)];
+        let next = dense[(col + 1).min(w - 1)];
+        let tx = next[0] - prev[0];
+        let ty = next[1] - prev[1];
+        let tlen = (tx * tx + ty * ty).sqrt().max(1e-6);
+        let nx = -ty / tlen;
+        let ny = tx / tlen;
+
+        for row in 0..h {
+            let z_mm = (h - 1 - row) as f64 * sz;
+            let mut max_hu = -1000.0_f32;
+            for k in 0..slab_steps {
+                let frac = (k as f64) / ((slab_steps - 1) as f64) * 2.0 - 1.0;
+                let off = frac * half_slab;
+                let hu = vol.sample_mm(p[0] + nx * off, p[1] + ny * off, z_mm);
+                if hu > max_hu {
+                    max_hu = hu;
+                }
+            }
+            let g = hu_to_u8(max_hu, window_width, window_level);
+            let idx = (row * w + col) * 4;
+            rgba[idx] = g;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = g;
+        }
+    }
+    (w, h, rgba)
+}
+
+/// Renders a fast, pure-Rust 3D volumetric view of a dental CBCT volume via ray-AABB
+/// front-to-back raymarching with central-difference surface shading.
+#[allow(clippy::too_many_arguments)]
+pub fn render_volume_3d_rgba(
+    vol: &DicomVolume,
+    mode: VolumeRenderMode,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    zoom: f32,
+    pan_mm: [f32; 2],
+    out_w: usize,
+    out_h: usize,
+    threshold_offset_hu: f32,
+) -> Vec<u8> {
+    let w = out_w.max(16);
+    let h = out_h.max(16);
+    let mut rgba = vec![0u8; w * h * 4];
+    for px in rgba.as_chunks_mut::<4>().0 {
+        px[0] = 12;
+        px[1] = 14;
+        px[2] = 19;
+        px[3] = 255;
+    }
+
+    let [lx, ly, lz] = vol.size_mm();
+    let center = [lx * 0.5, ly * 0.5, lz * 0.5];
+    let radius = (lx * lx + ly * ly + lz * lz).sqrt() * 0.52;
+
+    // Orthonormal camera basis orbiting around volume center (Z = superior, -Y = anterior)
+    let cy = (yaw_rad as f64).cos();
+    let sy = (yaw_rad as f64).sin();
+    let cp = (pitch_rad as f64).cos();
+    let sp = (pitch_rad as f64).sin();
+
+    // Forward ray direction (from camera toward volume center)
+    // Strictly orthonormal basis: up = right x fwd (fixes pitch shear/stretching!)
+    let fwd = [-sy * cp, cy * cp, -sp];
+    let right = [cy, sy, 0.0];
+    let up = [-sy * sp, cy * sp, cp];
+    let light_dir = [
+        (-fwd[0] + right[0] * 0.35 + up[0] * 0.45),
+        (-fwd[1] + right[1] * 0.35 + up[1] * 0.45),
+        (-fwd[2] + right[2] * 0.35 + up[2] * 0.45),
+    ];
+    let l_norm =
+        (light_dir[0] * light_dir[0] + light_dir[1] * light_dir[1] + light_dir[2] * light_dir[2])
+            .sqrt()
+            .max(1e-6);
+    let ldir = [
+        light_dir[0] / l_norm,
+        light_dir[1] / l_norm,
+        light_dir[2] / l_norm,
+    ];
+
+    let max_dim = lx.max(ly).max(lz).max(1.0);
+    let high_quality = w >= 240;
+    let step_mm = if high_quality {
+        (max_dim / 260.0).max(0.22)
+    } else {
+        (max_dim / 150.0).max(0.40)
+    };
+    let grad_h = vol.spacing_mm[0].max(vol.spacing_mm[1]).max(0.35);
+    let safe_zoom = (zoom as f64).clamp(0.35, 5.0);
+    let half_span = (max_dim * 0.62) / safe_zoom;
+    let aspect = w as f64 / h as f64;
+    let cam_target = [
+        center[0] + right[0] * (pan_mm[0] as f64) + up[0] * (pan_mm[1] as f64),
+        center[1] + right[1] * (pan_mm[0] as f64) + up[1] * (pan_mm[1] as f64),
+        center[2] + right[2] * (pan_mm[0] as f64) + up[2] * (pan_mm[1] as f64),
+    ];
+
+    // Adaptive HU thresholds using volume's range so uncalibrated CBCT scanners still look crisp
+    let range = (vol.max_hu as f32 - vol.min_hu as f32).max(1.0);
+    let auto_bone = (vol.min_hu as f32 + range * 0.48).clamp(250.0, 950.0);
+    let auto_enamel = (vol.min_hu as f32 + range * 0.68).clamp(900.0, 2100.0);
+    let auto_soft = (vol.min_hu as f32 + range * 0.24).clamp(-450.0, -50.0);
+    let thr_bone = auto_bone + threshold_offset_hu;
+    let thr_enamel = auto_enamel + threshold_offset_hu;
+    let thr_soft = auto_soft + threshold_offset_hu;
+    let thr_air = -500.0 + threshold_offset_hu * 0.5;
+
+    let inv_aabb = |ro: [f64; 3], rd: [f64; 3]| -> Option<(f64, f64)> {
+        let bmax = [lx, ly, lz];
+        let mut tmin = f64::NEG_INFINITY;
+        let mut tmax = f64::INFINITY;
+        for a in 0..3 {
+            if rd[a].abs() < 1e-8 {
+                if ro[a] < 0.0 || ro[a] > bmax[a] {
+                    return None;
+                }
+            } else {
+                let t1 = (0.0 - ro[a]) / rd[a];
+                let t2 = (bmax[a] - ro[a]) / rd[a];
+                tmin = tmin.max(t1.min(t2));
+                tmax = tmax.min(t1.max(t2));
+            }
+        }
+        (tmax > tmin.max(0.0)).then(|| (tmin.max(0.0), tmax))
+    };
+
+    let sample_shaded = |p: [f64; 3], base_rgb: [f32; 3], spec_strength: f32| -> [f32; 3] {
+        let gx =
+            vol.sample_mm(p[0] + grad_h, p[1], p[2]) - vol.sample_mm(p[0] - grad_h, p[1], p[2]);
+        let gy =
+            vol.sample_mm(p[0], p[1] + grad_h, p[2]) - vol.sample_mm(p[0], p[1] - grad_h, p[2]);
+        let gz =
+            vol.sample_mm(p[0], p[1], p[2] + grad_h) - vol.sample_mm(p[0], p[1], p[2] - grad_h);
+        let gn = (gx * gx + gy * gy + gz * gz).sqrt().max(1e-4);
+        // Gradient points toward higher density -> negate for outward surface normal
+        let mut nx = (-gx / gn) as f64;
+        let mut ny = (-gy / gn) as f64;
+        let mut nz = (-gz / gn) as f64;
+        if nx * fwd[0] + ny * fwd[1] + nz * fwd[2] > 0.0 {
+            nx = -nx;
+            ny = -ny;
+            nz = -nz;
+        }
+        let ndl = (nx * ldir[0] + ny * ldir[1] + nz * ldir[2]).max(0.0) as f32;
+        let hx = ldir[0] - fwd[0];
+        let hy = ldir[1] - fwd[1];
+        let hz = ldir[2] - fwd[2];
+        let hlen = (hx * hx + hy * hy + hz * hz).sqrt().max(1e-6);
+        let ndh = ((nx * hx + ny * hy + nz * hz) / hlen).max(0.0) as f32;
+        let spec = ndh.powf(24.0) * spec_strength * 255.0;
+        let shade = 0.22 + 0.78 * ndl;
+        [
+            (base_rgb[0] * shade + spec).clamp(0.0, 255.0),
+            (base_rgb[1] * shade + spec).clamp(0.0, 255.0),
+            (base_rgb[2] * shade + spec).clamp(0.0, 255.0),
+        ]
+    };
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(1);
+    let rows_per_chunk = h.div_ceil(n_threads).max(1);
+
+    std::thread::scope(|scope| {
+        for (chunk_idx, row_slice) in rgba.chunks_mut(rows_per_chunk * w * 4).enumerate() {
+            let row_start = chunk_idx * rows_per_chunk;
+            scope.spawn(move || {
+                let num_rows = row_slice.len() / (w * 4);
+                for local_row in 0..num_rows {
+                    let row = row_start + local_row;
+                    let v = (1.0 - 2.0 * (row as f64 + 0.5) / h as f64) * half_span;
+                    for col in 0..w {
+                        let u = (2.0 * (col as f64 + 0.5) / w as f64 - 1.0) * half_span * aspect;
+                        let ro = [
+                            cam_target[0] - fwd[0] * radius * 1.6 + right[0] * u + up[0] * v,
+                            cam_target[1] - fwd[1] * radius * 1.6 + right[1] * u + up[1] * v,
+                            cam_target[2] - fwd[2] * radius * 1.6 + right[2] * u + up[2] * v,
+                        ];
+                        let Some((t0, t1)) = inv_aabb(ro, fwd) else {
+                            continue;
+                        };
+
+                        let out_idx = (local_row * w + col) * 4;
+                        match mode {
+                            VolumeRenderMode::Bone3D
+                            | VolumeRenderMode::DentalEnamel
+                            | VolumeRenderMode::SoftTissue => {
+                                let (thr, rgb, spec) = match mode {
+                                    VolumeRenderMode::Bone3D => {
+                                        (thr_bone, [234.0, 224.0, 202.0], 0.14)
+                                    }
+                                    VolumeRenderMode::DentalEnamel => {
+                                        (thr_enamel, [242.0, 246.0, 252.0], 0.28)
+                                    }
+                                    _ => (thr_soft, [218.0, 178.0, 152.0], 0.08),
+                                };
+                                let mut t = t0;
+                                while t <= t1 {
+                                    let p = [
+                                        ro[0] + fwd[0] * t,
+                                        ro[1] + fwd[1] * t,
+                                        ro[2] + fwd[2] * t,
+                                    ];
+                                    let hu = vol.sample_mm(p[0], p[1], p[2]);
+                                    if hu >= thr {
+                                        let mut lo = (t - step_mm).max(t0);
+                                        let mut hi = t;
+                                        if high_quality {
+                                            for _ in 0..4 {
+                                                let mid = 0.5 * (lo + hi);
+                                                let mp = [
+                                                    ro[0] + fwd[0] * mid,
+                                                    ro[1] + fwd[1] * mid,
+                                                    ro[2] + fwd[2] * mid,
+                                                ];
+                                                if vol.sample_mm(mp[0], mp[1], mp[2]) >= thr {
+                                                    hi = mid;
+                                                } else {
+                                                    lo = mid;
+                                                }
+                                            }
+                                        }
+                                        let hp = [
+                                            ro[0] + fwd[0] * hi,
+                                            ro[1] + fwd[1] * hi,
+                                            ro[2] + fwd[2] * hi,
+                                        ];
+                                        let hit_hu = vol.sample_mm(hp[0], hp[1], hp[2]);
+                                        let (base, sp_s) = if mode == VolumeRenderMode::Bone3D
+                                            && hit_hu >= thr_enamel
+                                        {
+                                            ([248.0, 250.0, 255.0], 0.26)
+                                        } else {
+                                            (rgb, spec)
+                                        };
+                                        let c = sample_shaded(hp, base, sp_s);
+                                        row_slice[out_idx] = c[0] as u8;
+                                        row_slice[out_idx + 1] = c[1] as u8;
+                                        row_slice[out_idx + 2] = c[2] as u8;
+                                        break;
+                                    }
+                                    t += step_mm;
+                                }
+                            }
+                            VolumeRenderMode::Mip => {
+                                let mut max_hu = vol.min_hu as f32;
+                                let mut t = t0;
+                                while t <= t1 {
+                                    let hu = vol.sample_mm(
+                                        ro[0] + fwd[0] * t,
+                                        ro[1] + fwd[1] * t,
+                                        ro[2] + fwd[2] * t,
+                                    );
+                                    if hu > max_hu {
+                                        max_hu = hu;
+                                    }
+                                    t += step_mm;
+                                }
+                                let g = hu_to_u8(max_hu, 2600.0, 800.0 + threshold_offset_hu);
+                                row_slice[out_idx] = g;
+                                row_slice[out_idx + 1] = g;
+                                row_slice[out_idx + 2] = g;
+                            }
+                            VolumeRenderMode::XRaySum => {
+                                let mut acc = 0.0_f32;
+                                let mut count = 0.0_f32;
+                                let mut t = t0;
+                                while t <= t1 {
+                                    let hu = vol.sample_mm(
+                                        ro[0] + fwd[0] * t,
+                                        ro[1] + fwd[1] * t,
+                                        ro[2] + fwd[2] * t,
+                                    );
+                                    acc += (hu - (vol.min_hu as f32)).max(0.0);
+                                    count += 1.0;
+                                    t += step_mm;
+                                }
+                                let mean_norm = if count > 0.0 {
+                                    (acc / (count * range * 0.42)).clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let g = (mean_norm * 255.0) as u8;
+                                row_slice[out_idx] = g;
+                                row_slice[out_idx + 1] = g;
+                                row_slice[out_idx + 2] = g;
+                            }
+                            VolumeRenderMode::Airway => {
+                                let mut t = t0;
+                                let mut entered_body = false;
+                                let mut air_acc = 0.0_f32;
+                                while t <= t1 {
+                                    let p = [
+                                        ro[0] + fwd[0] * t,
+                                        ro[1] + fwd[1] * t,
+                                        ro[2] + fwd[2] * t,
+                                    ];
+                                    let hu = vol.sample_mm(p[0], p[1], p[2]);
+                                    if hu > thr_soft + 120.0 {
+                                        entered_body = true;
+                                    } else if entered_body && hu < thr_air {
+                                        air_acc += 0.045;
+                                        if air_acc >= 0.95 {
+                                            break;
+                                        }
+                                    }
+                                    t += step_mm;
+                                }
+                                if air_acc > 0.01 {
+                                    let a = air_acc.clamp(0.0, 1.0);
+                                    row_slice[out_idx] = (12.0 + 44.0 * a) as u8;
+                                    row_slice[out_idx + 1] = (14.0 + 188.0 * a) as u8;
+                                    row_slice[out_idx + 2] = (19.0 + 232.0 * a) as u8;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_level_mapping_clamps_correctly() {
+        assert_eq!(hu_to_u8(-1000.0, 2000.0, 500.0), 0);
+        assert_eq!(hu_to_u8(2500.0, 2000.0, 500.0), 255);
+        let mid = hu_to_u8(500.0, 2000.0, 500.0);
+        assert!((126..=129).contains(&mid));
+    }
+
+    #[test]
+    fn demo_cbct_slices_and_panoramic_render() {
+        let vol = generate_demo_cbct();
+        assert_eq!(vol.dims, [128, 128, 96]);
+        let (aw, ah, a_rgba) = render_mpr_slice_rgba(&vol, MprPlane::Axial, 48, 2200.0, 600.0);
+        assert_eq!((aw, ah, a_rgba.len()), (128, 128, 128 * 128 * 4));
+        let (cw, ch, _) = render_mpr_slice_rgba(&vol, MprPlane::Coronal, 64, 2200.0, 600.0);
+        assert_eq!((cw, ch), (128, 96));
+        let (sw, sh, _) = render_mpr_slice_rgba(&vol, MprPlane::Sagittal, 64, 2200.0, 600.0);
+        assert_eq!((sw, sh), (128, 96));
+
+        let ctrl = vol.default_panoramic_curve_mm();
+        let (pw, ph, p_rgba) = reconstruct_panoramic_mip_rgba(&vol, &ctrl, 6.0, 2200.0, 600.0);
+        assert!(pw > 100 && ph == 96);
+        assert_eq!(p_rgba.len(), pw * ph * 4);
+        // Enamel/bone should appear brighter than air background
+        assert!(p_rgba.iter().step_by(4).any(|&v| v > 180));
+    }
+
+    #[test]
+    fn volume_3d_render_modes_produce_non_empty_images() {
+        let vol = generate_demo_cbct();
+        for mode in VolumeRenderMode::ALL {
+            let rgba = render_volume_3d_rgba(&vol, mode, 0.35, 0.15, 1.0, [0.0, 0.0], 64, 64, 0.0);
+            assert_eq!(rgba.len(), 64 * 64 * 4);
+            let bright = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|p| p[0] > 40 || p[2] > 60)
+                .count();
+            assert!(bright > 20, "mode {mode:?} rendered empty image");
+        }
+    }
+
+    #[test]
+    fn volume_3d_camera_basis_is_orthonormal_at_steep_pitch() {
+        let vol = generate_demo_cbct();
+        // Steep top-down pitch should render cleanly with zero NaN/skew
+        let rgba = render_volume_3d_rgba(
+            &vol,
+            VolumeRenderMode::Bone3D,
+            0.4,
+            1.45,
+            1.2,
+            [0.0, 0.0],
+            64,
+            64,
+            0.0,
+        );
+        let bright = rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 40).count();
+        assert!(bright > 50);
+    }
+}

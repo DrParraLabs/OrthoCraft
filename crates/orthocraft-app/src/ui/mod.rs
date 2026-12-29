@@ -7,6 +7,7 @@ use egui_wgpu::RenderState;
 use orthocraft_core::ArchKind;
 use orthocraft_ortho::{BoltonDiagnosis, CrowdingSeverity};
 
+use crate::dicom_ui::{draw_dicom_side_panel, draw_dicom_workspace};
 use crate::photos_ui::{draw_photos_side_panel, draw_photos_workspace};
 use crate::radiographs_ui::{draw_radiographs_side_panel, draw_radiographs_workspace};
 use crate::state::{AppState, SegmentationSource, ToolMode, UndoAction3D, WorkspaceMode};
@@ -89,6 +90,7 @@ impl eframe::App for OrthoCraftApp {
                 WorkspaceMode::ClinicalPhotos => {
                     draw_photos_side_panel(ui, &mut self.state.photos_ui)
                 }
+                WorkspaceMode::DicomCbct => draw_dicom_side_panel(ui, &mut self.state.dicom_ui),
             });
 
         egui::CentralPanel::default()
@@ -103,6 +105,7 @@ impl eframe::App for OrthoCraftApp {
                 WorkspaceMode::ClinicalPhotos => {
                     draw_photos_workspace(ui, &mut self.state.photos_ui)
                 }
+                WorkspaceMode::DicomCbct => draw_dicom_workspace(ui, &mut self.state.dicom_ui),
             });
 
         if self.state.show_model_setup {
@@ -125,6 +128,7 @@ impl OrthoCraftApp {
                     WorkspaceMode::Models3D => self.state.undo_3d(),
                     WorkspaceMode::Cephalometry2D => self.state.ceph_ui.undo(),
                     WorkspaceMode::ClinicalPhotos => self.state.photos_ui.undo(ctx),
+                    WorkspaceMode::DicomCbct => {}
                 }
             }
             if i.key_pressed(egui::Key::M) {
@@ -155,12 +159,18 @@ impl OrthoCraftApp {
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+                let is_dcm = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    matches!(e.to_ascii_lowercase().as_str(), "dcm" | "dicom" | "ima")
+                });
                 if is_stl {
                     let kind = self.state.infer_drop_arch(path);
                     self.state.load_arch_from_path(kind, path);
+                } else if is_dcm || path.is_dir() {
+                    self.state.workspace_mode = WorkspaceMode::DicomCbct;
+                    self.state.dicom_ui.load_from_path(path);
                 } else {
                     self.state.status_message =
-                        Some("Formato no soportado aún. Arrastra un archivo .STL".into());
+                        Some("Formato no soportado aún. Arrastra un archivo .STL o .DCM".into());
                 }
             }
         }
@@ -216,6 +226,15 @@ impl OrthoCraftApp {
             {
                 self.state.workspace_mode = WorkspaceMode::Models3D;
             }
+            if ui
+                .selectable_label(
+                    self.state.workspace_mode == WorkspaceMode::DicomCbct,
+                    "CBCT / DICOM",
+                )
+                .clicked()
+            {
+                self.state.workspace_mode = WorkspaceMode::DicomCbct;
+            }
 
             ui.separator();
 
@@ -240,6 +259,7 @@ impl OrthoCraftApp {
                 WorkspaceMode::Models3D => self.state.can_undo_3d(),
                 WorkspaceMode::Cephalometry2D => self.state.ceph_ui.can_undo(),
                 WorkspaceMode::ClinicalPhotos => self.state.photos_ui.can_undo(),
+                WorkspaceMode::DicomCbct => false,
             };
             let undo_label = if cfg!(target_os = "macos") {
                 "Deshacer (⌘Z)"
@@ -254,6 +274,7 @@ impl OrthoCraftApp {
                     WorkspaceMode::Models3D => self.state.undo_3d(),
                     WorkspaceMode::Cephalometry2D => self.state.ceph_ui.undo(),
                     WorkspaceMode::ClinicalPhotos => self.state.photos_ui.undo(ui.ctx()),
+                    WorkspaceMode::DicomCbct => {}
                 }
             }
 

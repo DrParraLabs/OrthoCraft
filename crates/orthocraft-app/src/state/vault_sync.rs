@@ -598,6 +598,7 @@ impl AppState {
         self.models_stl_auto_collapsed = false;
         self.last_saved_snapshot_hash = None;
         self.ceph_ui.clear_case();
+        self.dicom_ui.clear_case();
         self.radiographs_ui.clear_case();
         self.photos_ui.clear_case();
     }
@@ -853,6 +854,7 @@ impl AppState {
         self.arch_load_error_lower = None;
         self.models_stl_auto_collapsed = false;
         self.ceph_ui.clear_case();
+        self.dicom_ui.clear_case();
         self.radiographs_ui.clear_case();
         self.photos_ui.clear_case();
 

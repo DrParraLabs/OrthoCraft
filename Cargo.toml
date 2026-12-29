@@ -4,6 +4,7 @@ members = [
     "crates/orthocraft-core",
     "crates/orthocraft-ortho",
     "crates/orthocraft-ceph",
+    "crates/orthocraft-dicom",
     "crates/orthocraft-vault",
     "crates/orthocraft-render",
     "crates/orthocraft-app",
@@ -11,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license-file = "LICENSE"
 

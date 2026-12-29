@@ -3,6 +3,7 @@
 mod ceph_ui;
 #[cfg(feature = "photo-ai")]
 mod clip_prototypes;
+mod dicom_ui;
 #[cfg(feature = "photo-ai")]
 mod photo_ai;
 mod photos_ui;

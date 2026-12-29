@@ -24,6 +24,7 @@ photo-ai = ["dep:ort"]
 orthocraft-core = { path = "../orthocraft-core", features = ["onnx"] }
 orthocraft-ortho = { path = "../orthocraft-ortho" }
 orthocraft-ceph = { path = "../orthocraft-ceph" }
+orthocraft-dicom = { path = "../orthocraft-dicom" }
 orthocraft-vault = { path = "../orthocraft-vault" }
 orthocraft-render = { path = "../orthocraft-render" }
 eframe.workspace = true
