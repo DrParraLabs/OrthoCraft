@@ -142,6 +142,9 @@ impl DicomVolume {
     }
 
     /// Trilinear HU sampling in continuous millimeter coordinates.
+    ///
+    /// NOTE (known limitation): `ImageOrientationPatient` is not applied yet;
+    /// volumes are assumed axial and axis-aligned (valid for current dental CBCT series).
     pub fn sample_mm(&self, x_mm: f64, y_mm: f64, z_mm: f64) -> f32 {
         let [nx, ny, nz] = self.dims;
         let [sx, sy, sz] = self.spacing_mm;
@@ -333,6 +336,8 @@ fn parse_dicom_file(path: &Path) -> Result<Vec<ParsedSlice>, DicomError> {
         .and_then(|s| s.trim().parse::<f64>().ok())
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(spacing_xy[0]);
+    // NOTE (known limitation): `ImageOrientationPatient` is not read/applied yet;
+    // slices are assumed axial and axis-aligned (valid for current dental CBCT series).
     let z_mm = obj
         .element_by_name("ImagePositionPatient")
         .ok()
@@ -675,23 +680,38 @@ pub fn eval_catmull_rom_2d(ctrl: &[[f64; 2]], samples_per_seg: usize) -> Vec<[f6
     out
 }
 
-/// Reconstructs a curved dental panoramic image (OPG) using a perpendicular MIP slab
-/// resampled **by physical arc length** at isotropic resolution (`vol.spacing_mm[2]`)
-/// so the panoramic has true 1:1 anatomical width-to-height proportions.
-pub fn reconstruct_panoramic_mip_rgba(
-    vol: &DicomVolume,
-    ctrl_xy_mm: &[[f64; 2]],
-    slab_thickness_mm: f64,
-    window_width: f32,
-    window_level: f32,
-) -> (usize, usize, Vec<u8>) {
+/// Projection mode across the panoramic (CPR) slab thickness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanoramicProjectionMode {
+    #[default]
+    Mip,
+    Mean,
+}
+
+impl PanoramicProjectionMode {
+    pub const ALL: [Self; 2] = [Self::Mip, Self::Mean];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mip => "MIP",
+            Self::Mean => "Promedio",
+        }
+    }
+}
+
+/// Computes the number of slab samples so sampling density is at most 1.0 mm per step.
+#[inline]
+pub fn panoramic_slab_steps(slab_thickness_mm: f64) -> usize {
+    slab_thickness_mm.max(0.0).ceil().max(1.0) as usize
+}
+
+/// Resamples a 2D Catmull-Rom panoramic curve uniformly by physical arc length (mm).
+pub fn resample_curve_by_arc_length(ctrl_xy_mm: &[[f64; 2]], out_count: usize) -> Vec<[f64; 2]> {
     let raw = eval_catmull_rom_2d(ctrl_xy_mm, 48);
-    let h = vol.dims[2].max(1);
-    if raw.len() < 2 {
-        return (1, h, vec![255u8; h * 4]);
+    if raw.len() < 2 || out_count < 2 {
+        return raw;
     }
 
-    // Compute cumulative arc length (mm) along the spline
     let mut cum_len = Vec::with_capacity(raw.len());
     cum_len.push(0.0_f64);
     for pair in raw.windows(2) {
@@ -699,18 +719,11 @@ pub fn reconstruct_panoramic_mip_rgba(
         cum_len.push(cum_len.last().copied().unwrap_or(0.0) + ds);
     }
     let total_len_mm = cum_len.last().copied().unwrap_or(0.0);
-    let sz = vol.spacing_mm[2].max(1e-6);
-    let w = ((total_len_mm / sz).round() as usize).clamp(64, 1200);
 
-    // Resample evenly in millimeters so each pixel has identical physical size horizontally & vertically
-    let mut dense = Vec::with_capacity(w);
+    let mut dense = Vec::with_capacity(out_count);
     let mut seg_idx = 0usize;
-    for col in 0..w {
-        let target_s = if w > 1 {
-            total_len_mm * (col as f64) / ((w - 1) as f64)
-        } else {
-            0.0
-        };
+    for i in 0..out_count {
+        let target_s = total_len_mm * (i as f64) / ((out_count - 1) as f64);
         while seg_idx + 2 < cum_len.len() && cum_len[seg_idx + 1] < target_s {
             seg_idx += 1;
         }
@@ -725,10 +738,64 @@ pub fn reconstruct_panoramic_mip_rgba(
         let p1 = raw[seg_idx + 1];
         dense.push([p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t]);
     }
+    dense
+}
+
+fn curve_total_arc_length_mm(ctrl_xy_mm: &[[f64; 2]]) -> f64 {
+    let raw = eval_catmull_rom_2d(ctrl_xy_mm, 48);
+    raw.windows(2)
+        .map(|p| ((p[1][0] - p[0][0]).powi(2) + (p[1][1] - p[0][1]).powi(2)).sqrt())
+        .sum()
+}
+
+/// Reconstructs a curved dental panoramic image (OPG) using a perpendicular slab
+/// resampled **by physical arc length** at isotropic resolution (`vol.spacing_mm[2]`)
+/// so the panoramic has true 1:1 anatomical width-to-height proportions.
+///
+/// Convenience wrapper using [`PanoramicProjectionMode::Mip`].
+pub fn reconstruct_panoramic_mip_rgba(
+    vol: &DicomVolume,
+    ctrl_xy_mm: &[[f64; 2]],
+    slab_thickness_mm: f64,
+    window_width: f32,
+    window_level: f32,
+) -> (usize, usize, Vec<u8>) {
+    reconstruct_panoramic_rgba(
+        vol,
+        ctrl_xy_mm,
+        slab_thickness_mm,
+        PanoramicProjectionMode::Mip,
+        window_width,
+        window_level,
+    )
+}
+
+/// Reconstructs a curved dental panoramic image (OPG) using either [`PanoramicProjectionMode::Mip`]
+/// or [`PanoramicProjectionMode::Mean`] projection across a density-aware perpendicular slab.
+pub fn reconstruct_panoramic_rgba(
+    vol: &DicomVolume,
+    ctrl_xy_mm: &[[f64; 2]],
+    slab_thickness_mm: f64,
+    projection: PanoramicProjectionMode,
+    window_width: f32,
+    window_level: f32,
+) -> (usize, usize, Vec<u8>) {
+    let h = vol.dims[2].max(1);
+    if ctrl_xy_mm.len() < 2 {
+        return (1, h, vec![255u8; h * 4]);
+    }
+
+    let total_len_mm = curve_total_arc_length_mm(ctrl_xy_mm);
+    let sz = vol.spacing_mm[2].max(1e-6);
+    let w = ((total_len_mm / sz).round() as usize).clamp(64, 1200);
+    let dense = resample_curve_by_arc_length(ctrl_xy_mm, w);
+    if dense.len() < 2 {
+        return (1, h, vec![255u8; h * 4]);
+    }
 
     let mut rgba = vec![255u8; w * h * 4];
     let half_slab = (slab_thickness_mm * 0.5).max(0.5);
-    let slab_steps = 7usize;
+    let slab_steps = panoramic_slab_steps(slab_thickness_mm);
 
     for col in 0..w {
         let p = dense[col];
@@ -742,16 +809,38 @@ pub fn reconstruct_panoramic_mip_rgba(
 
         for row in 0..h {
             let z_mm = (h - 1 - row) as f64 * sz;
-            let mut max_hu = -1000.0_f32;
-            for k in 0..slab_steps {
-                let frac = (k as f64) / ((slab_steps - 1) as f64) * 2.0 - 1.0;
-                let off = frac * half_slab;
-                let hu = vol.sample_mm(p[0] + nx * off, p[1] + ny * off, z_mm);
-                if hu > max_hu {
-                    max_hu = hu;
+            let hu_val = match projection {
+                PanoramicProjectionMode::Mip => {
+                    let mut max_hu = -1000.0_f32;
+                    for k in 0..slab_steps {
+                        let frac = if slab_steps <= 1 {
+                            0.0
+                        } else {
+                            (k as f64) / ((slab_steps - 1) as f64) * 2.0 - 1.0
+                        };
+                        let off = frac * half_slab;
+                        let hu = vol.sample_mm(p[0] + nx * off, p[1] + ny * off, z_mm);
+                        if hu > max_hu {
+                            max_hu = hu;
+                        }
+                    }
+                    max_hu
                 }
-            }
-            let g = hu_to_u8(max_hu, window_width, window_level);
+                PanoramicProjectionMode::Mean => {
+                    let mut sum_hu = 0.0_f32;
+                    for k in 0..slab_steps {
+                        let frac = if slab_steps <= 1 {
+                            0.0
+                        } else {
+                            (k as f64) / ((slab_steps - 1) as f64) * 2.0 - 1.0
+                        };
+                        let off = frac * half_slab;
+                        sum_hu += vol.sample_mm(p[0] + nx * off, p[1] + ny * off, z_mm);
+                    }
+                    sum_hu / (slab_steps as f32)
+                }
+            };
+            let g = hu_to_u8(hu_val, window_width, window_level);
             let idx = (row * w + col) * 4;
             rgba[idx] = g;
             rgba[idx + 1] = g;
@@ -759,6 +848,167 @@ pub fn reconstruct_panoramic_mip_rgba(
         }
     }
     (w, h, rgba)
+}
+
+/// Heuristically estimates a 7-point dental panoramic arch curve (in axial mm, ordered
+/// right → front → left to match [`DicomVolume::default_panoramic_curve_mm`]).
+///
+/// Method (no ML / no extra dependencies):
+/// 1. Axial thin-slab MIP over the mid-volume dental band.
+/// 2. Adaptive HU threshold to isolate bone/tooth voxels.
+/// 3. HU-weighted centroid `(cx, cy)` of the bone map.
+/// 4. Radial sweep keeping the radius of the bone peak along each ray.
+/// 5. Smoothing of the radial profile (moving average).
+/// 6. Arc-length resampling to 7 control points inside volume bounds.
+///
+/// Returns `None` when no reliable dental arch band is found (e.g., empty/edentulous volume
+/// or severe artifacts) so callers can silently preserve the current template curve.
+pub fn estimate_auto_arch_curve_mm(vol: &DicomVolume) -> Option<Vec<[f64; 2]>> {
+    let [nx, ny, nz] = vol.dims;
+    if nx < 8 || ny < 8 || nz < 4 {
+        return None;
+    }
+    let [sx, sy, _] = vol.spacing_mm;
+    let [w_mm, h_mm, _] = vol.size_mm();
+
+    // 1. Axial MIP over mid-volume slab (dental band ~35%..65% of height)
+    let z0 = (nz as f64 * 0.35).floor() as usize;
+    let z1 = ((nz as f64 * 0.65).ceil() as usize).clamp(z0 + 1, nz);
+    let mut mip = vec![-1000.0_f32; nx * ny];
+    for z in z0..z1 {
+        let base = z * nx * ny;
+        for i in 0..(nx * ny) {
+            let v = vol.voxels[base + i] as f32;
+            if v > mip[i] {
+                mip[i] = v;
+            }
+        }
+    }
+
+    // 2. Adaptive HU bone threshold
+    let range = (vol.max_hu as f32 - vol.min_hu as f32).max(1.0);
+    if range < 400.0 {
+        return None;
+    }
+    let thr = (vol.min_hu as f32 + range * 0.46).clamp(350.0, 900.0);
+
+    // 3. Weighted centroid of bone pixels above threshold
+    let mut w_sum = 0.0_f64;
+    let mut cx_sum = 0.0_f64;
+    let mut cy_sum = 0.0_f64;
+    let mut count = 0usize;
+    for y in 0..ny {
+        let y_mm = (y as f64 + 0.5) * sy;
+        for x in 0..nx {
+            let hu = mip[y * nx + x];
+            if hu >= thr {
+                let w = (hu - thr) as f64 + 1.0;
+                let x_mm = (x as f64 + 0.5) * sx;
+                cx_sum += x_mm * w;
+                cy_sum += y_mm * w;
+                w_sum += w;
+                count += 1;
+            }
+        }
+    }
+    if count < 25 || w_sum <= 1e-6 {
+        return None;
+    }
+    let cx = cx_sum / w_sum;
+    let cy = cy_sum / w_sum;
+
+    // 4. Radial sweep right → front → left (matching default_panoramic_curve_mm convention:
+    //    dir = [sin(ang), -cos(ang)], ang ∈ [-0.48π, +0.48π])
+    const N_RAYS: usize = 37;
+    let step_mm = sx.min(sy).max(0.25) * 0.6;
+    let r_min = (w_mm.min(h_mm) * 0.06).max(2.0);
+    let r_max = w_mm.hypot(h_mm) * 0.46;
+
+    let mut raw_r: [Option<f64>; N_RAYS] = [None; N_RAYS];
+    let mut valid_count = 0usize;
+    for (i, slot) in raw_r.iter_mut().enumerate() {
+        let t = (i as f64) / ((N_RAYS - 1) as f64) * 2.0 - 1.0;
+        let ang = t * (std::f64::consts::PI * 0.48);
+        let dx = ang.sin();
+        let dy = -ang.cos();
+
+        let mut best_hu = thr;
+        let mut best_r: Option<f64> = None;
+        let mut r = r_min;
+        while r <= r_max {
+            let px = cx + dx * r;
+            let py = cy + dy * r;
+            if px < 0.0 || py < 0.0 || px >= w_mm || py >= h_mm {
+                break;
+            }
+            let xi = (px / sx).floor() as usize;
+            let yi = (py / sy).floor() as usize;
+            if xi < nx && yi < ny {
+                let hu = mip[yi * nx + xi];
+                if hu >= best_hu {
+                    best_hu = hu;
+                    best_r = Some(r);
+                }
+            }
+            r += step_mm;
+        }
+        if best_r.is_some() {
+            valid_count += 1;
+        }
+        *slot = best_r;
+    }
+
+    // Require enough angular coverage to be confident an arch exists
+    if valid_count < N_RAYS * 4 / 10 {
+        return None;
+    }
+
+    // Fill missing rays by nearest valid interpolation
+    let mut radii = [0.0_f64; N_RAYS];
+    for i in 0..N_RAYS {
+        if let Some(r) = raw_r[i] {
+            radii[i] = r;
+        } else {
+            let left = (0..i).rev().find_map(|j| raw_r[j].map(|r| (j, r)));
+            let right = ((i + 1)..N_RAYS).find_map(|j| raw_r[j].map(|r| (j, r)));
+            radii[i] = match (left, right) {
+                (Some((jl, rl)), Some((jr, rr))) => {
+                    let frac = (i - jl) as f64 / (jr - jl) as f64;
+                    rl + (rr - rl) * frac
+                }
+                (Some((_, rl)), None) => rl,
+                (None, Some((_, rr))) => rr,
+                (None, None) => return None,
+            };
+        }
+    }
+
+    // 5. Smooth radial profile (2 passes of [0.25, 0.5, 0.25] kernel)
+    for _ in 0..2 {
+        let prev = radii;
+        for i in 1..(N_RAYS - 1) {
+            radii[i] = 0.25 * prev[i - 1] + 0.5 * prev[i] + 0.25 * prev[i + 1];
+        }
+    }
+
+    // Build polyline in mm clamped slightly inside the volume bounds
+    let margin_x = sx.max(0.5);
+    let margin_y = sy.max(0.5);
+    let pts: Vec<[f64; 2]> = radii
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| {
+            let t = (i as f64) / ((N_RAYS - 1) as f64) * 2.0 - 1.0;
+            let ang = t * (std::f64::consts::PI * 0.48);
+            let px = (cx + ang.sin() * r).clamp(margin_x, (w_mm - margin_x).max(margin_x));
+            let py = (cy - ang.cos() * r).clamp(margin_y, (h_mm - margin_y).max(margin_y));
+            [px, py]
+        })
+        .collect();
+
+    // 6. Resample to 7 control points by physical arc length
+    let resampled = resample_curve_by_arc_length(&pts, 7);
+    (resampled.len() == 7).then_some(resampled)
 }
 
 /// Renders a fast, pure-Rust 3D volumetric view of a dental CBCT volume via ray-AABB
@@ -1168,12 +1418,15 @@ pub fn compute_airway_analysis(
     }
 }
 
-/// Evaluates the point and unit outward normal along a 2D Catmull-Rom panoramic curve at `pos_frac ∈ [0, 1]`.
+/// Evaluates the point and unit outward normal along the **arc-length resampled**
+/// 2D Catmull-Rom panoramic curve at `pos_frac ∈ [0, 1]`.
+///
+/// NOTE: If slice tilt is added in the future, clamp it to ±30° to prevent silent anatomy clipping.
 pub fn panoramic_curve_point_and_normal(
     ctrl_xy_mm: &[[f64; 2]],
     pos_frac: f64,
 ) -> Option<([f64; 2], [f64; 2])> {
-    let dense = eval_catmull_rom_2d(ctrl_xy_mm, 32);
+    let dense = resample_curve_by_arc_length(ctrl_xy_mm, 256);
     if dense.len() < 2 {
         return None;
     }
@@ -1339,5 +1592,116 @@ mod tests {
 
         let surf = extract_cbct_surface_points(&vol, 1100.0, 1000);
         assert!(!surf.is_empty());
+    }
+
+    #[test]
+    fn panoramic_slab_steps_scale_with_thickness() {
+        assert_eq!(panoramic_slab_steps(0.0), 1);
+        assert_eq!(panoramic_slab_steps(0.5), 1);
+        assert_eq!(panoramic_slab_steps(1.0), 1);
+        assert_eq!(panoramic_slab_steps(8.0), 8);
+        assert_eq!(panoramic_slab_steps(24.0), 24);
+        assert!(panoramic_slab_steps(24.0) > panoramic_slab_steps(8.0));
+        assert!(panoramic_slab_steps(8.0) > panoramic_slab_steps(1.0));
+    }
+
+    #[test]
+    fn panoramic_mean_mode_is_softer_than_mip() {
+        let vol = generate_demo_cbct();
+        let ctrl = vol.default_panoramic_curve_mm();
+        let (wm, hm, mip) = reconstruct_panoramic_rgba(
+            &vol,
+            &ctrl,
+            16.0,
+            PanoramicProjectionMode::Mip,
+            2200.0,
+            600.0,
+        );
+        let (wa, ha, mean) = reconstruct_panoramic_rgba(
+            &vol,
+            &ctrl,
+            16.0,
+            PanoramicProjectionMode::Mean,
+            2200.0,
+            600.0,
+        );
+        assert_eq!((wm, hm), (wa, ha));
+        let mip_sum: u64 = mip.iter().step_by(4).map(|&v| v as u64).sum();
+        let mean_sum: u64 = mean.iter().step_by(4).map(|&v| v as u64).sum();
+        assert!(
+            mean_sum < mip_sum,
+            "Mean projection ({mean_sum}) should have lower peak intensity than MIP ({mip_sum})"
+        );
+    }
+
+    #[test]
+    fn auto_arch_curve_tracks_demo_and_shifted_arch_and_handles_empty() {
+        // Demo CBCT: 7 points ordered right → front → left
+        let vol = generate_demo_cbct();
+        let auto = estimate_auto_arch_curve_mm(&vol).expect("demo CBCT should yield arch curve");
+        assert_eq!(auto.len(), 7);
+        assert!(auto[0][0] < auto[3][0] && auto[3][0] < auto[6][0]);
+        assert!(auto[3][1] < auto[0][1] && auto[3][1] < auto[6][1]);
+
+        // Empty (edentulous) air volume: returns None cleanly
+        let empty = DicomVolume {
+            dims: [64, 64, 32],
+            spacing_mm: [1.0, 1.0, 1.0],
+            voxels: vec![-1000; 64 * 64 * 32],
+            series_label: "Empty".into(),
+            modality: "CBCT".into(),
+            min_hu: -1000,
+            max_hu: -1000,
+        };
+        assert!(estimate_auto_arch_curve_mm(&empty).is_none());
+
+        // Shifted synthetic horseshoe arch: curve must follow shift, not stay centered
+        let [nx, ny, nz] = [96usize, 96usize, 48usize];
+        let mut voxels = vec![-950_i16; nx * ny * nz];
+        let shift_x = 14.0_f64;
+        let shift_y = -10.0_f64;
+        let cx = nx as f64 * 0.5 + shift_x;
+        let cy = ny as f64 * 0.56 + shift_y;
+        for z in 14..34 {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let ang = (x as f64 - cx).atan2(-(y as f64 - cy));
+                    if ang.abs() < 1.55 {
+                        let tx = cx + 22.0 * ang.sin();
+                        let ty = cy - 24.0 * ang.cos();
+                        let d = ((x as f64 - tx).powi(2) + (y as f64 - ty).powi(2)).sqrt();
+                        if d < 3.5 {
+                            voxels[z * nx * ny + y * nx + x] = 1600;
+                        }
+                    }
+                }
+            }
+        }
+        let shifted = DicomVolume {
+            dims: [nx, ny, nz],
+            spacing_mm: [1.0, 1.0, 1.0],
+            voxels,
+            series_label: "Shifted".into(),
+            modality: "CBCT".into(),
+            min_hu: -950,
+            max_hu: 1600,
+        };
+        let default_pts = shifted.default_panoramic_curve_mm();
+        let auto_pts =
+            estimate_auto_arch_curve_mm(&shifted).expect("shifted arch should be detected");
+        let mean_x = |pts: &[[f64; 2]]| pts.iter().map(|p| p[0]).sum::<f64>() / pts.len() as f64;
+        let mean_y = |pts: &[[f64; 2]]| pts.iter().map(|p| p[1]).sum::<f64>() / pts.len() as f64;
+        assert!(
+            mean_x(&auto_pts) > mean_x(&default_pts) + 6.0,
+            "auto curve X ({:.1}) should shift right of default ({:.1})",
+            mean_x(&auto_pts),
+            mean_x(&default_pts)
+        );
+        assert!(
+            mean_y(&auto_pts) < mean_y(&default_pts) - 4.0,
+            "auto curve Y ({:.1}) should shift anterior of default ({:.1})",
+            mean_y(&auto_pts),
+            mean_y(&default_pts)
+        );
     }
 }

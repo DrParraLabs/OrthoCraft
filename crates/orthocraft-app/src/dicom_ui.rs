@@ -7,10 +7,11 @@ use eframe::egui::{
 use egui_wgpu::{Callback, RenderState};
 use orthocraft_core::{ArchKind, MeshBvh, TriangleMesh, trimmed_icp};
 use orthocraft_dicom::{
-    AirwayAnalysis, DicomVolume, MprPlane, VolumeRenderMode, WindowPreset, compute_airway_analysis,
-    eval_catmull_rom_2d, extract_cbct_surface_points, generate_demo_cbct, load_dicom_path,
-    panoramic_curve_point_and_normal, reconstruct_cross_section_rgba,
-    reconstruct_panoramic_mip_rgba, render_mpr_slice_rgba, render_volume_3d_rgba,
+    AirwayAnalysis, DicomVolume, MprPlane, PanoramicProjectionMode, VolumeRenderMode, WindowPreset,
+    compute_airway_analysis, estimate_auto_arch_curve_mm, eval_catmull_rom_2d,
+    extract_cbct_surface_points, generate_demo_cbct, load_dicom_path,
+    panoramic_curve_point_and_normal, reconstruct_cross_section_rgba, reconstruct_panoramic_rgba,
+    render_mpr_slice_rgba, render_volume_3d_rgba,
 };
 use orthocraft_render::{VolumeRenderParams, VolumeViewportCallback, remove_volume, upload_volume};
 
@@ -185,6 +186,7 @@ pub struct DicomUiState {
     pub window_width: f32,
     pub window_level: f32,
     pub pano_slab_mm: f64,
+    pub pano_projection: PanoramicProjectionMode,
     pub arch_curve_mm: Vec<[f64; 2]>,
     pub dragging_curve_pt: Option<usize>,
     pub show_crosshair: bool,
@@ -242,6 +244,7 @@ impl Default for DicomUiState {
             window_width: w,
             window_level: l,
             pano_slab_mm: 8.0,
+            pano_projection: PanoramicProjectionMode::Mip,
             arch_curve_mm: Vec::new(),
             dragging_curve_pt: None,
             show_crosshair: true,
@@ -475,10 +478,11 @@ impl DicomUiState {
             self.dirty_sagittal = false;
         }
         if !self.quadrant4_3d && self.dirty_pano {
-            let (w, h, rgba) = reconstruct_panoramic_mip_rgba(
+            let (w, h, rgba) = reconstruct_panoramic_rgba(
                 vol,
                 &self.arch_curve_mm,
                 self.pano_slab_mm,
+                self.pano_projection,
                 self.window_width,
                 self.window_level,
             );
@@ -680,22 +684,47 @@ pub fn draw_dicom_side_panel(
                         &mut dicom.show_pano_curve,
                         "Mostrar curva panorámica (Axial)",
                     );
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut dicom.pano_slab_mm, 1.0..=24.0)
-                                .text("Grosor OPG")
-                                .suffix(" mm"),
-                        )
-                        .changed()
-                    {
-                        dicom.dirty_pano = true;
-                    }
-                    if ui.small_button("Restablecer curva OPG").clicked()
-                        && let Some(ref vol) = dicom.volume
-                    {
-                        dicom.arch_curve_mm = vol.default_panoramic_curve_mm();
-                        dicom.dirty_pano = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut dicom.pano_slab_mm, 1.0..=24.0)
+                                    .text("Grosor OPG")
+                                    .suffix(" mm"),
+                            )
+                            .changed()
+                        {
+                            dicom.dirty_pano = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Proyección:").size(11.0).color(TEXT_MUTED));
+                        for proj in PanoramicProjectionMode::ALL {
+                            if ui
+                                .selectable_label(dicom.pano_projection == proj, proj.label())
+                                .clicked()
+                            {
+                                dicom.pano_projection = proj;
+                                dicom.dirty_pano = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Restablecer curva OPG").clicked()
+                            && let Some(ref vol) = dicom.volume
+                        {
+                            dicom.arch_curve_mm = vol.default_panoramic_curve_mm();
+                            dicom.dirty_pano = true;
+                            dicom.dirty_cross = true;
+                        }
+                        if ui.small_button("Auto-arco").clicked()
+                            && let Some(ref vol) = dicom.volume
+                            && let Some(auto_curve) = estimate_auto_arch_curve_mm(vol)
+                        {
+                            dicom.arch_curve_mm = auto_curve;
+                            dicom.dirty_pano = true;
+                            dicom.dirty_cross = true;
+                        }
+                    });
                 });
 
             ui.add_space(10.0);
@@ -1561,7 +1590,11 @@ pub fn draw_dicom_workspace(
         ui.painter().text(
             quadrants[3].min + Vec2::new(8.0, 6.0),
             egui::Align2::LEFT_TOP,
-            format!("Panorámica curva (MIP {:.0} mm)", dicom.pano_slab_mm),
+            format!(
+                "Panorámica curva ({} {:.0} mm)",
+                dicom.pano_projection.label(),
+                dicom.pano_slab_mm
+            ),
             egui::FontId::proportional(11.5),
             ACCENT_EMERALD,
         );

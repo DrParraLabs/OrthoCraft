@@ -37,6 +37,8 @@ Every default numerical constant and algorithm in OrthoCraft is traced to its pr
   - Kabsch W. *A solution for the best rotation to relate two sets of vectors*. Acta Crystallogr A. 1976;32(5):922–923.
 - **Trimmed ICP**
   - Chetverikov D, Svirko D, Stepanov D, Krsek P. *The Trimmed Iterative Closest Point algorithm*. ICPR 2002;3:545–548.
+- **Curved Planar Reformation (CBCT Panoramic / CPR Design Reference)**
+  - **DenCT** (web-based dental CBCT viewer, MIT License, Zoltán Dul). Referenced purely as a **methodological/design reference** (density-proportional slab sampling, MIP vs. Mean projection modes, heuristic radial bone-peak auto-arch estimation, arc-length resampled cross-section verification). All algorithms in `orthocraft-dicom` are independently implemented in Rust.
 
 ## 4. Optional External AI Models & Datasets
 
