@@ -854,26 +854,48 @@ pub fn reconstruct_panoramic_rgba(
 /// right → front → left to match [`DicomVolume::default_panoramic_curve_mm`]).
 ///
 /// Method (no ML / no extra dependencies):
-/// 1. Axial thin-slab MIP over the mid-volume dental band.
+/// 1. Axial thin-slab MIP over the mid-volume dental band (or `focal_z_idx ± slab_half_mm`
+///    via [`estimate_auto_arch_curve_at_z_mm`]).
 /// 2. Adaptive HU threshold to isolate bone/tooth voxels.
 /// 3. HU-weighted centroid `(cx, cy)` of the bone map.
-/// 4. Radial sweep keeping the radius of the bone peak along each ray.
+/// 4. Radial sweep over ±115° (230° total) keeping the radius of the bone peak along each ray.
 /// 5. Smoothing of the radial profile (moving average).
 /// 6. Arc-length resampling to 7 control points inside volume bounds.
 ///
 /// Returns `None` when no reliable dental arch band is found (e.g., empty/edentulous volume
 /// or severe artifacts) so callers can silently preserve the current template curve.
 pub fn estimate_auto_arch_curve_mm(vol: &DicomVolume) -> Option<Vec<[f64; 2]>> {
+    estimate_auto_arch_curve_at_z_mm(vol, None, 6.0)
+}
+
+/// Variant of [`estimate_auto_arch_curve_mm`] centered on a specific axial slice `focal_z_idx`
+/// with half-thickness `slab_half_mm` (default 6.0 mm). When `focal_z_idx` is `None`, projects
+/// the mid-volume dental band (`35%..65%` of `nz`).
+pub fn estimate_auto_arch_curve_at_z_mm(
+    vol: &DicomVolume,
+    focal_z_idx: Option<usize>,
+    slab_half_mm: f64,
+) -> Option<Vec<[f64; 2]>> {
     let [nx, ny, nz] = vol.dims;
     if nx < 8 || ny < 8 || nz < 4 {
         return None;
     }
-    let [sx, sy, _] = vol.spacing_mm;
+    let [sx, sy, sz] = vol.spacing_mm;
     let [w_mm, h_mm, _] = vol.size_mm();
 
-    // 1. Axial MIP over mid-volume slab (dental band ~35%..65% of height)
-    let z0 = (nz as f64 * 0.35).floor() as usize;
-    let z1 = ((nz as f64 * 0.65).ceil() as usize).clamp(z0 + 1, nz);
+    // 1. Axial MIP over focal Z ± slab_half_mm (or mid-volume ~35%..65% if unspecified)
+    let (z0, z1) = match focal_z_idx {
+        Some(kz) => {
+            let kc = kz.min(nz - 1);
+            let k_half = (slab_half_mm.max(0.5) / sz.max(1e-6)).round() as usize;
+            (kc.saturating_sub(k_half), (kc + k_half + 1).min(nz))
+        }
+        None => {
+            let lo = (nz as f64 * 0.35).floor() as usize;
+            let hi = ((nz as f64 * 0.65).ceil() as usize).clamp(lo + 1, nz);
+            (lo, hi)
+        }
+    };
     let mut mip = vec![-1000.0_f32; nx * ny];
     for z in z0..z1 {
         let base = z * nx * ny;
@@ -917,9 +939,9 @@ pub fn estimate_auto_arch_curve_mm(vol: &DicomVolume) -> Option<Vec<[f64; 2]>> {
     let cx = cx_sum / w_sum;
     let cy = cy_sum / w_sum;
 
-    // 4. Radial sweep right → front → left (matching default_panoramic_curve_mm convention:
-    //    dir = [sin(ang), -cos(ang)], ang ∈ [-0.48π, +0.48π])
-    const N_RAYS: usize = 37;
+    // 4. Radial sweep right → front → left across ±115° (230° total) to cover posterior molars
+    const N_RAYS: usize = 47;
+    let half_span_rad = 115.0_f64.to_radians();
     let step_mm = sx.min(sy).max(0.25) * 0.6;
     let r_min = (w_mm.min(h_mm) * 0.06).max(2.0);
     let r_max = w_mm.hypot(h_mm) * 0.46;
@@ -928,7 +950,7 @@ pub fn estimate_auto_arch_curve_mm(vol: &DicomVolume) -> Option<Vec<[f64; 2]>> {
     let mut valid_count = 0usize;
     for (i, slot) in raw_r.iter_mut().enumerate() {
         let t = (i as f64) / ((N_RAYS - 1) as f64) * 2.0 - 1.0;
-        let ang = t * (std::f64::consts::PI * 0.48);
+        let ang = t * half_span_rad;
         let dx = ang.sin();
         let dy = -ang.cos();
 
@@ -999,7 +1021,7 @@ pub fn estimate_auto_arch_curve_mm(vol: &DicomVolume) -> Option<Vec<[f64; 2]>> {
         .enumerate()
         .map(|(i, &r)| {
             let t = (i as f64) / ((N_RAYS - 1) as f64) * 2.0 - 1.0;
-            let ang = t * (std::f64::consts::PI * 0.48);
+            let ang = t * half_span_rad;
             let px = (cx + ang.sin() * r).clamp(margin_x, (w_mm - margin_x).max(margin_x));
             let py = (cy - ang.cos() * r).clamp(margin_y, (h_mm - margin_y).max(margin_y));
             [px, py]
@@ -1703,5 +1725,9 @@ mod tests {
             mean_y(&auto_pts),
             mean_y(&default_pts)
         );
+
+        // Focal Z targeting: finds arch on slice inside dental band, returns None on empty outer slice
+        assert!(estimate_auto_arch_curve_at_z_mm(&shifted, Some(24), 6.0).is_some());
+        assert!(estimate_auto_arch_curve_at_z_mm(&shifted, Some(2), 4.0).is_none());
     }
 }

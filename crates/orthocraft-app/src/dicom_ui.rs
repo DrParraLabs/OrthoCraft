@@ -8,7 +8,7 @@ use egui_wgpu::{Callback, RenderState};
 use orthocraft_core::{ArchKind, MeshBvh, TriangleMesh, trimmed_icp};
 use orthocraft_dicom::{
     AirwayAnalysis, DicomVolume, MprPlane, PanoramicProjectionMode, VolumeRenderMode, WindowPreset,
-    compute_airway_analysis, estimate_auto_arch_curve_mm, eval_catmull_rom_2d,
+    compute_airway_analysis, estimate_auto_arch_curve_at_z_mm, eval_catmull_rom_2d,
     extract_cbct_surface_points, generate_demo_cbct, load_dicom_path,
     panoramic_curve_point_and_normal, reconstruct_cross_section_rgba, reconstruct_panoramic_rgba,
     render_mpr_slice_rgba, render_volume_3d_rgba,
@@ -716,9 +716,13 @@ pub fn draw_dicom_side_panel(
                             dicom.dirty_pano = true;
                             dicom.dirty_cross = true;
                         }
-                        if ui.small_button("Auto-arco").clicked()
+                        if ui
+                            .small_button("Auto-arco")
+                            .on_hover_text("Estima la curva desde el corte Axial actual ±6 mm")
+                            .clicked()
                             && let Some(ref vol) = dicom.volume
-                            && let Some(auto_curve) = estimate_auto_arch_curve_mm(vol)
+                            && let Some(auto_curve) =
+                                estimate_auto_arch_curve_at_z_mm(vol, Some(dicom.axial_idx), 6.0)
                         {
                             dicom.arch_curve_mm = auto_curve;
                             dicom.dirty_pano = true;
