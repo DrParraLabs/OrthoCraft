@@ -4,10 +4,91 @@ use eframe::egui::{
     self, Color32, ColorImage, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, TextureHandle,
     TextureOptions, Ui, Vec2,
 };
+use egui_wgpu::{Callback, RenderState};
+use orthocraft_core::{ArchKind, MeshBvh, TriangleMesh, trimmed_icp};
 use orthocraft_dicom::{
-    DicomVolume, MprPlane, VolumeRenderMode, WindowPreset, eval_catmull_rom_2d, generate_demo_cbct,
-    load_dicom_path, reconstruct_panoramic_mip_rgba, render_mpr_slice_rgba, render_volume_3d_rgba,
+    AirwayAnalysis, DicomVolume, MprPlane, VolumeRenderMode, WindowPreset, compute_airway_analysis,
+    eval_catmull_rom_2d, extract_cbct_surface_points, generate_demo_cbct, load_dicom_path,
+    panoramic_curve_point_and_normal, reconstruct_cross_section_rgba,
+    reconstruct_panoramic_mip_rgba, render_mpr_slice_rgba, render_volume_3d_rgba,
 };
+use orthocraft_render::{VolumeRenderParams, VolumeViewportCallback, remove_volume, upload_volume};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DicomToolMode {
+    #[default]
+    Navigate,
+    MeasureMm,
+    MeasureAngle,
+}
+
+#[derive(Debug, Clone)]
+pub struct DicomMeasure2D {
+    pub plane: MprPlane,
+    pub pts_mm: Vec<[f64; 2]>,
+}
+
+impl DicomMeasure2D {
+    pub fn display_value(&self) -> Option<String> {
+        match self.pts_mm.len() {
+            2 => {
+                let dx = self.pts_mm[1][0] - self.pts_mm[0][0];
+                let dy = self.pts_mm[1][1] - self.pts_mm[0][1];
+                Some(format!("{:.2} mm", (dx * dx + dy * dy).sqrt()))
+            }
+            3 => {
+                let a = [
+                    self.pts_mm[0][0] - self.pts_mm[1][0],
+                    self.pts_mm[0][1] - self.pts_mm[1][1],
+                ];
+                let b = [
+                    self.pts_mm[2][0] - self.pts_mm[1][0],
+                    self.pts_mm[2][1] - self.pts_mm[1][1],
+                ];
+                let la = (a[0] * a[0] + a[1] * a[1]).sqrt();
+                let lb = (b[0] * b[0] + b[1] * b[1]).sqrt();
+                if la < 1e-6 || lb < 1e-6 {
+                    return None;
+                }
+                let cos_t = ((a[0] * b[0] + a[1] * b[1]) / (la * lb)).clamp(-1.0, 1.0);
+                Some(format!("{:.1}°", cos_t.acos().to_degrees()))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn draw_slice_measurements(
+    painter: &egui::Painter,
+    plane: MprPlane,
+    measures: &[DicomMeasure2D],
+    pending: Option<&DicomMeasure2D>,
+    to_screen: impl Fn([f64; 2]) -> Pos2,
+) {
+    for m in measures.iter().chain(pending) {
+        if m.plane != plane || m.pts_mm.is_empty() {
+            continue;
+        }
+        let spts: Vec<Pos2> = m.pts_mm.iter().map(|&p| to_screen(p)).collect();
+        for w in spts.windows(2) {
+            painter.line_segment([w[0], w[1]], Stroke::new(2.0, ACCENT_AMBER));
+        }
+        for &sp in &spts {
+            painter.circle_filled(sp, 3.5, ACCENT_AMBER);
+            painter.circle_stroke(sp, 4.5, Stroke::new(1.0, Color32::WHITE));
+        }
+        if let Some(txt) = m.display_value() {
+            let anchor = *spts.last().unwrap() + Vec2::new(6.0, -8.0);
+            painter.text(
+                anchor,
+                egui::Align2::LEFT_BOTTOM,
+                txt,
+                egui::FontId::proportional(11.0),
+                ACCENT_AMBER,
+            );
+        }
+    }
+}
 
 use crate::theme::{
     ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED,
@@ -117,6 +198,16 @@ pub struct DicomUiState {
     pub vol_pan_mm: [f32; 2],
     pub vol_thresh_offset: f32,
     pub vol_is_dragging: bool,
+    pub clip_min: [f32; 3],
+    pub clip_max: [f32; 3],
+    pub cross_pos_frac: f64,
+    pub cross_width_mm: f64,
+    pub airway_result: Option<AirwayAnalysis>,
+    pub tool_mode: DicomToolMode,
+    pub pending_measure: Option<DicomMeasure2D>,
+    pub measurements: Vec<DicomMeasure2D>,
+    pub icp_target_arch: ArchKind,
+    pub icp_status: Option<String>,
     view_axial: SliceView2D,
     view_coronal: SliceView2D,
     view_sagittal: SliceView2D,
@@ -128,11 +219,14 @@ pub struct DicomUiState {
     tex_coronal: Option<TextureHandle>,
     tex_sagittal: Option<TextureHandle>,
     tex_pano: Option<TextureHandle>,
+    tex_cross: Option<TextureHandle>,
     tex_vol3d: Option<TextureHandle>,
+    gpu_uploaded: bool,
     dirty_axial: bool,
     dirty_coronal: bool,
     dirty_sagittal: bool,
     dirty_pano: bool,
+    dirty_cross: bool,
     dirty_vol3d: bool,
 }
 
@@ -161,6 +255,16 @@ impl Default for DicomUiState {
             vol_pan_mm: [0.0, 0.0],
             vol_thresh_offset: 0.0,
             vol_is_dragging: false,
+            clip_min: [0.0, 0.0, 0.0],
+            clip_max: [1.0, 1.0, 1.0],
+            cross_pos_frac: 0.5,
+            cross_width_mm: 24.0,
+            airway_result: None,
+            tool_mode: DicomToolMode::Navigate,
+            pending_measure: None,
+            measurements: Vec::new(),
+            icp_target_arch: ArchKind::Upper,
+            icp_status: None,
             view_axial: SliceView2D::default(),
             view_coronal: SliceView2D::default(),
             view_sagittal: SliceView2D::default(),
@@ -170,11 +274,14 @@ impl Default for DicomUiState {
             tex_coronal: None,
             tex_sagittal: None,
             tex_pano: None,
+            tex_cross: None,
             tex_vol3d: None,
+            gpu_uploaded: false,
             dirty_axial: true,
             dirty_coronal: true,
             dirty_sagittal: true,
             dirty_pano: true,
+            dirty_cross: true,
             dirty_vol3d: true,
         }
     }
@@ -192,9 +299,17 @@ impl DicomUiState {
         self.tex_coronal = None;
         self.tex_sagittal = None;
         self.tex_pano = None;
+        self.tex_cross = None;
         self.tex_vol3d = None;
+        self.gpu_uploaded = false;
         self.vol_is_dragging = false;
         self.maximized_quadrant = None;
+        self.clip_min = [0.0, 0.0, 0.0];
+        self.clip_max = [1.0, 1.0, 1.0];
+        self.airway_result = None;
+        self.pending_measure = None;
+        self.measurements.clear();
+        self.icp_status = None;
         self.view_axial = SliceView2D::default();
         self.view_coronal = SliceView2D::default();
         self.view_sagittal = SliceView2D::default();
@@ -213,6 +328,7 @@ impl DicomUiState {
         ));
         self.status_is_error = false;
         self.volume = Some(vol);
+        self.gpu_uploaded = false;
         self.mark_all_dirty();
     }
 
@@ -235,7 +351,86 @@ impl DicomUiState {
         self.dirty_coronal = true;
         self.dirty_sagittal = true;
         self.dirty_pano = true;
+        self.dirty_cross = true;
         self.dirty_vol3d = true;
+    }
+
+    pub fn align_stl_to_cbct(&mut self, arch_mesh: &TriangleMesh) {
+        let Some(ref vol) = self.volume else {
+            self.icp_status = Some("Carga primero un CBCT / DICOM.".into());
+            return;
+        };
+        let range = (vol.max_hu as f32 - vol.min_hu as f32).max(1.0);
+        let thr_enamel = (vol.min_hu as f32 + range * 0.62).clamp(600.0, 1800.0);
+        let surf_pts = extract_cbct_surface_points(vol, thr_enamel, 2400);
+        if surf_pts.len() < 40 {
+            self.icp_status = Some("No se encontraron suficientes puntos óseos/dentales.".into());
+            return;
+        }
+        let mut cbct_pos = Vec::with_capacity(surf_pts.len() * 3);
+        let mut cbct_idx = Vec::with_capacity(surf_pts.len() * 3);
+        let e = vol.spacing_mm[0].max(0.25) * 0.5;
+        for (i, &[x, y, z]) in surf_pts.iter().enumerate() {
+            let b = (i * 3) as u32;
+            cbct_pos.push(glam::DVec3::new(x, y, z));
+            cbct_pos.push(glam::DVec3::new(x + e, y, z));
+            cbct_pos.push(glam::DVec3::new(x, y + e, z));
+            cbct_idx.extend_from_slice(&[b, b + 1, b + 2]);
+        }
+        let Ok(cbct_mesh) = TriangleMesh::from_indexed("CBCT_Surface", cbct_pos, cbct_idx) else {
+            self.icp_status = Some("No se pudo construir malla proxy del CBCT.".into());
+            return;
+        };
+        let cbct_bvh = MeshBvh::build(&cbct_mesh);
+        let res = trimmed_icp(
+            arch_mesh,
+            &cbct_mesh,
+            &cbct_bvh,
+            glam::DMat4::IDENTITY,
+            orthocraft_core::IcpConfig {
+                trim_ratio: 0.70,
+                max_iterations: 20,
+                ..Default::default()
+            },
+        );
+        match res {
+            Some(icp) => {
+                self.icp_status = Some(format!(
+                    "✓ ICP STL→CBCT ({}): RMSE {:.2} mm · {} pts ({} iter.)",
+                    self.icp_target_arch.label(),
+                    icp.rmse_mm,
+                    surf_pts.len(),
+                    icp.iterations
+                ));
+            }
+            None => {
+                self.icp_status = Some("ICP no convergió; alinea manualmente el origen.".into());
+            }
+        }
+    }
+
+    pub fn add_measure_click(&mut self, plane: MprPlane, pt_mm: [f64; 2]) {
+        let needed = match self.tool_mode {
+            DicomToolMode::MeasureMm => 2,
+            DicomToolMode::MeasureAngle => 3,
+            DicomToolMode::Navigate => return,
+        };
+        let entry = self.pending_measure.get_or_insert_with(|| DicomMeasure2D {
+            plane,
+            pts_mm: Vec::new(),
+        });
+        if entry.plane != plane {
+            *entry = DicomMeasure2D {
+                plane,
+                pts_mm: vec![pt_mm],
+            };
+            return;
+        }
+        entry.pts_mm.push(pt_mm);
+        if entry.pts_mm.len() >= needed {
+            let done = self.pending_measure.take().unwrap();
+            self.measurements.push(done);
+        }
     }
 
     fn ensure_textures(&mut self, ctx: &egui::Context) {
@@ -291,7 +486,20 @@ impl DicomUiState {
             self.tex_pano = Some(ctx.load_texture("cbct_pano", img, TextureOptions::LINEAR));
             self.dirty_pano = false;
         }
-        if self.quadrant4_3d && self.dirty_vol3d {
+        if self.dirty_cross {
+            let (w, h, rgba) = reconstruct_cross_section_rgba(
+                vol,
+                &self.arch_curve_mm,
+                self.cross_pos_frac,
+                self.cross_width_mm,
+                self.window_width,
+                self.window_level,
+            );
+            let img = ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+            self.tex_cross = Some(ctx.load_texture("cbct_cross", img, TextureOptions::LINEAR));
+            self.dirty_cross = false;
+        }
+        if self.quadrant4_3d && !self.gpu_uploaded && self.dirty_vol3d {
             let res = if self.vol_is_dragging {
                 172
             } else if self.maximized_quadrant == Some(3) {
@@ -317,7 +525,12 @@ impl DicomUiState {
     }
 }
 
-pub fn draw_dicom_side_panel(ui: &mut Ui, dicom: &mut DicomUiState) {
+pub fn draw_dicom_side_panel(
+    ui: &mut Ui,
+    dicom: &mut DicomUiState,
+    upper_mesh: Option<&TriangleMesh>,
+    lower_mesh: Option<&TriangleMesh>,
+) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.label(RichText::new("CBCT / DICOM").strong().size(15.0));
         ui.label(
@@ -568,6 +781,198 @@ pub fn draw_dicom_side_panel(ui: &mut Ui, dicom: &mut DicomUiState) {
                                 .size(10.0)
                                 .color(TEXT_MUTED),
                         );
+                        if dicom.vol_mode == VolumeRenderMode::BoneDensity {
+                            ui.label(
+                                RichText::new("■ Azul D4  ■ Verde D3  ■ Amarillo D2  ■ Rojo D1/Esmalte")
+                                    .size(10.0)
+                                    .color(ACCENT_TEAL),
+                            );
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Planos de corte 3D (Clip Box)").strong().size(11.0));
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("X:").size(10.5).color(TEXT_MUTED));
+                            ui.add(egui::Slider::new(&mut dicom.clip_min[0], 0.0..=0.95).show_value(false));
+                            ui.add(egui::Slider::new(&mut dicom.clip_max[0], 0.05..=1.0).show_value(false));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Y:").size(10.5).color(TEXT_MUTED));
+                            ui.add(egui::Slider::new(&mut dicom.clip_min[1], 0.0..=0.95).show_value(false));
+                            ui.add(egui::Slider::new(&mut dicom.clip_max[1], 0.05..=1.0).show_value(false));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Z:").size(10.5).color(TEXT_MUTED));
+                            ui.add(egui::Slider::new(&mut dicom.clip_min[2], 0.0..=0.95).show_value(false));
+                            ui.add(egui::Slider::new(&mut dicom.clip_max[2], 0.05..=1.0).show_value(false));
+                        });
+                        if ui.small_button("Resetear cortes").clicked() {
+                            dicom.clip_min = [0.0, 0.0, 0.0];
+                            dicom.clip_max = [1.0, 1.0, 1.0];
+                        }
+                    }
+                });
+
+            ui.add_space(10.0);
+
+            ui.label(RichText::new("Corte transversal (Cross-Section)").strong().size(12.5));
+            egui::Frame::NONE
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut dicom.cross_pos_frac, 0.0..=1.0)
+                                .text("Posición")
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                        )
+                        .changed()
+                    {
+                        dicom.dirty_cross = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut dicom.cross_width_mm, 10.0..=45.0)
+                                .text("Ancho")
+                                .suffix(" mm"),
+                        )
+                        .changed()
+                    {
+                        dicom.dirty_cross = true;
+                    }
+                    if let Some(ref tex) = dicom.tex_cross {
+                        let avail_w = ui.available_width().clamp(120.0, 260.0);
+                        let sz = tex.resolution_vec2();
+                        let aspect = sz.y / sz.x.max(1.0);
+                        let h = (avail_w * aspect).clamp(90.0, 190.0);
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(avail_w, h)));
+                    }
+                });
+
+            ui.add_space(10.0);
+
+            ui.label(RichText::new("Análisis de vía aérea").strong().size(12.5));
+            egui::Frame::NONE
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    if ui.button("Calcular vía aérea").clicked()
+                        && let Some(ref vol) = dicom.volume
+                    {
+                        dicom.airway_result =
+                            Some(compute_airway_analysis(vol, 0.15, 0.85, -450.0));
+                    }
+                    if let Some(ref aw) = dicom.airway_result {
+                        ui.label(
+                            RichText::new(format!(
+                                "Volumen: {:.2} cm³ · Área mín.: {:.1} mm²",
+                                aw.volume_cm3, aw.min_area_mm2
+                            ))
+                            .size(11.0)
+                            .color(ACCENT_TEAL),
+                        );
+                        if ui
+                            .small_button(format!(
+                                "Ir a zona más estrecha (corte {})",
+                                aw.min_area_slice_z + 1
+                            ))
+                            .clicked()
+                        {
+                            dicom.axial_idx = aw.min_area_slice_z;
+                            dicom.dirty_axial = true;
+                        }
+                    }
+                });
+
+            ui.add_space(10.0);
+
+            ui.label(RichText::new("Mediciones (mm / °)").strong().size(12.5));
+            egui::Frame::NONE
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut dicom.tool_mode,
+                            DicomToolMode::Navigate,
+                            "Navegar",
+                        );
+                        ui.selectable_value(
+                            &mut dicom.tool_mode,
+                            DicomToolMode::MeasureMm,
+                            "Regla (mm)",
+                        );
+                        ui.selectable_value(
+                            &mut dicom.tool_mode,
+                            DicomToolMode::MeasureAngle,
+                            "Ángulo (°)",
+                        );
+                    });
+                    let mut remove_i = None;
+                    for (i, m) in dicom.measurements.iter().enumerate() {
+                        if let Some(val) = m.display_value() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("{}: {val}", m.plane.label()))
+                                        .size(11.0)
+                                        .color(ACCENT_AMBER),
+                                );
+                                if ui.small_button("✕").clicked() {
+                                    remove_i = Some(i);
+                                }
+                            });
+                        }
+                    }
+                    if let Some(i) = remove_i {
+                        dicom.measurements.remove(i);
+                    }
+                    if !dicom.measurements.is_empty() && ui.small_button("Limpiar mediciones").clicked() {
+                        dicom.measurements.clear();
+                        dicom.pending_measure = None;
+                    }
+                });
+
+            ui.add_space(10.0);
+
+            ui.label(RichText::new("Superposición STL + CBCT (ICP)").strong().size(12.5));
+            egui::Frame::NONE
+                .fill(BG_CARD)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(&mut dicom.icp_target_arch, ArchKind::Upper, "Superior");
+                        ui.radio_value(&mut dicom.icp_target_arch, ArchKind::Lower, "Inferior");
+                    });
+                    let target_mesh = match dicom.icp_target_arch {
+                        ArchKind::Upper => upper_mesh,
+                        ArchKind::Lower => lower_mesh,
+                    };
+                    if ui
+                        .add_enabled(
+                            target_mesh.is_some(),
+                            egui::Button::new("Alinear STL sobre CBCT (ICP)"),
+                        )
+                        .clicked()
+                        && let Some(m) = target_mesh
+                    {
+                        dicom.align_stl_to_cbct(m);
+                    }
+                    if target_mesh.is_none() {
+                        ui.label(
+                            RichText::new("Carga primero un STL en la pestaña Modelos 3D.")
+                                .size(10.0)
+                                .color(TEXT_MUTED),
+                        );
+                    }
+                    if let Some(ref st) = dicom.icp_status {
+                        ui.label(RichText::new(st).size(10.5).color(ACCENT_EMERALD));
                     }
                 });
 
@@ -592,9 +997,16 @@ fn fit_image_rect(bounds: Rect, tex_size: Vec2) -> Rect {
     Rect::from_center_size(inner.center(), size)
 }
 
-pub fn draw_dicom_workspace(ui: &mut Ui, dicom: &mut DicomUiState) {
+pub fn draw_dicom_workspace(
+    ui: &mut Ui,
+    dicom: &mut DicomUiState,
+    wgpu_state: Option<&RenderState>,
+) {
     let ctx = ui.ctx().clone();
     if dicom.volume.is_none() {
+        if let Some(rs) = wgpu_state {
+            remove_volume(rs);
+        }
         ui.centered_and_justified(|ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(120.0);
@@ -638,10 +1050,23 @@ pub fn draw_dicom_workspace(ui: &mut Ui, dicom: &mut DicomUiState) {
         return;
     }
 
+    // Lazily upload volume to GPU once for 60fps native-resolution 3D raymarching
+    if dicom.quadrant4_3d
+        && !dicom.gpu_uploaded
+        && let (Some(rs), Some(vol)) = (wgpu_state, dicom.volume.as_ref())
+    {
+        dicom.gpu_uploaded = upload_volume(rs, vol);
+    }
     dicom.ensure_textures(&ctx);
-    let (dims, size_mm) = {
+    let (dims, size_mm, spacing_mm, min_hu, max_hu) = {
         let vol = dicom.volume.as_ref().unwrap();
-        (vol.dims, vol.size_mm())
+        (
+            vol.dims,
+            vol.size_mm(),
+            vol.spacing_mm,
+            vol.min_hu as f32,
+            vol.max_hu as f32,
+        )
     };
     let [nx, ny, nz] = dims;
 
@@ -674,9 +1099,8 @@ pub fn draw_dicom_workspace(ui: &mut Ui, dicom: &mut DicomUiState) {
         }
     }
 
-    let show_q = |idx: usize| -> bool {
-        dicom.maximized_quadrant.is_none() || dicom.maximized_quadrant == Some(idx)
-    };
+    let max_q = dicom.maximized_quadrant;
+    let show_q = |idx: usize| -> bool { max_q.is_none() || max_q == Some(idx) };
 
     let painter = ui.painter();
     for (idx, &q) in quadrants.iter().enumerate() {
@@ -748,6 +1172,17 @@ pub fn draw_dicom_workspace(ui: &mut Ui, dicom: &mut DicomUiState) {
                 ax_painter.circle_filled(sp, 4.5, ACCENT_EMERALD);
                 ax_painter.circle_stroke(sp, 5.5, Stroke::new(1.0, Color32::WHITE));
             }
+            if let Some((p, n)) =
+                panoramic_curve_point_and_normal(&dicom.arch_curve_mm, dicom.cross_pos_frac)
+            {
+                let hw = dicom.cross_width_mm * 0.5;
+                let a = [p[0] - n[0] * hw, p[1] - n[1] * hw];
+                let b = [p[0] + n[0] * hw, p[1] + n[1] * hw];
+                ax_painter.line_segment(
+                    [to_screen(a), to_screen(b)],
+                    Stroke::new(2.0, Color32::from_rgb(250, 204, 21)),
+                );
+            }
         }
 
         let (down, pressed, hover_pos) = ui.input(|i| {
@@ -788,17 +1223,29 @@ pub fn draw_dicom_workspace(ui: &mut Ui, dicom: &mut DicomUiState) {
         {
             dicom.arch_curve_mm[i] = to_mm(p);
             dicom.dirty_pano = true;
+            dicom.dirty_cross = true;
         } else if resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
             && img_rect.contains(p)
         {
-            let u = ((p.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0);
-            let v = ((p.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0);
-            dicom.sagittal_idx = (u * (nx.saturating_sub(1) as f32)).round() as usize;
-            dicom.coronal_idx = (v * (ny.saturating_sub(1) as f32)).round() as usize;
-            dicom.dirty_sagittal = true;
-            dicom.dirty_coronal = true;
+            if dicom.tool_mode == DicomToolMode::Navigate {
+                let u = ((p.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0);
+                let v = ((p.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0);
+                dicom.sagittal_idx = (u * (nx.saturating_sub(1) as f32)).round() as usize;
+                dicom.coronal_idx = (v * (ny.saturating_sub(1) as f32)).round() as usize;
+                dicom.dirty_sagittal = true;
+                dicom.dirty_coronal = true;
+            } else {
+                dicom.add_measure_click(MprPlane::Axial, to_mm(p));
+            }
         }
+        draw_slice_measurements(
+            &ax_painter,
+            MprPlane::Axial,
+            &dicom.measurements,
+            dicom.pending_measure.as_ref(),
+            to_screen,
+        );
 
         ax_painter.text(
             quadrants[0].min + Vec2::new(8.0, 6.0),
@@ -859,11 +1306,30 @@ pub fn draw_dicom_workspace(ui: &mut Ui, dicom: &mut DicomUiState) {
         {
             let u = ((p.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0);
             let v = ((p.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0);
-            dicom.sagittal_idx = (u * (nx.saturating_sub(1) as f32)).round() as usize;
-            dicom.axial_idx = ((1.0 - v) * (nz.saturating_sub(1) as f32)).round() as usize;
-            dicom.dirty_sagittal = true;
-            dicom.dirty_axial = true;
+            if dicom.tool_mode == DicomToolMode::Navigate {
+                dicom.sagittal_idx = (u * (nx.saturating_sub(1) as f32)).round() as usize;
+                dicom.axial_idx = ((1.0 - v) * (nz.saturating_sub(1) as f32)).round() as usize;
+                dicom.dirty_sagittal = true;
+                dicom.dirty_axial = true;
+            } else {
+                dicom.add_measure_click(
+                    MprPlane::Coronal,
+                    [u as f64 * size_mm[0], v as f64 * size_mm[2]],
+                );
+            }
         }
+        draw_slice_measurements(
+            &cor_painter,
+            MprPlane::Coronal,
+            &dicom.measurements,
+            dicom.pending_measure.as_ref(),
+            |xy| {
+                Pos2::new(
+                    img_rect.min.x + (xy[0] / size_mm[0].max(1e-6)) as f32 * img_rect.width(),
+                    img_rect.min.y + (xy[1] / size_mm[2].max(1e-6)) as f32 * img_rect.height(),
+                )
+            },
+        );
         cor_painter.text(
             quadrants[1].min + Vec2::new(8.0, 6.0),
             egui::Align2::LEFT_TOP,
@@ -924,11 +1390,30 @@ pub fn draw_dicom_workspace(ui: &mut Ui, dicom: &mut DicomUiState) {
         {
             let u = ((p.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0);
             let v = ((p.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0);
-            dicom.coronal_idx = (u * (ny.saturating_sub(1) as f32)).round() as usize;
-            dicom.axial_idx = ((1.0 - v) * (nz.saturating_sub(1) as f32)).round() as usize;
-            dicom.dirty_coronal = true;
-            dicom.dirty_axial = true;
+            if dicom.tool_mode == DicomToolMode::Navigate {
+                dicom.coronal_idx = (u * (ny.saturating_sub(1) as f32)).round() as usize;
+                dicom.axial_idx = ((1.0 - v) * (nz.saturating_sub(1) as f32)).round() as usize;
+                dicom.dirty_coronal = true;
+                dicom.dirty_axial = true;
+            } else {
+                dicom.add_measure_click(
+                    MprPlane::Sagittal,
+                    [u as f64 * size_mm[1], v as f64 * size_mm[2]],
+                );
+            }
         }
+        draw_slice_measurements(
+            &sag_painter,
+            MprPlane::Sagittal,
+            &dicom.measurements,
+            dicom.pending_measure.as_ref(),
+            |xy| {
+                Pos2::new(
+                    img_rect.min.x + (xy[0] / size_mm[1].max(1e-6)) as f32 * img_rect.width(),
+                    img_rect.min.y + (xy[1] / size_mm[2].max(1e-6)) as f32 * img_rect.height(),
+                )
+            },
+        );
         sag_painter.text(
             quadrants[2].min + Vec2::new(8.0, 6.0),
             egui::Align2::LEFT_TOP,
@@ -1015,7 +1500,34 @@ pub fn draw_dicom_workspace(ui: &mut Ui, dicom: &mut DicomUiState) {
             dicom.vol_is_dragging = false;
             dicom.dirty_vol3d = true;
         }
-        if let Some(ref tex) = dicom.tex_vol3d {
+        if dicom.gpu_uploaded && wgpu_state.is_some() {
+            let ppp = ui.ctx().pixels_per_point();
+            let qrect = quadrants[3];
+            let vw = (qrect.width() * ppp).round().max(1.0) as u32;
+            let vh = (qrect.height() * ppp).round().max(1.0) as u32;
+            let cb = VolumeViewportCallback {
+                params: VolumeRenderParams {
+                    mode: dicom.vol_mode,
+                    yaw_rad: dicom.vol_yaw,
+                    pitch_rad: dicom.vol_pitch,
+                    zoom: dicom.vol_zoom,
+                    pan_mm: dicom.vol_pan_mm,
+                    threshold_offset_hu: dicom.vol_thresh_offset,
+                    clip_min: dicom.clip_min,
+                    clip_max: dicom.clip_max,
+                    size_mm: [size_mm[0] as f32, size_mm[1] as f32, size_mm[2] as f32],
+                    spacing_mm: [
+                        spacing_mm[0] as f32,
+                        spacing_mm[1] as f32,
+                        spacing_mm[2] as f32,
+                    ],
+                    min_hu,
+                    max_hu,
+                },
+                viewport_size_px: [vw, vh],
+            };
+            ui.painter().add(Callback::new_paint_callback(qrect, cb));
+        } else if let Some(ref tex) = dicom.tex_vol3d {
             let img_rect = fit_image_rect(quadrants[3], tex.resolution_vec2());
             ui.painter().image(
                 tex.id(),
@@ -1024,10 +1536,15 @@ pub fn draw_dicom_workspace(ui: &mut Ui, dicom: &mut DicomUiState) {
                 Color32::WHITE,
             );
         }
+        let gpu_tag = if dicom.gpu_uploaded && wgpu_state.is_some() {
+            " · GPU"
+        } else {
+            ""
+        };
         ui.painter().text(
             quadrants[3].min + Vec2::new(8.0, 6.0),
             egui::Align2::LEFT_TOP,
-            format!("3D Volumétrico · {}", dicom.vol_mode.label()),
+            format!("3D Volumétrico · {}{gpu_tag}", dicom.vol_mode.label()),
             egui::FontId::proportional(11.5),
             ACCENT_TEAL,
         );

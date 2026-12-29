@@ -30,6 +30,7 @@ pub enum VolumeRenderMode {
     #[default]
     Bone3D,
     DentalEnamel,
+    BoneDensity,
     Mip,
     XRaySum,
     SoftTissue,
@@ -37,9 +38,10 @@ pub enum VolumeRenderMode {
 }
 
 impl VolumeRenderMode {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Bone3D,
         Self::DentalEnamel,
+        Self::BoneDensity,
         Self::Mip,
         Self::XRaySum,
         Self::SoftTissue,
@@ -50,6 +52,7 @@ impl VolumeRenderMode {
         match self {
             Self::Bone3D => "Hueso 3D",
             Self::DentalEnamel => "Dientes / Esmalte",
+            Self::BoneDensity => "Densidad ósea (HU)",
             Self::Mip => "MIP (Máx.)",
             Self::XRaySum => "Radiográfico",
             Self::SoftTissue => "Tejido blando",
@@ -918,6 +921,7 @@ pub fn render_volume_3d_rgba(
                         match mode {
                             VolumeRenderMode::Bone3D
                             | VolumeRenderMode::DentalEnamel
+                            | VolumeRenderMode::BoneDensity
                             | VolumeRenderMode::SoftTissue => {
                                 let (thr, rgb, spec) = match mode {
                                     VolumeRenderMode::Bone3D => {
@@ -925,6 +929,9 @@ pub fn render_volume_3d_rgba(
                                     }
                                     VolumeRenderMode::DentalEnamel => {
                                         (thr_enamel, [242.0, 246.0, 252.0], 0.28)
+                                    }
+                                    VolumeRenderMode::BoneDensity => {
+                                        (thr_soft + 180.0, [200.0, 220.0, 120.0], 0.12)
                                     }
                                     _ => (thr_soft, [218.0, 178.0, 152.0], 0.08),
                                 };
@@ -960,7 +967,13 @@ pub fn render_volume_3d_rgba(
                                             ro[2] + fwd[2] * hi,
                                         ];
                                         let hit_hu = vol.sample_mm(hp[0], hp[1], hp[2]);
-                                        let (base, sp_s) = if mode == VolumeRenderMode::Bone3D
+                                        let (base, sp_s) = if mode == VolumeRenderMode::BoneDensity
+                                        {
+                                            let t_d = ((hit_hu - thr)
+                                                / (thr_enamel - thr).max(1.0))
+                                            .clamp(0.0, 1.0);
+                                            (density_heatmap_rgb(t_d), 0.16)
+                                        } else if mode == VolumeRenderMode::Bone3D
                                             && hit_hu >= thr_enamel
                                         {
                                             ([248.0, 250.0, 255.0], 0.26)
@@ -1057,6 +1070,195 @@ pub fn render_volume_3d_rgba(
     rgba
 }
 
+/// Maps normalized bone density `t ∈ [0, 1]` (Misch D4 → D1 / Enamel) to RGB `0..255`.
+#[inline]
+fn density_heatmap_rgb(t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.33 {
+        let u = t / 0.33;
+        [45.0, 120.0 + 115.0 * u, 245.0 - 45.0 * u]
+    } else if t < 0.66 {
+        let u = (t - 0.33) / 0.33;
+        [45.0 + 205.0 * u, 235.0 - 30.0 * u, 200.0 - 165.0 * u]
+    } else {
+        let u = (t - 0.66) / 0.34;
+        [250.0, 205.0 - 145.0 * u, 35.0 + 25.0 * u]
+    }
+}
+
+/// Result of volumetric airway analysis inside the posterior region of the CBCT.
+#[derive(Debug, Clone)]
+pub struct AirwayAnalysis {
+    pub volume_cm3: f64,
+    pub min_area_mm2: f64,
+    pub min_area_slice_z: usize,
+    pub slice_areas_mm2: Vec<f64>,
+}
+
+/// Computes airway volume (cm³) and minimum cross-sectional area (mm²) across axial slices
+/// by counting internal air voxels (behind soft-tissue anterior border) in `[z_min_frac, z_max_frac]`.
+pub fn compute_airway_analysis(
+    vol: &DicomVolume,
+    z_min_frac: f64,
+    z_max_frac: f64,
+    air_threshold_hu: f32,
+) -> AirwayAnalysis {
+    let [nx, ny, nz] = vol.dims;
+    let [sx, sy, sz] = vol.spacing_mm;
+    let px_area_mm2 = sx * sy;
+    let z0 = ((z_min_frac.clamp(0.0, 0.99)) * (nz.saturating_sub(1) as f64)).round() as usize;
+    let z1 = ((z_max_frac.clamp(0.01, 1.0)) * (nz.saturating_sub(1) as f64))
+        .round()
+        .max(z0 as f64) as usize;
+
+    // Focus on central-posterior airway ROI (30%-70% X, 38%-82% Y)
+    let x0 = nx * 30 / 100;
+    let x1 = (nx * 70 / 100).max(x0 + 1);
+    let y0 = ny * 38 / 100;
+    let y1 = (ny * 82 / 100).max(y0 + 1);
+
+    let mut slice_areas = vec![0.0_f64; nz];
+    let mut total_mm3 = 0.0_f64;
+    let mut min_area = f64::INFINITY;
+    let mut min_z = z0;
+
+    for (z, out_area) in slice_areas
+        .iter_mut()
+        .enumerate()
+        .skip(z0)
+        .take(z1 - z0 + 1)
+    {
+        let mut count = 0usize;
+        for y in y0..y1 {
+            // Confirm this row actually passes through tissue on left & right (internal lumen)
+            let mut has_left = false;
+            let mut has_right = false;
+            for x in x0..x1 {
+                if vol.get(x, y, z) as f32 > air_threshold_hu + 250.0 {
+                    if x < (x0 + x1) / 2 {
+                        has_left = true;
+                    } else {
+                        has_right = true;
+                    }
+                }
+            }
+            if !(has_left && has_right) {
+                continue;
+            }
+            for x in x0..x1 {
+                if (vol.get(x, y, z) as f32) < air_threshold_hu {
+                    count += 1;
+                }
+            }
+        }
+        let area = count as f64 * px_area_mm2;
+        *out_area = area;
+        total_mm3 += area * sz;
+        if area > 1.0 && area < min_area {
+            min_area = area;
+            min_z = z;
+        }
+    }
+
+    AirwayAnalysis {
+        volume_cm3: total_mm3 / 1000.0,
+        min_area_mm2: if min_area.is_finite() { min_area } else { 0.0 },
+        min_area_slice_z: min_z,
+        slice_areas_mm2: slice_areas,
+    }
+}
+
+/// Evaluates the point and unit outward normal along a 2D Catmull-Rom panoramic curve at `pos_frac ∈ [0, 1]`.
+pub fn panoramic_curve_point_and_normal(
+    ctrl_xy_mm: &[[f64; 2]],
+    pos_frac: f64,
+) -> Option<([f64; 2], [f64; 2])> {
+    let dense = eval_catmull_rom_2d(ctrl_xy_mm, 32);
+    if dense.len() < 2 {
+        return None;
+    }
+    let idx = ((pos_frac.clamp(0.0, 1.0)) * ((dense.len() - 1) as f64)).round() as usize;
+    let p = dense[idx.min(dense.len() - 1)];
+    let prev = dense[idx.saturating_sub(1)];
+    let next = dense[(idx + 1).min(dense.len() - 1)];
+    let tx = next[0] - prev[0];
+    let ty = next[1] - prev[1];
+    let len = (tx * tx + ty * ty).sqrt().max(1e-6);
+    Some((p, [-ty / len, tx / len]))
+}
+
+/// Reconstructs a perpendicular cross-sectional CBCT slice at `pos_frac` along `ctrl_xy_mm`
+/// (ideal for buccal/palatal cortical thickness, TADs, MARPE, and impacted teeth).
+pub fn reconstruct_cross_section_rgba(
+    vol: &DicomVolume,
+    ctrl_xy_mm: &[[f64; 2]],
+    pos_frac: f64,
+    width_mm: f64,
+    window_width: f32,
+    window_level: f32,
+) -> (usize, usize, Vec<u8>) {
+    let h = vol.dims[2].max(1);
+    let sz = vol.spacing_mm[2].max(1e-6);
+    let w = ((width_mm.max(6.0) / sz).round() as usize).clamp(48, 320);
+    let mut rgba = vec![255u8; w * h * 4];
+    let Some((p, n)) = panoramic_curve_point_and_normal(ctrl_xy_mm, pos_frac) else {
+        return (w, h, rgba);
+    };
+    let half_w = width_mm.max(6.0) * 0.5;
+    for col in 0..w {
+        let u = (col as f64 / (w - 1).max(1) as f64) * 2.0 - 1.0;
+        let x_mm = p[0] + n[0] * (u * half_w);
+        let y_mm = p[1] + n[1] * (u * half_w);
+        for row in 0..h {
+            let z_mm = (h - 1 - row) as f64 * sz;
+            let hu = vol.sample_mm(x_mm, y_mm, z_mm);
+            let g = hu_to_u8(hu, window_width, window_level);
+            let idx = (row * w + col) * 4;
+            rgba[idx] = g;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = g;
+        }
+    }
+    (w, h, rgba)
+}
+
+/// Extracts sparse high-density dental/cortical surface points (mm, centered at volume origin)
+/// suitable for rigid `trimmed_icp` registration against an intraoral STL scan.
+pub fn extract_cbct_surface_points(
+    vol: &DicomVolume,
+    min_hu: f32,
+    max_points: usize,
+) -> Vec<[f64; 3]> {
+    let [nx, ny, nz] = vol.dims;
+    let [sx, sy, sz] = vol.spacing_mm;
+    let stride = ((nx * ny * nz) as f64 / (max_points.max(500) as f64 * 14.0))
+        .cbrt()
+        .ceil()
+        .max(1.0) as usize;
+    let mut pts = Vec::new();
+    for z in (1..nz.saturating_sub(1)).step_by(stride) {
+        for y in (1..ny.saturating_sub(1)).step_by(stride) {
+            for x in (1..nx.saturating_sub(1)).step_by(stride) {
+                let hu = vol.get(x, y, z) as f32;
+                if hu < min_hu {
+                    continue;
+                }
+                let is_boundary = (vol.get(x - 1, y, z) as f32) < min_hu
+                    || (vol.get(x + 1, y, z) as f32) < min_hu
+                    || (vol.get(x, y - 1, z) as f32) < min_hu
+                    || (vol.get(x, y + 1, z) as f32) < min_hu;
+                if is_boundary {
+                    pts.push([x as f64 * sx, y as f64 * sy, z as f64 * sz]);
+                    if pts.len() >= max_points {
+                        return pts;
+                    }
+                }
+            }
+        }
+    }
+    pts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1121,5 +1323,21 @@ mod tests {
         );
         let bright = rgba.as_chunks::<4>().0.iter().filter(|p| p[0] > 40).count();
         assert!(bright > 50);
+    }
+
+    #[test]
+    fn airway_cross_section_and_surface_points_work() {
+        let vol = generate_demo_cbct();
+        let aw = compute_airway_analysis(&vol, 0.15, 0.85, -450.0);
+        assert!(aw.volume_cm3 > 0.5, "expected positive airway volume");
+        assert!(aw.min_area_mm2 > 0.0);
+
+        let ctrl = vol.default_panoramic_curve_mm();
+        let (cw, ch, rgba) = reconstruct_cross_section_rgba(&vol, &ctrl, 0.5, 24.0, 2200.0, 600.0);
+        assert!(cw >= 20 && ch == vol.dims[2]);
+        assert_eq!(rgba.len(), cw * ch * 4);
+
+        let surf = extract_cbct_surface_points(&vol, 1100.0, 1000);
+        assert!(!surf.is_empty());
     }
 }

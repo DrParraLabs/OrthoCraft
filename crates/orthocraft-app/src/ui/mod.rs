@@ -90,7 +90,12 @@ impl eframe::App for OrthoCraftApp {
                 WorkspaceMode::ClinicalPhotos => {
                     draw_photos_side_panel(ui, &mut self.state.photos_ui)
                 }
-                WorkspaceMode::DicomCbct => draw_dicom_side_panel(ui, &mut self.state.dicom_ui),
+                WorkspaceMode::DicomCbct => draw_dicom_side_panel(
+                    ui,
+                    &mut self.state.dicom_ui,
+                    self.state.upper.as_ref().map(|a| &a.mesh),
+                    self.state.lower.as_ref().map(|a| &a.mesh),
+                ),
             });
 
         egui::CentralPanel::default()
@@ -105,7 +110,11 @@ impl eframe::App for OrthoCraftApp {
                 WorkspaceMode::ClinicalPhotos => {
                     draw_photos_workspace(ui, &mut self.state.photos_ui)
                 }
-                WorkspaceMode::DicomCbct => draw_dicom_workspace(ui, &mut self.state.dicom_ui),
+                WorkspaceMode::DicomCbct => draw_dicom_workspace(
+                    ui,
+                    &mut self.state.dicom_ui,
+                    self.state.wgpu_state.as_ref(),
+                ),
             });
 
         if self.state.show_model_setup {

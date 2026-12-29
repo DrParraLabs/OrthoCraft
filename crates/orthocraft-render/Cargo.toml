@@ -6,6 +6,7 @@ license-file.workspace = true
 
 [dependencies]
 orthocraft-core = { path = "../orthocraft-core" }
+orthocraft-dicom = { path = "../orthocraft-dicom" }
 egui.workspace = true
 egui-wgpu.workspace = true
 glam.workspace = true
