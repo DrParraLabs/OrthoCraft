@@ -154,6 +154,21 @@ Instala OrthoCraft (https://github.com/DrParraLabs/OrthoCraft) en mi computador 
 
 </details>
 
+### One-Command Install (If Git & Rust Are Already Installed)
+
+- **macOS:**
+  ```bash
+  git clone https://github.com/DrParraLabs/OrthoCraft.git ~/OrthoCraft && cd ~/OrthoCraft && cargo build --release --bin OrthoCraft && ./scripts/install_macos_app.sh
+  ```
+- **Linux:**
+  ```bash
+  git clone https://github.com/DrParraLabs/OrthoCraft.git ~/OrthoCraft && cd ~/OrthoCraft && cargo build --release --bin OrthoCraft && ./scripts/install_linux_app.sh
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  git clone https://github.com/DrParraLabs/OrthoCraft.git "$HOME\OrthoCraft"; cd "$HOME\OrthoCraft"; cargo build --release --bin OrthoCraft; .\scripts\install_windows_app.ps1
+  ```
+
 ### macOS (Apple Silicon & Intel)
 
 ```bash
