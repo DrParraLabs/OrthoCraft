@@ -23,7 +23,7 @@
 
 ---
 
-## Preview Status (`v0.1.5-preview`)
+## Preview Status (`v0.1.6-preview`)
 
 - **Platforms**: Actively tested on **macOS (Apple Silicon `arm64`, Metal)**. **Windows** and **Linux** are built and verified continuously in GitHub Actions CI (`fmt`, `clippy -D warnings`, `cargo test --workspace`), with native OS keychain backends configured per platform (`macOS Keychain`, `Windows Credential Manager`, `Linux Secret Service`) and Recovery Key fallback when no keyring daemon is available.
 - **ONNX Runtime**: Optional local AI inference (`CEPHA29`, `iMeshSegNet`, `YuNet`, `CLIP`) currently uses `ort 2.0.0-rc.15` (release candidate) and will migrate to `ort 2.0` stable upon release.
@@ -116,8 +116,35 @@ crates/
 
 ## Installation (Build from Source)
 
-> **Why build from source in `v0.1.5-preview`?**  
+> **Why build from source in `v0.1.6-preview`?**  
 > Pre-built unsigned binaries trigger **macOS Gatekeeper** and **Windows SmartScreen** warnings until notarized releases are published. Compiling locally with Rust takes ~2–3 minutes on the first run and runs natively with zero Gatekeeper warnings.
+
+### Quick Install with AI (Recommended for Non-Developers)
+
+Don't want to type terminal commands? Install **[OpenCode](https://opencode.ai)** (recommended for fast local setup) — or use any AI coding assistant (Claude Code, Codex, Antigravity, Cursor) — and paste this prompt:
+
+```text
+Install and run OrthoCraft (https://github.com/DrParraLabs/OrthoCraft) on my computer.
+1. Detect my OS (macOS, Windows, or Linux) and architecture.
+2. Check if Git, Rust (cargo/rustup), and the required native build dependencies are installed; install anything missing (on macOS: Xcode Command Line Tools; on Windows: Visual Studio C++ Build Tools; on Linux: build-essential, pkg-config, libdbus-1-dev, libgtk-3-dev, libxkbcommon-dev, libwayland-dev, libssl-dev).
+3. Clone https://github.com/DrParraLabs/OrthoCraft.git into a sensible folder (e.g., ~/OrthoCraft) or update it if it already exists.
+4. Build and launch the app with: cargo run --release --bin OrthoCraft
+5. Explain briefly in plain language how to open it next time without recompiling.
+```
+
+<details>
+<summary><strong>Prompt en español</strong></summary>
+
+```text
+Instala y ejecuta OrthoCraft (https://github.com/DrParraLabs/OrthoCraft) en mi computador.
+1. Detecta mi sistema operativo (macOS, Windows o Linux) y arquitectura.
+2. Verifica si tengo instalados Git, Rust (cargo/rustup) y las dependencias nativas necesarias; instala lo que falte (en macOS: Xcode Command Line Tools; en Windows: Visual Studio C++ Build Tools; en Linux: build-essential, pkg-config, libdbus-1-dev, libgtk-3-dev, libxkbcommon-dev, libwayland-dev, libssl-dev).
+3. Clona https://github.com/DrParraLabs/OrthoCraft.git en una carpeta ordenada (por ejemplo ~/OrthoCraft) o actualízala si ya existe.
+4. Compila y abre la app con: cargo run --release --bin OrthoCraft
+5. Explícame en palabras sencillas cómo volver a abrirla la próxima vez sin recompilar.
+```
+
+</details>
 
 ### macOS (Apple Silicon & Intel)
 
