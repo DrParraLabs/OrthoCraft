@@ -158,14 +158,14 @@ Instala OrthoCraft (https://github.com/DrParraLabs/OrthoCraft) en mi computador 
 
 - **macOS & Linux:**
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/DrParraLabs/OrthoCraft/main/scripts/install.sh | bash
+  curl -fsSL https://orthocraft.drparra.app/install.sh | bash
   ```
 - **Windows (PowerShell):**
   ```powershell
-  irm https://raw.githubusercontent.com/DrParraLabs/OrthoCraft/main/scripts/install.ps1 | iex
+  irm https://orthocraft.drparra.app/install.ps1 | iex
   ```
 
-Both scripts install missing dependencies (Rust/Git and native build libraries on Linux), clone into `~/OrthoCraft`, build the release binary once, and install the native app launcher (`/Applications/OrthoCraft.app`, Desktop/Start Menu shortcut, or `.desktop` entry). Future updates work in **1 click** inside the app via the **«Actualizar»** button.
+Both scripts ([`scripts/install.sh`](scripts/install.sh) / [`scripts/install.ps1`](scripts/install.ps1)) install missing dependencies (Rust/Git and native build libraries on Linux), clone into `~/OrthoCraft`, build the release binary once, and install the native app launcher (`/Applications/OrthoCraft.app`, Desktop/Start Menu shortcut, or `.desktop` entry). Future updates work in **1 click** inside the app via the **«Actualizar»** button.
 
 ### macOS (Apple Silicon & Intel)
 
