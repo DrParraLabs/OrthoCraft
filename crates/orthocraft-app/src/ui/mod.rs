@@ -207,7 +207,7 @@ impl OrthoCraftApp {
                 self.state.show_welcome = true;
             }
             ui.label(
-                RichText::new("v0.1 · Local")
+                RichText::new(format!("v{} · Local", env!("CARGO_PKG_VERSION")))
                     .size(11.0)
                     .color(ACCENT_EMERALD),
             );
@@ -296,9 +296,9 @@ impl OrthoCraftApp {
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .button("Modelos IA")
+                    .button("Configuración")
                     .on_hover_text(
-                        "Configuración y descarga de modelos ONNX locales (CEPHA29 / iMeshSegNet)",
+                        "Configuración de modelos IA locales (CEPHA29 / iMeshSegNet) y atlas 3D",
                     )
                     .clicked()
                 {
@@ -340,11 +340,21 @@ impl OrthoCraftApp {
                 );
                 ui.separator();
             }
-            let msg = self
-                .state
-                .status_message
-                .as_deref()
-                .unwrap_or("Procesamiento 100% local · Arrastra archivos .STL al visor");
+            let default_msg = match self.state.workspace_mode {
+                WorkspaceMode::DicomCbct => {
+                    "Procesamiento 100% local · Arrastra un .dcm o carpeta CBCT al visor"
+                }
+                WorkspaceMode::Models3D => {
+                    "Procesamiento 100% local · Arrastra archivos .STL al visor"
+                }
+                WorkspaceMode::Cephalometry2D => {
+                    "Procesamiento 100% local · Arrastra radiografías PNG/JPG"
+                }
+                WorkspaceMode::ClinicalPhotos => {
+                    "Procesamiento 100% local · Arrastra fotografías clínicas"
+                }
+            };
+            let msg = self.state.status_message.as_deref().unwrap_or(default_msg);
             let msg_color = if self.state.status_is_error {
                 ACCENT_ROSE
             } else {
@@ -353,13 +363,16 @@ impl OrthoCraftApp {
             ui.label(RichText::new(msg).size(11.5).color(msg_color));
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(
-                    RichText::new(
-                        "Órbita: 2 dedos/Der/Shift · Pan: 3 dedos/Izq · Zoom: Pellizcar/Rueda",
-                    )
-                    .size(11.0)
-                    .color(TEXT_MUTED),
-                );
+                let hints = match self.state.workspace_mode {
+                    WorkspaceMode::Models3D => {
+                        "M: Regla · F: Encuadrar · ⌘Z: Deshacer · Órbita: 2 dedos/Der/Shift · Zoom: Rueda"
+                    }
+                    WorkspaceMode::DicomCbct => {
+                        "Esc: Salir pantalla completa · Scroll: Corte · Pinch/⌘+Scroll: Zoom · Doble clic: Reset"
+                    }
+                    _ => "⌘Z: Deshacer · Zoom: Pellizcar/Rueda · Pan: Arrastrar",
+                };
+                ui.label(RichText::new(hints).size(11.0).color(TEXT_MUTED));
             });
         });
     }

@@ -93,6 +93,7 @@ fn draw_slice_measurements(
 
 use crate::theme::{
     ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED,
+    inspector_section,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -215,6 +216,7 @@ pub struct DicomUiState {
     view_sagittal: SliceView2D,
     pub status: Option<String>,
     pub status_is_error: bool,
+    pub auto_arch_hint: Option<String>,
 
     // Cached GPU textures (re-rendered only when dirty)
     tex_axial: Option<TextureHandle>,
@@ -273,6 +275,7 @@ impl Default for DicomUiState {
             view_sagittal: SliceView2D::default(),
             status: None,
             status_is_error: false,
+            auto_arch_hint: None,
             tex_axial: None,
             tex_coronal: None,
             tex_sagittal: None,
@@ -318,6 +321,7 @@ impl DicomUiState {
         self.view_sagittal = SliceView2D::default();
         self.status = None;
         self.status_is_error = false;
+        self.auto_arch_hint = None;
     }
 
     pub fn set_volume(&mut self, vol: DicomVolume) {
@@ -593,7 +597,10 @@ pub fn draw_dicom_side_panel(
                             .size(10.5)
                             .color(TEXT_MUTED),
                     );
-                    if ui.small_button("Limpiar serie").clicked() {
+                    if ui
+                        .small_button(RichText::new("Limpiar serie").color(ACCENT_ROSE))
+                        .clicked()
+                    {
                         dicom.clear_case();
                     }
                 }
@@ -612,13 +619,13 @@ pub fn draw_dicom_side_panel(
             ui.add_space(10.0);
 
             // Window / Level presets
-            ui.label(RichText::new("Window / Level (HU)").strong().size(12.5));
-            egui::Frame::NONE
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
+            inspector_section(
+                ui,
+                "dicom_sec_wl",
+                "Window / Level (HU)",
+                Some((dicom.preset.label(), ACCENT_TEAL)),
+                true,
+                |ui| {
                     ui.horizontal_wrapped(|ui| {
                         for preset in WindowPreset::ALL {
                             if ui
@@ -645,18 +652,17 @@ pub fn draw_dicom_side_panel(
                     {
                         dicom.mark_all_dirty();
                     }
-                });
+                },
+            );
 
-            ui.add_space(10.0);
-
-            // Slice sliders
-            ui.label(RichText::new("Cortes MPR").strong().size(12.5));
-            egui::Frame::NONE
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
+            // Slice sliders & panoramic curve
+            inspector_section(
+                ui,
+                "dicom_sec_mpr",
+                "Cortes MPR & Panorámica OPG",
+                None,
+                true,
+                |ui| {
                     let max_z = vol_dims[2].saturating_sub(1);
                     let max_y = vol_dims[1].saturating_sub(1);
                     let max_x = vol_dims[0].saturating_sub(1);
@@ -665,6 +671,7 @@ pub fn draw_dicom_side_panel(
                         .changed()
                     {
                         dicom.dirty_axial = true;
+                        dicom.auto_arch_hint = None;
                     }
                     if ui
                         .add(egui::Slider::new(&mut dicom.coronal_idx, 0..=max_y).text("Coronal"))
@@ -684,18 +691,16 @@ pub fn draw_dicom_side_panel(
                         &mut dicom.show_pano_curve,
                         "Mostrar curva panorámica (Axial)",
                     );
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut dicom.pano_slab_mm, 1.0..=24.0)
-                                    .text("Grosor OPG")
-                                    .suffix(" mm"),
-                            )
-                            .changed()
-                        {
-                            dicom.dirty_pano = true;
-                        }
-                    });
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut dicom.pano_slab_mm, 1.0..=24.0)
+                                .text("Grosor OPG")
+                                .suffix(" mm"),
+                        )
+                        .changed()
+                    {
+                        dicom.dirty_pano = true;
+                    }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Proyección:").size(11.0).color(TEXT_MUTED));
                         for proj in PanoramicProjectionMode::ALL {
@@ -713,6 +718,7 @@ pub fn draw_dicom_side_panel(
                             && let Some(ref vol) = dicom.volume
                         {
                             dicom.arch_curve_mm = vol.default_panoramic_curve_mm();
+                            dicom.auto_arch_hint = None;
                             dicom.dirty_pano = true;
                             dicom.dirty_cross = true;
                         }
@@ -721,26 +727,47 @@ pub fn draw_dicom_side_panel(
                             .on_hover_text("Estima la curva desde el corte Axial actual ±6 mm")
                             .clicked()
                             && let Some(ref vol) = dicom.volume
-                            && let Some(auto_curve) =
-                                estimate_auto_arch_curve_at_z_mm(vol, Some(dicom.axial_idx), 6.0)
                         {
-                            dicom.arch_curve_mm = auto_curve;
-                            dicom.dirty_pano = true;
-                            dicom.dirty_cross = true;
+                            if let Some(auto_curve) =
+                                estimate_auto_arch_curve_at_z_mm(vol, Some(dicom.axial_idx), 6.0)
+                            {
+                                dicom.arch_curve_mm = auto_curve;
+                                dicom.auto_arch_hint =
+                                    Some("✓ Curva ajustada desde este corte Axial.".into());
+                                dicom.dirty_pano = true;
+                                dicom.dirty_cross = true;
+                            } else {
+                                dicom.auto_arch_hint = Some(
+                                    "No se detectó banda dentaria en este corte; prueba otro Axial."
+                                        .into(),
+                                );
+                            }
                         }
                     });
-                });
-
-            ui.add_space(10.0);
+                    if let Some(ref hint) = dicom.auto_arch_hint {
+                        let col = if hint.starts_with('✓') {
+                            ACCENT_EMERALD
+                        } else {
+                            ACCENT_AMBER
+                        };
+                        ui.label(RichText::new(hint).size(10.0).color(col));
+                    }
+                },
+            );
 
             // 4th Quadrant mode: Panoramic vs 3D Volume Rendering
-            ui.label(RichText::new("Vista 4 / Render 3D CBCT").strong().size(12.5));
-            egui::Frame::NONE
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
+            let q4_badge = if dicom.quadrant4_3d {
+                ("3D GPU", ACCENT_TEAL)
+            } else {
+                ("OPG", ACCENT_EMERALD)
+            };
+            inspector_section(
+                ui,
+                "dicom_sec_q4",
+                "Vista 4 / Render 3D CBCT",
+                Some(q4_badge),
+                true,
+                |ui| {
                     ui.horizontal(|ui| {
                         if ui
                             .selectable_label(!dicom.quadrant4_3d, "Panorámica OPG")
@@ -843,17 +870,16 @@ pub fn draw_dicom_side_panel(
                             dicom.clip_max = [1.0, 1.0, 1.0];
                         }
                     }
-                });
+                },
+            );
 
-            ui.add_space(10.0);
-
-            ui.label(RichText::new("Corte transversal (Cross-Section)").strong().size(12.5));
-            egui::Frame::NONE
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
+            inspector_section(
+                ui,
+                "dicom_sec_cross",
+                "Corte transversal (Cross-Section)",
+                None,
+                false,
+                |ui| {
                     if ui
                         .add(
                             egui::Slider::new(&mut dicom.cross_pos_frac, 0.0..=1.0)
@@ -881,17 +907,16 @@ pub fn draw_dicom_side_panel(
                         let h = (avail_w * aspect).clamp(90.0, 190.0);
                         ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::new(avail_w, h)));
                     }
-                });
+                },
+            );
 
-            ui.add_space(10.0);
-
-            ui.label(RichText::new("Análisis de vía aérea").strong().size(12.5));
-            egui::Frame::NONE
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
+            inspector_section(
+                ui,
+                "dicom_sec_airway",
+                "Análisis de vía aérea",
+                None,
+                false,
+                |ui| {
                     if ui.button("Calcular vía aérea").clicked()
                         && let Some(ref vol) = dicom.volume
                     {
@@ -918,17 +943,21 @@ pub fn draw_dicom_side_panel(
                             dicom.dirty_axial = true;
                         }
                     }
-                });
+                },
+            );
 
-            ui.add_space(10.0);
-
-            ui.label(RichText::new("Mediciones (mm / °)").strong().size(12.5));
-            egui::Frame::NONE
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
+            let tool_badge = match dicom.tool_mode {
+                DicomToolMode::Navigate => None,
+                DicomToolMode::MeasureMm => Some(("Regla", ACCENT_AMBER)),
+                DicomToolMode::MeasureAngle => Some(("Ángulo", ACCENT_AMBER)),
+            };
+            inspector_section(
+                ui,
+                "dicom_sec_meas",
+                "Mediciones (mm / °)",
+                tool_badge,
+                false,
+                |ui| {
                     ui.horizontal(|ui| {
                         ui.selectable_value(
                             &mut dicom.tool_mode,
@@ -946,6 +975,19 @@ pub fn draw_dicom_side_panel(
                             "Ángulo (°)",
                         );
                     });
+                    if dicom.tool_mode != DicomToolMode::Navigate {
+                        ui.label(
+                            RichText::new(
+                                if dicom.tool_mode == DicomToolMode::MeasureMm {
+                                    "Haz 2 clics sobre Axial, Coronal o Sagital."
+                                } else {
+                                    "Haz 3 clics (el 2.º es el vértice)."
+                                },
+                            )
+                            .size(10.0)
+                            .color(ACCENT_AMBER),
+                        );
+                    }
                     let mut remove_i = None;
                     for (i, m) in dicom.measurements.iter().enumerate() {
                         if let Some(val) = m.display_value() {
@@ -964,21 +1006,24 @@ pub fn draw_dicom_side_panel(
                     if let Some(i) = remove_i {
                         dicom.measurements.remove(i);
                     }
-                    if !dicom.measurements.is_empty() && ui.small_button("Limpiar mediciones").clicked() {
+                    if !dicom.measurements.is_empty()
+                        && ui
+                            .small_button(RichText::new("Limpiar mediciones").color(ACCENT_ROSE))
+                            .clicked()
+                    {
                         dicom.measurements.clear();
                         dicom.pending_measure = None;
                     }
-                });
+                },
+            );
 
-            ui.add_space(10.0);
-
-            ui.label(RichText::new("Superposición STL + CBCT (ICP)").strong().size(12.5));
-            egui::Frame::NONE
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
-                .show(ui, |ui| {
+            inspector_section(
+                ui,
+                "dicom_sec_icp",
+                "Superposición STL + CBCT (ICP)",
+                None,
+                false,
+                |ui| {
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut dicom.icp_target_arch, ArchKind::Upper, "Superior");
                         ui.radio_value(&mut dicom.icp_target_arch, ArchKind::Lower, "Inferior");
@@ -1007,7 +1052,8 @@ pub fn draw_dicom_side_panel(
                     if let Some(ref st) = dicom.icp_status {
                         ui.label(RichText::new(st).size(10.5).color(ACCENT_EMERALD));
                     }
-                });
+                },
+            );
 
             ui.add_space(10.0);
             ui.label(
@@ -1052,7 +1098,7 @@ pub fn draw_dicom_workspace(
                 ui.add_space(6.0);
                 ui.label(
                     RichText::new(
-                        "Abre una carpeta con cortes .dcm para ver Axial, Coronal, Sagital y Panorámica curva.",
+                        "Abre un archivo .dcm (mono o multi-frame), una carpeta de serie DICOM o arrastra los archivos directamente aquí.",
                     )
                     .size(12.5)
                     .color(TEXT_MUTED),
