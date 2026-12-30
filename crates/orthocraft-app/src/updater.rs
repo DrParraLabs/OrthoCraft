@@ -340,7 +340,8 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 fn detect_repo_root() -> Option<PathBuf> {
     let is_repo = |p: &Path| p.join(".git").exists() && p.join("Cargo.toml").exists();
     if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
+        let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+        for anc in resolved.ancestors() {
             if is_repo(anc) {
                 return Some(anc.to_path_buf());
             }
