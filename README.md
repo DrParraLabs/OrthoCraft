@@ -129,7 +129,7 @@ Install and run OrthoCraft (https://github.com/DrParraLabs/OrthoCraft) on my com
 2. Check if Git, Rust (cargo/rustup), and the required native build dependencies are installed; install anything missing (on macOS: Xcode Command Line Tools; on Windows: Visual Studio C++ Build Tools; on Linux: build-essential, pkg-config, libdbus-1-dev, libgtk-3-dev, libxkbcommon-dev, libwayland-dev, libssl-dev).
 3. Clone https://github.com/DrParraLabs/OrthoCraft.git into a sensible folder (e.g., ~/OrthoCraft) or update it if it already exists.
 4. Build and launch the app with: cargo run --release --bin OrthoCraft
-5. Explain briefly in plain language how to open it next time without recompiling.
+5. Explain briefly in plain language how to open it next time without recompiling, and mention that future updates can be installed from inside the app using the "Actualizar" button (top bar).
 ```
 
 <details>
@@ -141,7 +141,7 @@ Instala y ejecuta OrthoCraft (https://github.com/DrParraLabs/OrthoCraft) en mi c
 2. Verifica si tengo instalados Git, Rust (cargo/rustup) y las dependencias nativas necesarias; instala lo que falte (en macOS: Xcode Command Line Tools; en Windows: Visual Studio C++ Build Tools; en Linux: build-essential, pkg-config, libdbus-1-dev, libgtk-3-dev, libxkbcommon-dev, libwayland-dev, libssl-dev).
 3. Clona https://github.com/DrParraLabs/OrthoCraft.git en una carpeta ordenada (por ejemplo ~/OrthoCraft) o actualízala si ya existe.
 4. Compila y abre la app con: cargo run --release --bin OrthoCraft
-5. Explícame en palabras sencillas cómo volver a abrirla la próxima vez sin recompilar.
+5. Explícame en palabras sencillas cómo volver a abrirla la próxima vez sin recompilar, y recuerda que las próximas actualizaciones se instalan dentro de la app con el botón "Actualizar" (barra superior).
 ```
 
 </details>
