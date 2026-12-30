@@ -904,6 +904,36 @@ impl OrthoCraftApp {
         let card_w = 560.0;
         let card_h = 440.0;
 
+        // Top-right dedicated actions bar on the welcome splash (Update & Configuration)
+        egui::Area::new(egui::Id::unique("welcome_topbar_area"))
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 14.0))
+            .show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    let upd_label = if self.state.updater.has_update() {
+                        RichText::new("● Actualizar").strong().color(ACCENT_EMERALD)
+                    } else {
+                        RichText::new("Actualizar")
+                    };
+                    if ui
+                        .button(upd_label)
+                        .on_hover_text("Buscar y aplicar actualizaciones desde GitHub (1 clic)")
+                        .clicked()
+                    {
+                        self.state.updater.show_window = true;
+                        if self.state.updater.latest.is_none() {
+                            self.state.updater.start_check();
+                        }
+                    }
+                    if ui
+                        .button("Configuración")
+                        .on_hover_text("Configurar modelos IA locales y atlas 3D")
+                        .clicked()
+                    {
+                        self.state.show_model_setup = true;
+                    }
+                });
+            });
+
         egui::Area::new(egui::Id::unique("welcome_screen_area"))
             .fixed_pos(center - Vec2::new(card_w * 0.5, card_h * 0.5))
             .show(ui.ctx(), |ui| {
@@ -1032,9 +1062,11 @@ impl OrthoCraftApp {
                                 .color(if imesh_ok { ACCENT_EMERALD } else { TEXT_MUTED }),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.small_button("Configurar Modelos IA").clicked() {
-                                self.state.show_model_setup = true;
-                            }
+                            ui.label(
+                                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
                         });
                     });
                 });
