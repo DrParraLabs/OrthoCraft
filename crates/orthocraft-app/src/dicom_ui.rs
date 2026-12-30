@@ -217,6 +217,15 @@ pub struct DicomUiState {
     pub status: Option<String>,
     pub status_is_error: bool,
     pub auto_arch_hint: Option<String>,
+    /// Configured external drive root folder for DICOM series (persisted in `preferences.json`).
+    pub dicom_root_dir: Option<String>,
+    pub dicom_root_changed: bool,
+    /// Path reference linked to the active patient visit (relative to `dicom_root_dir` when inside
+    /// it, otherwise absolute). Heavy DICOM bytes are NEVER copied into the encrypted vault.
+    pub linked_dicom_ref: Option<String>,
+    /// Set when the active visit links a DICOM path that is currently unreachable (e.g. external
+    /// drive unplugged or moved).
+    pub linked_dicom_missing: Option<std::path::PathBuf>,
 
     // Cached GPU textures (re-rendered only when dirty)
     tex_axial: Option<TextureHandle>,
@@ -276,6 +285,10 @@ impl Default for DicomUiState {
             status: None,
             status_is_error: false,
             auto_arch_hint: None,
+            dicom_root_dir: None,
+            dicom_root_changed: false,
+            linked_dicom_ref: None,
+            linked_dicom_missing: None,
             tex_axial: None,
             tex_coronal: None,
             tex_sagittal: None,
@@ -322,6 +335,8 @@ impl DicomUiState {
         self.status = None;
         self.status_is_error = false;
         self.auto_arch_hint = None;
+        self.linked_dicom_ref = None;
+        self.linked_dicom_missing = None;
     }
 
     pub fn set_volume(&mut self, vol: DicomVolume) {
@@ -339,13 +354,67 @@ impl DicomUiState {
         self.mark_all_dirty();
     }
 
+    pub fn make_dicom_ref(root: Option<&str>, path: &Path) -> String {
+        if let Some(root_str) = root
+            && !root_str.trim().is_empty()
+        {
+            let root_path = Path::new(root_str.trim());
+            if let Ok(rel) = path.strip_prefix(root_path) {
+                return rel.to_string_lossy().to_string();
+            }
+        }
+        path.display().to_string()
+    }
+
+    pub fn resolve_dicom_ref(root: Option<&str>, raw_ref: &str) -> std::path::PathBuf {
+        let p = Path::new(raw_ref);
+        if p.is_absolute() {
+            return p.to_path_buf();
+        }
+        if let Some(root_str) = root
+            && !root_str.trim().is_empty()
+        {
+            return Path::new(root_str.trim()).join(p);
+        }
+        p.to_path_buf()
+    }
+
     pub fn load_from_path(&mut self, path: &Path) {
         match load_dicom_path(path) {
-            Ok(vol) => self.set_volume(vol),
+            Ok(vol) => {
+                self.linked_dicom_ref =
+                    Some(Self::make_dicom_ref(self.dicom_root_dir.as_deref(), path));
+                self.linked_dicom_missing = None;
+                self.set_volume(vol);
+            }
             Err(err) => {
                 self.status = Some(err.to_string());
                 self.status_is_error = true;
             }
+        }
+    }
+
+    pub fn restore_external_ref(&mut self, raw_ref: Option<&str>) {
+        self.clear_case();
+        let Some(r) = raw_ref.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        self.linked_dicom_ref = Some(r.to_string());
+        let resolved = Self::resolve_dicom_ref(self.dicom_root_dir.as_deref(), r);
+        if resolved.exists() {
+            match load_dicom_path(&resolved) {
+                Ok(vol) => {
+                    self.linked_dicom_missing = None;
+                    self.set_volume(vol);
+                }
+                Err(err) => {
+                    self.linked_dicom_missing = Some(resolved);
+                    self.status = Some(err.to_string());
+                    self.status_is_error = true;
+                }
+            }
+        } else {
+            self.linked_dicom_missing = Some(resolved);
         }
     }
 
@@ -612,6 +681,53 @@ pub fn draw_dicom_side_panel(
                             ACCENT_EMERALD
                         },
                     ));
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Disco externo:").size(10.5).color(TEXT_MUTED));
+                    if ui.small_button("Elegir raíz…").clicked()
+                        && let Some(dir) = rfd::FileDialog::new()
+                            .set_title("Carpeta raíz DICOM (disco externo)")
+                            .pick_folder()
+                    {
+                        dicom.dicom_root_dir = Some(dir.display().to_string());
+                        dicom.dicom_root_changed = true;
+                        // Re-try opening a previously missing ref if one is linked
+                        if let Some(raw) = dicom.linked_dicom_ref.clone()
+                            && dicom.linked_dicom_missing.is_some()
+                        {
+                            dicom.restore_external_ref(Some(&raw));
+                        }
+                    }
+                    if dicom.dicom_root_dir.is_some()
+                        && ui
+                            .small_button(RichText::new("Quitar").color(TEXT_MUTED))
+                            .clicked()
+                    {
+                        dicom.dicom_root_dir = None;
+                        dicom.dicom_root_changed = true;
+                    }
+                });
+                if let Some(ref root) = dicom.dicom_root_dir {
+                    ui.label(RichText::new(root).size(9.5).color(ACCENT_TEAL));
+                }
+                ui.label(
+                    RichText::new(
+                        "Los DICOM se leen directo del disco (no se copian al vault). Para datos reales, cifra el disco externo (FileVault / BitLocker).",
+                    )
+                    .size(9.5)
+                    .color(TEXT_MUTED),
+                );
+                if let Some(ref missing) = dicom.linked_dicom_missing {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ Disco externo no conectado o movido: {}",
+                            missing.display()
+                        ))
+                        .size(10.0)
+                        .color(ACCENT_AMBER),
+                    );
                 }
             });
 
@@ -1103,6 +1219,26 @@ pub fn draw_dicom_workspace(
                     .size(12.5)
                     .color(TEXT_MUTED),
                 );
+                if let Some(ref missing) = dicom.linked_dicom_missing {
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ CBCT vinculado en disco externo no disponible:\n{}",
+                            missing.display()
+                        ))
+                        .size(11.5)
+                        .color(ACCENT_AMBER),
+                    );
+                    ui.add_space(6.0);
+                    if ui.button("Reubicar / Conectar carpeta…").clicked()
+                        && let Some(dir) = rfd::FileDialog::new()
+                            .set_title("Seleccionar carpeta de serie CBCT / DICOM")
+                            .pick_folder()
+                    {
+                        dicom.load_from_path(&dir);
+                    }
+                    ui.add_space(10.0);
+                }
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     if ui.button("Abrir .dcm…").clicked()

@@ -389,6 +389,11 @@ pub struct VisitSnapshot {
     /// folder Mini-Visor (`⇄`) stays available after reopening the patient visit.
     #[serde(default)]
     pub photo_pool: Vec<String>,
+    /// External reference path (relative to configured `dicom_root_dir` when inside it, or
+    /// absolute) to a CBCT/DICOM file or series folder. Heavy DICOM bytes are never copied into
+    /// the encrypted vault.
+    #[serde(default)]
+    pub dicom_ref_path: Option<String>,
 }
 
 /// Local SQLite patient & visit vault (with transparent XChaCha20-Poly1305 encryption at rest).

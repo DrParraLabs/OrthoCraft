@@ -402,6 +402,7 @@ impl AppState {
             || snap.ceph_pixels_per_mm.is_some()
             || !snap.photos.is_empty()
             || !snap.photo_pool.is_empty()
+            || snap.dicom_ref_path.is_some()
             || snap.upper_intercanine_mm.is_some()
             || snap.lower_intercanine_mm.is_some()
             || snap.upper_intermolar_mm.is_some()
@@ -807,6 +808,7 @@ impl AppState {
                 .iter()
                 .map(|t| to_vault_relative_path(&root, &t.path))
                 .collect(),
+            dicom_ref_path: self.dicom_ui.linked_dicom_ref.clone(),
         }
     }
 
@@ -1001,6 +1003,8 @@ impl AppState {
             .collect();
         self.photos_ui
             .start_load_folder_gallery_from_paths(ctx, pool_paths);
+        self.dicom_ui
+            .restore_external_ref(snap.dicom_ref_path.as_deref());
         self.loaded_visit_id = self.active_visit_id;
         if let Some(pid) = self.active_patient_id
             && let Ok(json) = serde_json::to_string(&self.build_visit_snapshot())

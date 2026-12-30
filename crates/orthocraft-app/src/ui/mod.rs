@@ -37,6 +37,10 @@ impl eframe::App for OrthoCraftApp {
         self.state.poll_background_segmentation(&ctx);
         self.state.poll_templates_download(&ctx);
         self.state.updater.poll(&ctx);
+        if self.state.dicom_ui.dicom_root_changed {
+            self.state.dicom_ui.dicom_root_changed = false;
+            self.state.save_user_preferences();
+        }
         self.state.sync_active_patient_media_and_autosave();
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);

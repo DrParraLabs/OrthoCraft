@@ -87,6 +87,7 @@ struct UserPreferences {
     base_wall_mm: f64,
     seg_onnx_path: String,
     ceph_onnx_path: String,
+    dicom_root_dir: Option<String>,
 }
 
 impl UserPreferences {
@@ -107,6 +108,7 @@ impl UserPreferences {
             base_wall_mm: state.base_wall_mm,
             seg_onnx_path: state.seg_onnx_path.clone(),
             ceph_onnx_path: state.ceph_ui.onnx_model_path.clone(),
+            dicom_root_dir: state.dicom_ui.dicom_root_dir.clone(),
         }
     }
 
@@ -133,6 +135,12 @@ impl UserPreferences {
         if !ceph_p.is_empty() && std::path::Path::new(ceph_p).exists() {
             state.ceph_ui.onnx_model_path = ceph_p.to_string();
         }
+        state.dicom_ui.dicom_root_dir = self
+            .dicom_root_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
     }
 
     fn to_json_string(&self) -> Result<String, serde_json::Error> {
@@ -153,6 +161,7 @@ impl UserPreferences {
             "base_wall_mm": self.base_wall_mm,
             "seg_onnx_path": self.seg_onnx_path,
             "ceph_onnx_path": self.ceph_onnx_path,
+            "dicom_root_dir": self.dicom_root_dir,
         });
         serde_json::to_string_pretty(&val)
     }
@@ -208,6 +217,12 @@ impl UserPreferences {
             base_wall_mm: get_f64("base_wall_mm", defaults.base_wall_mm),
             seg_onnx_path: get_str("seg_onnx_path", &defaults.seg_onnx_path),
             ceph_onnx_path: get_str("ceph_onnx_path", &defaults.ceph_onnx_path),
+            dicom_root_dir: obj
+                .get("dicom_root_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         })
     }
 }
@@ -278,6 +293,7 @@ mod tests {
             base_wall_mm: 2.5,
             seg_onnx_path: String::new(),
             ceph_onnx_path: String::new(),
+            dicom_root_dir: None,
         };
 
         let custom = UserPreferences {
@@ -296,6 +312,7 @@ mod tests {
             base_wall_mm: 3.2,
             seg_onnx_path: "/models/imeshsegnet_17.onnx".to_string(),
             ceph_onnx_path: "/models/cepha29.onnx".to_string(),
+            dicom_root_dir: Some("/Volumes/ClinicSSD/DICOM".to_string()),
         };
 
         let json = custom.to_json_string().expect("serialize prefs");
