@@ -11,6 +11,7 @@ mod radiographs_ui;
 mod state;
 mod theme;
 mod ui;
+mod updater;
 
 use eframe::egui;
 

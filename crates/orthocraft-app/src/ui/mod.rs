@@ -36,6 +36,7 @@ impl eframe::App for OrthoCraftApp {
         self.state.photos_ui.poll_background_tasks(&ctx);
         self.state.poll_background_segmentation(&ctx);
         self.state.poll_templates_download(&ctx);
+        self.state.updater.poll(&ctx);
         self.state.sync_active_patient_media_and_autosave();
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
@@ -51,6 +52,9 @@ impl eframe::App for OrthoCraftApp {
             }
             if self.state.show_patients_window {
                 self.draw_patients_window(&ctx);
+            }
+            if self.state.updater.show_window {
+                self.state.updater.draw_window(&ctx);
             }
             return;
         }
@@ -122,6 +126,9 @@ impl eframe::App for OrthoCraftApp {
         }
         if self.state.show_patients_window {
             self.draw_patients_window(&ctx);
+        }
+        if self.state.updater.show_window {
+            self.state.updater.draw_window(&ctx);
         }
     }
 }
@@ -296,6 +303,21 @@ impl OrthoCraftApp {
                     .clicked()
                 {
                     self.state.show_model_setup = !self.state.show_model_setup;
+                }
+                let upd_label = if self.state.updater.has_update() {
+                    RichText::new("● Actualizar").strong().color(ACCENT_EMERALD)
+                } else {
+                    RichText::new("Actualizar")
+                };
+                if ui
+                    .button(upd_label)
+                    .on_hover_text("Buscar y aplicar actualizaciones desde GitHub (1 clic)")
+                    .clicked()
+                {
+                    self.state.updater.show_window = true;
+                    if self.state.updater.latest.is_none() {
+                        self.state.updater.start_check();
+                    }
                 }
             });
         });

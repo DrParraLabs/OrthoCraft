@@ -13,6 +13,7 @@ use crate::ceph_ui::CephUiState;
 use crate::dicom_ui::DicomUiState;
 use crate::photos_ui::PhotosUiState;
 use crate::radiographs_ui::RadiographsUiState;
+use crate::updater::UpdaterState;
 use egui_wgpu::RenderState;
 use glam::{DMat4, DVec3};
 use orthocraft_core::{
@@ -142,6 +143,7 @@ pub struct AppState {
     pub dicom_ui: DicomUiState,
     pub radiographs_ui: RadiographsUiState,
     pub photos_ui: PhotosUiState,
+    pub updater: UpdaterState,
     pub undo_3d_stack: Vec<UndoAction3D>,
 
     // Local opt-in SQLite Patient Vault (encrypted with XChaCha20-Poly1305 + macOS Keychain)
@@ -306,6 +308,7 @@ impl AppState {
             dicom_ui: DicomUiState::default(),
             radiographs_ui: RadiographsUiState::default(),
             photos_ui: PhotosUiState::default(),
+            updater: UpdaterState::default(),
             undo_3d_stack: Vec::new(),
             vault: None,
             vault_recovery_key_created: None,
