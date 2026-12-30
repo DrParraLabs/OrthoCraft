@@ -131,8 +131,8 @@ Install and run OrthoCraft (https://github.com/DrParraLabs/OrthoCraft) on my com
 4. Build the release binary once with: cargo build --release --bin OrthoCraft
 5. Create a native app launcher so I never need to use the terminal again:
    - On macOS: run ./scripts/install_macos_app.sh to install /Applications/OrthoCraft.app (with icon, Spotlight & Dock support).
-   - On Windows: create a Desktop/Start Menu shortcut pointing to target\release\OrthoCraft.exe.
-   - On Linux: create a ~/.local/share/applications/orthocraft.desktop entry pointing to target/release/OrthoCraft.
+   - On Windows: run .\scripts\install_windows_app.ps1 to create Desktop and Start Menu shortcuts (with icon) pointing to target\release\OrthoCraft.exe.
+   - On Linux: run ./scripts/install_linux_app.sh to install ~/.local/share/applications/orthocraft.desktop (with icon) pointing to target/release/OrthoCraft.
 6. Launch OrthoCraft and tell me briefly that future updates can be installed from inside the app using the "Actualizar" button (top bar).
 ```
 
@@ -147,8 +147,8 @@ Instala OrthoCraft (https://github.com/DrParraLabs/OrthoCraft) en mi computador 
 4. Compila el binario release una sola vez con: cargo build --release --bin OrthoCraft
 5. Crea un acceso nativo para abrirla como cualquier programa:
    - En macOS: ejecuta ./scripts/install_macos_app.sh para instalar /Applications/OrthoCraft.app (con ícono, Spotlight y Dock).
-   - En Windows: crea un acceso directo en Escritorio/Menú Inicio hacia target\release\OrthoCraft.exe.
-   - En Linux: crea ~/.local/share/applications/orthocraft.desktop apuntando a target/release/OrthoCraft.
+   - En Windows: ejecuta .\scripts\install_windows_app.ps1 para crear los accesos directos en Escritorio y Menú Inicio (con ícono) hacia target\release\OrthoCraft.exe.
+   - En Linux: ejecuta ./scripts/install_linux_app.sh para instalar ~/.local/share/applications/orthocraft.desktop (con ícono) apuntando a target/release/OrthoCraft.
 6. Abre OrthoCraft y recuérdame brevemente que las próximas actualizaciones se instalan desde dentro de la app con el botón "Actualizar" (barra superior).
 ```
 
