@@ -21,6 +21,7 @@ use crate::theme::{
 
 const REPO_API_URL: &str =
     "https://api.github.com/repos/DrParraLabs/OrthoCraft/releases?per_page=10";
+const REPO_TAGS_URL: &str = "https://api.github.com/repos/DrParraLabs/OrthoCraft/tags?per_page=20";
 const RELEASES_WEB_URL: &str = "https://github.com/DrParraLabs/OrthoCraft/releases";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -206,7 +207,18 @@ impl UpdaterState {
                     });
                 } else if let Some(ref info) = self.latest {
                     let (badge, color) = if info.is_newer {
-                        (format!("Nueva versión disponible: {}", info.tag_name), ACCENT_EMERALD)
+                        (
+                            format!("Nueva versión disponible: {}", info.tag_name),
+                            ACCENT_EMERALD,
+                        )
+                    } else if parse_semver(CURRENT_VERSION) > parse_semver(&info.tag_name) {
+                        (
+                            format!(
+                                "Ya estás al día (instalada v{CURRENT_VERSION} · última publicada {})",
+                                info.tag_name
+                            ),
+                            ACCENT_TEAL,
+                        )
                     } else {
                         (
                             format!("Ya tienes la última versión ({})", info.tag_name),
@@ -401,8 +413,37 @@ fn fetch_latest_release() -> Result<ReleaseInfo, String> {
         }
     }
 
+    // Also check Git tags in case a preview tag was pushed without creating a Release object yet
+    if let Ok(mut resp) = ureq::get(REPO_TAGS_URL)
+        .header("User-Agent", &format!("OrthoCraft/{CURRENT_VERSION}"))
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        && let Ok(tags_body) = resp.body_mut().read_to_string()
+        && let Ok(tags) = serde_json::from_str::<Vec<Value>>(&tags_body)
+    {
+        for item in tags {
+            let Some(tag) = item.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(ver) = parse_semver(tag) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(b, _)| ver > *b) {
+                let info = ReleaseInfo {
+                    tag_name: tag.to_string(),
+                    html_url: format!(
+                        "https://github.com/DrParraLabs/OrthoCraft/releases/tag/{tag}"
+                    ),
+                    notes: String::new(),
+                    is_newer: is_newer_version(CURRENT_VERSION, tag),
+                };
+                best = Some((ver, info));
+            }
+        }
+    }
+
     best.map(|(_, info)| info)
-        .ok_or_else(|| "No se encontraron releases publicados en GitHub todavía.".into())
+        .ok_or_else(|| "No se encontraron releases ni tags publicados en GitHub todavía.".into())
 }
 
 fn run_cmd_stream(cmd: &mut Command, tx: &mpsc::Sender<BgEvent>) -> Result<(), String> {
