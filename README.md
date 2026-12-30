@@ -154,20 +154,18 @@ Instala OrthoCraft (https://github.com/DrParraLabs/OrthoCraft) en mi computador 
 
 </details>
 
-### One-Command Install (If Git & Rust Are Already Installed)
+### One-Command Install (Auto-Installs Rust & Dependencies)
 
-- **macOS:**
+- **macOS & Linux:**
   ```bash
-  git clone https://github.com/DrParraLabs/OrthoCraft.git ~/OrthoCraft && cd ~/OrthoCraft && cargo build --release --bin OrthoCraft && ./scripts/install_macos_app.sh
-  ```
-- **Linux:**
-  ```bash
-  git clone https://github.com/DrParraLabs/OrthoCraft.git ~/OrthoCraft && cd ~/OrthoCraft && cargo build --release --bin OrthoCraft && ./scripts/install_linux_app.sh
+  curl -fsSL https://raw.githubusercontent.com/DrParraLabs/OrthoCraft/main/scripts/install.sh | bash
   ```
 - **Windows (PowerShell):**
   ```powershell
-  git clone https://github.com/DrParraLabs/OrthoCraft.git "$HOME\OrthoCraft"; cd "$HOME\OrthoCraft"; cargo build --release --bin OrthoCraft; .\scripts\install_windows_app.ps1
+  irm https://raw.githubusercontent.com/DrParraLabs/OrthoCraft/main/scripts/install.ps1 | iex
   ```
+
+Both scripts install missing dependencies (Rust/Git and native build libraries on Linux), clone into `~/OrthoCraft`, build the release binary once, and install the native app launcher (`/Applications/OrthoCraft.app`, Desktop/Start Menu shortcut, or `.desktop` entry). Future updates work in **1 click** inside the app via the **«Actualizar»** button.
 
 ### macOS (Apple Silicon & Intel)
 
