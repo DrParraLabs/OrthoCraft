@@ -192,8 +192,11 @@ impl OrthoCraftApp {
         }
         if open_picker
             && let Some(path) = rfd::FileDialog::new()
-                .set_title(format!("Seleccionar STL — {}", kind.label()))
-                .add_filter("Modelos STL", &["stl", "STL"])
+                .set_title(format!("Seleccionar modelo 3D — {}", kind.label()))
+                .add_filter(
+                    "Modelos 3D (STL/PLY/OBJ)",
+                    &["stl", "STL", "ply", "PLY", "obj", "OBJ"],
+                )
                 .pick_file()
         {
             if self.state.icp_compare_active || self.state.viewing_prev_models_visit.is_some() {

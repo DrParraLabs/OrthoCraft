@@ -20,7 +20,7 @@ use orthocraft_core::{
     Aabb, AlignmentSimulation, ArchAnalysisOverlay, ArchForm, ArchKind, BaseBuildConfig,
     BaseBuildReport, BaseStyle, IcpResult, IntermolarCriterion, LABEL_GINGIVA, MeshBvh,
     MeshSegmentation, Ray, RaycastHit, TriangleMesh, build_printable_base, demo,
-    load_stl_from_bytes, save_binary_stl,
+    load_mesh_from_bytes, save_binary_stl,
 };
 use orthocraft_ortho::{ArchDiscrepancyInput, BoltonInput, PointMeasurement, TransverseWidths};
 use orthocraft_render::{
@@ -565,7 +565,7 @@ impl AppState {
             .and_then(|n| n.to_str())
             .unwrap_or("model.stl");
         let stl_hash = orthocraft_vault::sha256_hex_prefix(&raw_bytes, 16);
-        match load_stl_from_bytes(mesh_name, &raw_bytes) {
+        match load_mesh_from_bytes(mesh_name, &raw_bytes) {
             Ok(mesh) => {
                 self.set_arch_load_error(kind, None);
                 self.set_arch_mesh(kind, mesh);
@@ -673,7 +673,12 @@ impl AppState {
         }
 
         let bvh = MeshBvh::build(&mesh);
-        let gpu_handle = upload_mesh(&wgpu_state, &mesh);
+        let has_native_colors = mesh.vertex_colors.is_some();
+        let gpu_handle = if let Some(ref cols) = mesh.vertex_colors {
+            upload_mesh_with_colors(&wgpu_state, &mesh, Some(cols))
+        } else {
+            upload_mesh(&wgpu_state, &mesh)
+        };
         let color = match kind {
             ArchKind::Upper => [0.89, 0.87, 0.82], // Warm dental stone ivory
             ArchKind::Lower => [0.78, 0.84, 0.90], // Subtle cool slate-ivory
@@ -716,7 +721,7 @@ impl AppState {
             visible: true,
             alpha: 1.0,
             color,
-            using_vertex_colors: false,
+            using_vertex_colors: has_native_colors,
             segmentation: None,
             seg_source: None,
             analysis_overlay: None,

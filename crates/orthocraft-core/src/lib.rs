@@ -8,6 +8,7 @@ pub mod base_builder;
 pub mod bvh;
 pub mod demo;
 pub mod mesh;
+pub mod mesh_io;
 #[cfg(feature = "onnx")]
 pub mod onnx_seg;
 pub mod registration;
@@ -19,6 +20,9 @@ pub mod tooth_templates;
 pub use base_builder::{BaseBuildConfig, BaseBuildReport, BaseStyle, build_printable_base};
 pub use bvh::{MeshBvh, Ray, RaycastHit};
 pub use mesh::{Aabb, ArchKind, MeshError, TriangleMesh};
+pub use mesh_io::{
+    load_mesh_from_bytes, load_mesh_from_path, load_obj_from_bytes, load_ply_from_bytes,
+};
 #[cfg(feature = "onnx")]
 pub use onnx_seg::{segment_mesh_onnx, shared_ort_env};
 pub use registration::{

@@ -96,6 +96,8 @@ pub struct TriangleMesh {
     pub positions: Vec<DVec3>,
     pub normals: Vec<DVec3>,
     pub indices: Vec<u32>,
+    /// Optional per-vertex sRGB colors (`0.0..=1.0`) preserved from color intraoral scans (`.ply`/`.obj`).
+    pub vertex_colors: Option<Vec<[f32; 3]>>,
     pub aabb: Aabb,
 }
 
@@ -147,8 +149,17 @@ impl TriangleMesh {
             positions,
             normals,
             indices,
+            vertex_colors: None,
             aabb,
         })
+    }
+
+    /// Attaches per-vertex RGB colors (`0.0..=1.0`) if the count matches `positions.len()`.
+    pub fn with_vertex_colors(mut self, colors: Vec<[f32; 3]>) -> Self {
+        if colors.len() == self.positions.len() {
+            self.vertex_colors = Some(colors);
+        }
+        self
     }
 
     #[inline]

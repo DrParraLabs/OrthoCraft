@@ -175,22 +175,23 @@ impl OrthoCraftApp {
         for file in dropped {
             let path = file.path();
             if !path.as_os_str().is_empty() {
-                let is_stl = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("stl"));
+                let is_mesh = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    matches!(e.to_ascii_lowercase().as_str(), "stl" | "ply" | "obj")
+                });
                 let is_dcm = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
                     matches!(e.to_ascii_lowercase().as_str(), "dcm" | "dicom" | "ima")
                 });
-                if is_stl {
+                if is_mesh {
                     let kind = self.state.infer_drop_arch(path);
                     self.state.load_arch_from_path(kind, path);
                 } else if is_dcm || path.is_dir() {
                     self.state.workspace_mode = WorkspaceMode::DicomCbct;
                     self.state.dicom_ui.load_from_path(path);
                 } else {
-                    self.state.status_message =
-                        Some("Formato no soportado aún. Arrastra un archivo .STL o .DCM".into());
+                    self.state.status_message = Some(
+                        "Formato no soportado aún. Arrastra un archivo .STL, .PLY, .OBJ o .DCM"
+                            .into(),
+                    );
                 }
             }
         }
@@ -349,7 +350,7 @@ impl OrthoCraftApp {
                     "Procesamiento 100% local · Arrastra un .dcm o carpeta CBCT al visor"
                 }
                 WorkspaceMode::Models3D => {
-                    "Procesamiento 100% local · Arrastra archivos .STL al visor"
+                    "Procesamiento 100% local · Arrastra archivos .STL, .PLY o .OBJ al visor"
                 }
                 WorkspaceMode::Cephalometry2D => {
                     "Procesamiento 100% local · Arrastra radiografías PNG/JPG"
