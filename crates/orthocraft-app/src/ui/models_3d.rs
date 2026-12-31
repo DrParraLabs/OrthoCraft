@@ -1878,6 +1878,92 @@ impl OrthoCraftApp {
             });
 
             ui.add_space(6.0);
+            card_frame(ui, |ui| {
+                ui.label(
+                    RichText::new("Planes Alternativos (Comparar Variantes)")
+                        .strong()
+                        .size(12.0),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    let can_save = self.state.sim_variants(kind).len() < 4;
+                    if ui
+                        .add_enabled(
+                            can_save,
+                            egui::Button::new("+ Guardar variante (máx. 4)").small(),
+                        )
+                        .clicked()
+                    {
+                        self.state.save_current_sim_variant(kind);
+                    }
+                    if ui
+                        .small_button("Comparar 3 formas")
+                        .on_hover_text("Genera variantes Ovoide, Cuadrada y Triangular sin duplicar el STL ni las raíces")
+                        .clicked()
+                    {
+                        self.state.generate_all_arch_form_variants(kind);
+                    }
+                });
+                let variants = self.state.sim_variants(kind).to_vec();
+                let active_idx = self.state.active_sim_variant_idx(kind);
+                if !variants.is_empty() {
+                    let mut pick = None;
+                    let mut remove = None;
+                    ui.separator();
+                    egui::Grid::new(("sim_variants_grid", kind))
+                        .num_columns(6)
+                        .spacing([8.0, 3.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("Plan").strong().size(10.0).color(TEXT_MUTED));
+                            ui.label(RichText::new("+Exp.").strong().size(10.0).color(TEXT_MUTED));
+                            ui.label(RichText::new("Máx.").strong().size(10.0).color(TEXT_MUTED));
+                            ui.label(RichText::new("Media").strong().size(10.0).color(TEXT_MUTED));
+                            ui.label(RichText::new("Rot.").strong().size(10.0).color(TEXT_MUTED));
+                            ui.label("");
+                            ui.end_row();
+                            for (i, v) in variants.iter().enumerate() {
+                                if ui
+                                    .selectable_label(
+                                        active_idx == Some(i),
+                                        RichText::new(&v.name).size(10.5),
+                                    )
+                                    .clicked()
+                                {
+                                    pick = Some(i);
+                                }
+                                ui.label(
+                                    RichText::new(format!("+{:.1}", v.arch_expansion_mm))
+                                        .size(10.5),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{:.1}", v.max_displacement_mm))
+                                        .size(10.5),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{:.1}", v.mean_displacement_mm))
+                                        .size(10.5),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{:.0}°", v.max_rotation_deg)).size(10.5),
+                                );
+                                if ui
+                                    .small_button(RichText::new("×").color(ACCENT_ROSE))
+                                    .clicked()
+                                {
+                                    remove = Some(i);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    if let Some(i) = pick {
+                        self.state.activate_sim_variant(kind, i);
+                    }
+                    if let Some(i) = remove {
+                        self.state.remove_sim_variant(kind, i);
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
             ui.label(
                 RichText::new(
                     "Aviso: simulación visual educativa para demostración en sillón. No constituye plan biomecánico ni prescripción de alineadores.",

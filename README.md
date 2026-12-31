@@ -52,7 +52,7 @@ If OrthoCraft helps your research, education, or open-source orthodontics workfl
 - **Drag & Drop / File Picker STL Loading**: Supports binary and ASCII `.stl` scans with automatic vertex welding, smooth area-weighted normals, and automatic **Y-Up** (Medit / iTero) vs. **Z-Up** (3Shape / CAD) detection.
 - **Date-Separated STL Storage & Historical Preview**: Visits save STLs separately by SHA-256 hash so newer scans never overwrite earlier dates; **`Ver fechas previas…`** opens past models read-only without affecting the active visit.
 - **3D-Printable Orthodontic Bases (`Zócalos 3D`)**: Watertight **Horseshoe** and **Study** bases (solid or hollowed for resin savings) with optional embossed text.
-- **Interactive Viewport**: Orbit, pan, pinch-to-zoom, persistent visibility & opacity HUD (`Sup.` / `Inf.`), camera presets, **3D Surface Caliper (`Regla 3D`, shortcut `M`)**, and multi-step **Undo (`⌘Z` / `Ctrl+Z`)**.
+- **Interactive Viewport & Chairside Presentation Mode (`F11`)**: Orbit, pan, pinch-to-zoom, persistent visibility & opacity HUD (`Sup.` / `Inf.`), camera presets, **3D Surface Caliper (`Regla 3D`, shortcut `M`)**, multi-step **Undo (`⌘Z` / `Ctrl+Z`)**, **live case-pipeline status tabs** & active-step guidance bar, selectable **Dark (Radiology) / Light (Clinic)** theme, and clean full-screen **Presentation Mode (`Presentar` / `F11`)** with floating HUD for patients.
 
 ### 2. Orthodontic Analysis (`Ortodoncia`)
 - **Calibrated Mesiodistal Extraction & Editable Crowns (`6–6`)**: Connected-component filtering eliminates stray segmentation specks on neighboring teeth. Extracted chords are fully draggable on the STL surface alongside a manual 2-click caliper mode.
@@ -75,6 +75,7 @@ If OrthoCraft helps your research, education, or open-source orthodontics workfl
   - **Airway Analysis**: Total volume (`cm³`), minimum cross-sectional area (`mm²`), and jump-to-narrowest-slice button.
   - **2D Ruler (mm) & Angle (°)** directly on Axial/Coronal/Sagittal using real DICOM `PixelSpacing`.
   - **STL + CBCT ICP Alignment**: Registers loaded Upper/Lower STLs onto extracted cortical/enamel CBCT surface points via `trimmed_icp`.
+  - **3D ↔ MPR Raycast Sync & FDI Sector Bar**: Double-clicking on the 3D CBCT volume snaps Axial, Coronal, Sagittal, and the perpendicular cross-section straight to that voxel; quick-jump FDI sector buttons (`18-17` … `27-28`) navigate along the panoramic curve.
 - **Full Trackpad Ergonomics & Fullscreen (`⛶`)**: Pinch/wheel zoom, 3-finger/drag pan, 2-finger/right-drag orbit in 3D, 2-finger slice scrolling in MPR, double-click reset, and maximize/restore (`⛶` / `↙ 4 vistas` / `Esc`) on every quadrant.
 
 ### 4. 3D Registration (`ICP`) & Longitudinal Comparison
@@ -83,13 +84,13 @@ If OrthoCraft helps your research, education, or open-source orthodontics workfl
 
 ### 5. Crown Segmentation (`Coronas`) & Chairside Outcome Simulator (`Simulador`)
 - **Native ONNX Segmentation (`iMeshSegNet`)**: 17-class FDI segmentation via ONNX Runtime (`ort`) cached permanently per STL content SHA-256 (`.seg.bin`), with adjacency smoothing and a 3D **FDI Correction Brush**.
-- **Chairside Outcome Simulator**: Rigid alignment plans along **Ovoide**, **Cuadrada**, or **Triangular** arch forms, optional **3D anatomical crown+root template matching** (University of Dundee CC-BY atlas), and live **Antes (0%) ↔ Después (100%)** animation.
+- **Chairside Outcome Simulator & Multi-Plan Variants**: Rigid alignment plans along **Ovoide**, **Cuadrada**, or **Triangular** arch forms, optional **3D anatomical crown+root template matching** (University of Dundee CC-BY atlas), up to **4 switchable plan variants** per arch without duplicating the base STL or root meshes, and live **Antes (0%) ↔ Después (100%)** animation.
 
 ### 6. 2D Cephalometry (`Cefalometría 2D`)
-- **In-Memory Radiograph Viewer**: PNG/JPG lateral cephalograms, panoramic & PA radiographs with cursor-anchored zoom, pan, ruler calibration (`px/mm`), and optional 1-click **`CEPHA29`** auto-tracing.
-- **Clinical Panels, Profilogram & Multi-Page Export**: **Steiner**, **Ricketts**, **Palatal & Soft Tissue (E-Line)**, **Björk–Jarabak**, **McNamara (1984)**, **Tweed & Wits (AO–BO)**, and **Downs & Kim (ODI/APDI)** using **Chilean-Latin norms (Wang et al., 2023)** alongside classical norms, plus an interactive **SD Profilogram (Wigglegram)**. Exports to **Markdown** and multi-page **PDF**.
+- **In-Memory Radiograph Viewer**: PNG/JPG lateral cephalograms, panoramic & PA radiographs with cursor-anchored zoom, pan, ruler calibration (`px/mm`), **4× point-locator magnifier loupe**, **guided step-by-step digitization** by analysis with anatomical hints, explicit **AI low-confidence review alerts**, and optional 1-click **`CEPHA29`** auto-tracing.
+- **Clinical Panels, Custom Wizard, Profilogram & Multi-Page Export**: **Steiner**, **Ricketts**, **Palatal & Soft Tissue (E-Line)**, **Björk–Jarabak**, **McNamara (1984)**, **Tweed & Wits (AO–BO)**, and **Downs & Kim (ODI/APDI)** using **Chilean-Latin norms (Wang et al., 2023)** alongside classical norms, a persistent **Custom Cephalometric Analysis Wizard** (4 formula types), and an interactive **SD Profilogram (Wigglegram)**. Exports to **Markdown** and multi-page **PDF** with configurable **Clinic / Doctor letterhead**.
 - **ABO Longitudinal Superimposition (`T0 vs T1`)**: Regional and cranial-base registration (`S–N`, `Ba–N`, `ANS–PNS`, `Go–Gn`) across saved visits (or manual `T0` snapshot) with `Δ` summary table and amber overlay.
-- **Interactive 2D VTO / STO Simulator**: Educational profile displacement sliders (`Maxilar`, `Mandíbula`, `U1`, `L1`) with live `24×16` mesh morphing of the overlaid profile photograph.
+- **Interactive 2D VTO / STO Simulator**: Educational profile displacement sliders (`Maxilar`, `Mandíbula`, `U1`, `L1`), up to **4 saved plan variants with side-by-side overlay comparison** (`verde` vs. `celeste`), and live `24×16` mesh morphing of the overlaid profile photograph.
 
 ### 7. Clinical Photography (`Fotografías`)
 - **9-View Orthodontic Cross Montage**: 4 extraoral 3:4 views + 5 intraoral views with native `.heic`/`.heif` support, non-destructive edits, full-screen lightbox, optional local AI (`YuNet` + `CLIP`), optional **uniform studio background matting** (`Xenova/modnet`, Apache-2.0, ~6.6 MB), **2D facial aesthetics guides** (thirds, fifths & `G'–Sn–Pog'` convexity), **Before/After curtain comparator** across saved visits, and **PNG montage export**.

@@ -76,6 +76,21 @@ struct GingivaSkinEntry {
     total_blend: f64,
 }
 
+/// Lightweight alternative alignment plan snapshot sharing the same base STL and 3D roots mesh.
+#[derive(Debug, Clone)]
+pub struct AlignmentPlanVariant {
+    pub name: String,
+    pub arch: ArchKind,
+    pub arch_form: ArchForm,
+    pub plans: Vec<ToothAlignmentPlan>,
+    pub ideal_arch_curve: Vec<DVec3>,
+    pub arch_expansion_mm: f64,
+    pub required_arch_length_mm: f64,
+    pub max_displacement_mm: f64,
+    pub mean_displacement_mm: f64,
+    pub max_rotation_deg: f64,
+}
+
 /// Complete chairside alignment simulation for one arch.
 #[derive(Debug, Clone)]
 pub struct AlignmentSimulation {
@@ -1059,11 +1074,44 @@ impl AlignmentSimulation {
             .fold(0.0, f64::max)
     }
 
+    pub fn mean_displacement_mm(&self) -> f64 {
+        if self.plans.is_empty() {
+            return 0.0;
+        }
+        self.plans.iter().map(|p| p.displacement_mm).sum::<f64>() / self.plans.len() as f64
+    }
+
     pub fn max_rotation_deg(&self) -> f64 {
         self.plans
             .iter()
             .map(|p| p.rotation_deg)
             .fold(0.0, f64::max)
+    }
+
+    pub fn extract_variant(&self, name: impl Into<String>) -> AlignmentPlanVariant {
+        AlignmentPlanVariant {
+            name: name.into(),
+            arch: self.arch,
+            arch_form: self.arch_form,
+            plans: self.plans.clone(),
+            ideal_arch_curve: self.ideal_arch_curve.clone(),
+            arch_expansion_mm: self.arch_expansion_mm,
+            required_arch_length_mm: self.required_arch_length_mm,
+            max_displacement_mm: self.max_displacement_mm(),
+            mean_displacement_mm: self.mean_displacement_mm(),
+            max_rotation_deg: self.max_rotation_deg(),
+        }
+    }
+
+    pub fn apply_variant(&mut self, variant: &AlignmentPlanVariant) {
+        if self.arch != variant.arch {
+            return;
+        }
+        self.arch_form = variant.arch_form;
+        self.plans = variant.plans.clone();
+        self.ideal_arch_curve = variant.ideal_arch_curve.clone();
+        self.arch_expansion_mm = variant.arch_expansion_mm;
+        self.required_arch_length_mm = variant.required_arch_length_mm;
     }
 
     pub fn max_upright_deg(&self) -> f64 {
@@ -1520,5 +1568,27 @@ mod tests {
             "expected vertical uprighting correction for tilted FDI 11, got {:.2} deg",
             plan11.upright_deg
         );
+    }
+
+    #[test]
+    fn alignment_plan_variants_switch_without_duplicating_mesh() {
+        let upper = generate_demo_arch(ArchKind::Upper);
+        let seg = heuristic_arch_segmentation(&upper, ArchKind::Upper);
+        let mut sim = AlignmentSimulation::build(&upper, &seg, ArchKind::Upper, ArchForm::Ovoid)
+            .expect("ovoid simulation");
+        let v_ovoid = sim.extract_variant("Plan 1 · Ovoide");
+        let sim_sq = AlignmentSimulation::build(&upper, &seg, ArchKind::Upper, ArchForm::Square)
+            .expect("square simulation");
+        let v_square = sim_sq.extract_variant("Plan 2 · Cuadrada");
+
+        sim.apply_variant(&v_square);
+        assert_eq!(sim.arch_form, ArchForm::Square);
+        assert!((sim.arch_expansion_mm - v_square.arch_expansion_mm).abs() < 1e-9);
+        assert_eq!(sim.plans.len(), v_square.plans.len());
+
+        sim.apply_variant(&v_ovoid);
+        assert_eq!(sim.arch_form, ArchForm::Ovoid);
+        assert!((sim.arch_expansion_mm - v_ovoid.arch_expansion_mm).abs() < 1e-9);
+        assert_eq!(sim.original_positions.len(), upper.positions.len());
     }
 }

@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use orthocraft_ceph::{CustomCephDef, CustomMetricKind, LandmarkId, landmark_from_code};
 use orthocraft_core::{ArchForm, BaseStyle, IntermolarCriterion};
 use serde_json::{Value, json};
 
@@ -91,6 +92,7 @@ struct UserPreferences {
     clinic_name: String,
     doctor_name: String,
     clinical_theme: crate::theme::ClinicalTheme,
+    custom_ceph_defs: Vec<CustomCephDef>,
 }
 
 impl UserPreferences {
@@ -115,6 +117,7 @@ impl UserPreferences {
             clinic_name: state.clinic_name.clone(),
             doctor_name: state.doctor_name.clone(),
             clinical_theme: state.clinical_theme,
+            custom_ceph_defs: state.ceph_ui.custom_defs.clone(),
         }
     }
 
@@ -150,6 +153,7 @@ impl UserPreferences {
         state.clinic_name = self.clinic_name.clone();
         state.doctor_name = self.doctor_name.clone();
         state.clinical_theme = self.clinical_theme;
+        state.ceph_ui.custom_defs = self.custom_ceph_defs.clone();
     }
 
     fn to_json_string(&self) -> Result<String, serde_json::Error> {
@@ -174,6 +178,18 @@ impl UserPreferences {
             "clinic_name": self.clinic_name,
             "doctor_name": self.doctor_name,
             "clinical_theme": self.clinical_theme.as_id(),
+            "custom_ceph_defs": self
+                .custom_ceph_defs
+                .iter()
+                .map(|d| {
+                    json!({
+                        "name": d.name,
+                        "kind": d.kind.as_id(),
+                        "landmarks": d.landmarks.iter().map(|id| id.info().code).collect::<Vec<_>>(),
+                        "norm": d.norm.map(|(m, s)| json!([m, s])),
+                    })
+                })
+                .collect::<Vec<_>>(),
         });
         serde_json::to_string_pretty(&val)
     }
@@ -242,6 +258,44 @@ impl UserPreferences {
                 .and_then(Value::as_str)
                 .map(crate::theme::ClinicalTheme::from_id)
                 .unwrap_or(defaults.clinical_theme),
+            custom_ceph_defs: obj
+                .get("custom_ceph_defs")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let o = item.as_object()?;
+                            let name = o.get("name")?.as_str()?.trim().to_string();
+                            if name.is_empty() {
+                                return None;
+                            }
+                            let kind = CustomMetricKind::from_id(o.get("kind")?.as_str()?);
+                            let landmarks: Vec<LandmarkId> = o
+                                .get("landmarks")?
+                                .as_array()?
+                                .iter()
+                                .filter_map(|c| landmark_from_code(c.as_str()?))
+                                .collect();
+                            if landmarks.len() < kind.arity() {
+                                return None;
+                            }
+                            let norm = o.get("norm").and_then(Value::as_array).and_then(|n| {
+                                if n.len() == 2 {
+                                    Some((n[0].as_f64()?, n[1].as_f64()?))
+                                } else {
+                                    None
+                                }
+                            });
+                            Some(CustomCephDef {
+                                name,
+                                kind,
+                                landmarks,
+                                norm,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_else(|| defaults.custom_ceph_defs.clone()),
         })
     }
 }
@@ -316,6 +370,7 @@ mod tests {
             clinic_name: String::new(),
             doctor_name: String::new(),
             clinical_theme: crate::theme::ClinicalTheme::DarkRadiology,
+            custom_ceph_defs: Vec::new(),
         };
 
         let custom = UserPreferences {
@@ -338,6 +393,12 @@ mod tests {
             clinic_name: "Clínica Ortho".to_string(),
             doctor_name: "Dra. Demo".to_string(),
             clinical_theme: crate::theme::ClinicalTheme::LightClinic,
+            custom_ceph_defs: vec![CustomCephDef {
+                name: "S–N (mm)".to_string(),
+                kind: CustomMetricKind::DistanceMm,
+                landmarks: vec![LandmarkId::S, LandmarkId::N],
+                norm: Some((71.0, 3.5)),
+            }],
         };
 
         let json = custom.to_json_string().expect("serialize prefs");

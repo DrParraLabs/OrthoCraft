@@ -301,6 +301,10 @@ pub struct AppState {
     pub sim_stages: usize,
     pub sim_upper: Option<AlignmentSimulation>,
     pub sim_lower: Option<AlignmentSimulation>,
+    pub sim_variants_upper: Vec<orthocraft_core::AlignmentPlanVariant>,
+    pub sim_variants_lower: Vec<orthocraft_core::AlignmentPlanVariant>,
+    pub active_sim_variant_upper: Option<usize>,
+    pub active_sim_variant_lower: Option<usize>,
     pub templates_dl_rx: Option<mpsc::Receiver<Result<usize, String>>>,
 
     // 3D-Printable Orthodontic Model Bases (Zócalos 3D)
@@ -456,6 +460,10 @@ impl AppState {
             sim_stages: 12,
             sim_upper: None,
             sim_lower: None,
+            sim_variants_upper: Vec::new(),
+            sim_variants_lower: Vec::new(),
+            active_sim_variant_upper: None,
+            active_sim_variant_lower: None,
             templates_dl_rx: None,
             base_target_arch: ArchKind::Upper,
             base_style: BaseStyle::Horseshoe,
@@ -749,12 +757,16 @@ impl AppState {
             ArchKind::Upper => {
                 self.seg_running_upper = false;
                 self.sim_upper = None;
+                self.sim_variants_upper.clear();
+                self.active_sim_variant_upper = None;
                 self.base_report_upper = None;
                 self.arch_curve_pts_upper.clear();
             }
             ArchKind::Lower => {
                 self.seg_running_lower = false;
                 self.sim_lower = None;
+                self.sim_variants_lower.clear();
+                self.active_sim_variant_lower = None;
                 self.base_report_lower = None;
                 self.arch_curve_pts_lower.clear();
             }
@@ -857,10 +869,14 @@ impl AppState {
                     ArchKind::Upper => {
                         self.seg_running_upper = false;
                         self.sim_upper = None;
+                        self.sim_variants_upper.clear();
+                        self.active_sim_variant_upper = None;
                     }
                     ArchKind::Lower => {
                         self.seg_running_lower = false;
                         self.sim_lower = None;
+                        self.sim_variants_lower.clear();
+                        self.active_sim_variant_lower = None;
                     }
                 }
                 if self.pending_sim_after_seg == Some(kind) {
@@ -927,11 +943,15 @@ impl AppState {
                     self.seg_running_upper = false;
                     self.base_report_upper = None;
                     self.sim_upper = None;
+                    self.sim_variants_upper.clear();
+                    self.active_sim_variant_upper = None;
                 }
                 ArchKind::Lower => {
                     self.seg_running_lower = false;
                     self.base_report_lower = None;
                     self.sim_lower = None;
+                    self.sim_variants_lower.clear();
+                    self.active_sim_variant_lower = None;
                 }
             }
             if self.pending_sim_after_seg == Some(kind) {
@@ -1001,12 +1021,16 @@ impl AppState {
             ArchKind::Upper => {
                 self.seg_running_upper = false;
                 self.sim_upper = None;
+                self.sim_variants_upper.clear();
+                self.active_sim_variant_upper = None;
                 self.base_report_upper = None;
                 self.arch_curve_pts_upper.clear();
             }
             ArchKind::Lower => {
                 self.seg_running_lower = false;
                 self.sim_lower = None;
+                self.sim_variants_lower.clear();
+                self.active_sim_variant_lower = None;
                 self.base_report_lower = None;
                 self.arch_curve_pts_lower.clear();
             }

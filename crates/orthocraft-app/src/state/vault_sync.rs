@@ -594,6 +594,10 @@ impl AppState {
         self.last_vertex_distances = None;
         self.sim_upper = None;
         self.sim_lower = None;
+        self.sim_variants_upper.clear();
+        self.sim_variants_lower.clear();
+        self.active_sim_variant_upper = None;
+        self.active_sim_variant_lower = None;
         self.sim_progress = 0.0;
         self.sim_playing = false;
         self.base_report_upper = None;
@@ -855,6 +859,10 @@ impl AppState {
         self.last_vertex_distances = None;
         self.sim_upper = None;
         self.sim_lower = None;
+        self.sim_variants_upper.clear();
+        self.sim_variants_lower.clear();
+        self.active_sim_variant_upper = None;
+        self.active_sim_variant_lower = None;
         self.sim_progress = 0.0;
         self.sim_playing = false;
         self.arch_load_error_upper = None;

@@ -45,6 +45,10 @@ impl eframe::App for OrthoCraftApp {
             self.state.dicom_ui.dicom_root_changed = false;
             self.state.save_user_preferences();
         }
+        if self.state.ceph_ui.custom_defs_changed {
+            self.state.ceph_ui.custom_defs_changed = false;
+            self.state.save_user_preferences();
+        }
         if self.state.dicom_ui.volume.is_none() && self.state.dicom_ui.gpu_needs_release {
             if let Some(ref rs) = self.state.wgpu_state {
                 orthocraft_render::remove_volume(rs);
@@ -130,12 +134,31 @@ impl eframe::App for OrthoCraftApp {
                             .and_then(|vid| self.state.visits_cache.iter().find(|v| v.id == vid))
                             .map(|v| (v.label.clone(), v.date_iso.clone()))
                             .unwrap_or_else(|| (String::new(), format!("{ty:04}-{tm:02}-{td:02}")));
+                        let custom_metrics = self
+                            .state
+                            .ceph_ui
+                            .custom_defs
+                            .iter()
+                            .map(|def| {
+                                (
+                                    def.name.clone(),
+                                    orthocraft_ceph::evaluate_custom_metric(
+                                        def,
+                                        &self.state.ceph_ui.points,
+                                        self.state.ceph_ui.calibration,
+                                    ),
+                                    def.kind.unit(),
+                                    def.norm,
+                                )
+                            })
+                            .collect();
                         let report_header = orthocraft_ceph::CephReportHeader {
                             clinic_name: self.state.clinic_name.clone(),
                             doctor_name: self.state.doctor_name.clone(),
                             patient_name: active_patient_name,
                             visit_label,
                             date_iso,
+                            custom_metrics,
                         };
                         draw_radiographs_side_panel(
                             ui,
@@ -658,6 +681,25 @@ impl OrthoCraftApp {
                                             );
                                         }
                                         ui.checkbox(&mut self.state.sim_show_3d_roots, "Raíces 3D");
+                                        let vlen = self.state.sim_variants(kind).len();
+                                        if vlen >= 2 {
+                                            let active_vi = self.state.active_sim_variant_idx(kind);
+                                            let mut pick_vi = None;
+                                            for i in 0..vlen {
+                                                if ui
+                                                    .selectable_label(
+                                                        active_vi == Some(i),
+                                                        format!("P{}", i + 1),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    pick_vi = Some(i);
+                                                }
+                                            }
+                                            if let Some(i) = pick_vi {
+                                                self.state.activate_sim_variant(kind, i);
+                                            }
+                                        }
                                     }
                                     if self.state.upper.is_some() && self.state.lower.is_some() {
                                         let mut occ = self.state.occlusogram_enabled;

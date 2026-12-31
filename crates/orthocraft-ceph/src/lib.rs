@@ -13,7 +13,10 @@ pub mod export;
 pub mod landmarks;
 pub mod superimposition;
 
-pub use analysis::{CephMetric, CephNorm, CephPanel, CephReport, evaluate_cephalometry};
+pub use analysis::{
+    CephMetric, CephNorm, CephPanel, CephReport, CustomCephDef, CustomMetricKind,
+    evaluate_cephalometry, evaluate_custom_metric,
+};
 pub use cepha29::{
     CEPHA29_ATTRIBUTION, CEPHA29_INT8_FILENAME, CEPHA29_INT8_URL, Cepha29OnnxDetector,
 };

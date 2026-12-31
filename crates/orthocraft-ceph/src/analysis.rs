@@ -56,6 +56,116 @@ impl CephPanel {
     }
 }
 
+/// Geometric formula kind for clinician-defined cephalometric measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CustomMetricKind {
+    #[default]
+    Angle3Pt,
+    Angle4Pt,
+    PointToLineMm,
+    DistanceMm,
+}
+
+impl CustomMetricKind {
+    pub const ALL: [Self; 4] = [
+        Self::Angle3Pt,
+        Self::Angle4Pt,
+        Self::PointToLineMm,
+        Self::DistanceMm,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Angle3Pt => "Ángulo 3 pts (A–V–C, °)",
+            Self::Angle4Pt => "Ángulo 2 líneas (A–B / C–D, °)",
+            Self::PointToLineMm => "Distancia P a línea A–B (mm)",
+            Self::DistanceMm => "Distancia lineal A–B (mm)",
+        }
+    }
+
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::Angle3Pt => "angle_3pt",
+            Self::Angle4Pt => "angle_4pt",
+            Self::PointToLineMm => "point_to_line_mm",
+            Self::DistanceMm => "distance_mm",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "angle_4pt" => Self::Angle4Pt,
+            "point_to_line_mm" => Self::PointToLineMm,
+            "distance_mm" => Self::DistanceMm,
+            _ => Self::Angle3Pt,
+        }
+    }
+
+    pub fn arity(self) -> usize {
+        match self {
+            Self::Angle3Pt => 3,
+            Self::Angle4Pt => 4,
+            Self::PointToLineMm => 3,
+            Self::DistanceMm => 2,
+        }
+    }
+
+    pub fn unit(self) -> &'static str {
+        match self {
+            Self::Angle3Pt | Self::Angle4Pt => "°",
+            Self::PointToLineMm | Self::DistanceMm => " mm",
+        }
+    }
+}
+
+/// Clinician-defined custom cephalometric measurement definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CustomCephDef {
+    pub name: String,
+    pub kind: CustomMetricKind,
+    pub landmarks: Vec<LandmarkId>,
+    pub norm: Option<(f64, f64)>,
+}
+
+/// Evaluates a single clinician-defined cephalometric measurement from placed landmarks.
+pub fn evaluate_custom_metric(
+    def: &CustomCephDef,
+    points: &HashMap<LandmarkId, [f64; 2]>,
+    calibration: Option<CephCalibration>,
+) -> Option<f64> {
+    let pt = |idx: usize| -> Option<[f64; 2]> {
+        let id = def.landmarks.get(idx)?;
+        points.get(id).copied()
+    };
+    match def.kind {
+        CustomMetricKind::Angle3Pt => {
+            if def.landmarks.len() < 3 {
+                return None;
+            }
+            angle_at(pt(0)?, pt(1)?, pt(2)?)
+        }
+        CustomMetricKind::Angle4Pt => {
+            if def.landmarks.len() < 4 {
+                return None;
+            }
+            Some(acute_line_angle(pt(0)?, pt(1)?, pt(2)?, pt(3)?))
+        }
+        CustomMetricKind::PointToLineMm => {
+            if def.landmarks.len() < 3 {
+                return None;
+            }
+            let px = signed_to_line(pt(0)?, pt(1)?, pt(2)?, face_direction(points))?;
+            Some(calibration?.px_to_mm(px))
+        }
+        CustomMetricKind::DistanceMm => {
+            if def.landmarks.len() < 2 {
+                return None;
+            }
+            Some(calibration?.px_to_mm(dist(pt(0)?, pt(1)?)))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct CephNorm {
     pub mean: f64,
@@ -1100,5 +1210,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn evaluates_all_four_custom_ceph_metric_kinds() {
+        let mut pts = HashMap::new();
+        pts.insert(LandmarkId::S, [100.0, 100.0]);
+        pts.insert(LandmarkId::N, [200.0, 100.0]);
+        pts.insert(LandmarkId::A, [200.0, 160.0]);
+        pts.insert(LandmarkId::B, [200.0, 200.0]);
+        pts.insert(LandmarkId::PNS, [100.0, 160.0]);
+        pts.insert(LandmarkId::ANS, [200.0, 160.0]);
+        let cal = Some(CephCalibration {
+            pixels_per_mm: 5.0,
+            reference_mm: 10.0,
+        });
+
+        let ang3 = CustomCephDef {
+            name: "SNA custom".into(),
+            kind: CustomMetricKind::Angle3Pt,
+            landmarks: vec![LandmarkId::S, LandmarkId::N, LandmarkId::A],
+            norm: Some((82.0, 2.0)),
+        };
+        assert!((evaluate_custom_metric(&ang3, &pts, cal).unwrap() - 90.0).abs() < 1e-6);
+
+        let ang4 = CustomCephDef {
+            name: "SN/PP".into(),
+            kind: CustomMetricKind::Angle4Pt,
+            landmarks: vec![
+                LandmarkId::S,
+                LandmarkId::N,
+                LandmarkId::PNS,
+                LandmarkId::ANS,
+            ],
+            norm: None,
+        };
+        assert!(evaluate_custom_metric(&ang4, &pts, cal).unwrap().abs() < 1e-6);
+
+        let dline = CustomCephDef {
+            name: "A to SN".into(),
+            kind: CustomMetricKind::PointToLineMm,
+            landmarks: vec![LandmarkId::A, LandmarkId::S, LandmarkId::N],
+            norm: None,
+        };
+        assert!((evaluate_custom_metric(&dline, &pts, cal).unwrap().abs() - 12.0).abs() < 1e-6);
+        assert!(evaluate_custom_metric(&dline, &pts, None).is_none());
+
+        let dlin = CustomCephDef {
+            name: "S-N mm".into(),
+            kind: CustomMetricKind::DistanceMm,
+            landmarks: vec![LandmarkId::S, LandmarkId::N],
+            norm: Some((70.0, 3.0)),
+        };
+        assert!((evaluate_custom_metric(&dlin, &pts, cal).unwrap() - 20.0).abs() < 1e-6);
     }
 }

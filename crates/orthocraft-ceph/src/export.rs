@@ -1,6 +1,9 @@
 use crate::CephCalibration;
 use crate::analysis::{CephPanel, CephReport};
 
+/// Evaluated custom cephalometric row `(name, value, unit, optional (mean, sd) norm)`.
+pub type CustomMetricRow = (String, Option<f64>, &'static str, Option<(f64, f64)>);
+
 /// Optional clinic and patient letterhead printed on exported Markdown/PDF reports.
 #[derive(Debug, Clone, Default)]
 pub struct CephReportHeader {
@@ -9,6 +12,7 @@ pub struct CephReportHeader {
     pub patient_name: String,
     pub visit_label: String,
     pub date_iso: String,
+    pub custom_metrics: Vec<CustomMetricRow>,
 }
 
 impl CephReportHeader {
@@ -72,6 +76,22 @@ pub fn export_markdown_with_header(
                 .map_or_else(|| "—".to_string(), |v| format!("{v:.1}{}", m.unit));
             let norm_str = m.norm.map_or("referencia", |n| n.label);
             out.push_str(&format!("| {} | {} | {} |\n", m.name, val_str, norm_str));
+        }
+        out.push('\n');
+    }
+
+    if let Some(h) = header
+        && !h.custom_metrics.is_empty()
+    {
+        out.push_str("## Mi Análisis Personalizado\n\n");
+        out.push_str("| Medida | Valor | Norma |\n|---|---|---|\n");
+        for (name, val, unit, norm) in &h.custom_metrics {
+            let val_str = val.map_or_else(|| "—".to_string(), |v| format!("{v:.1}{unit}"));
+            let norm_str = norm.map_or_else(
+                || "referencia".to_string(),
+                |(m, s)| format!("{m:.1} ± {s:.1}{unit}"),
+            );
+            out.push_str(&format!("| {name} | {val_str} | {norm_str} |\n"));
         }
         out.push('\n');
     }
@@ -143,6 +163,29 @@ pub fn export_pdf_bytes_with_header(
             lines.push(format!(
                 "{:<34} {:>10}   [{}]",
                 ascii_sanitize(m.name),
+                val_str,
+                norm_str
+            ));
+        }
+        lines.push(String::new());
+    }
+
+    if let Some(h) = header
+        && !h.custom_metrics.is_empty()
+    {
+        lines.push("=== Mi Analisis Personalizado ===".to_string());
+        for (name, val, unit, norm) in &h.custom_metrics {
+            let val_str = val.map_or_else(
+                || "-".to_string(),
+                |v| format!("{v:.1}{}", ascii_sanitize(unit)),
+            );
+            let norm_str = norm.map_or_else(
+                || "referencia".to_string(),
+                |(m, s)| format!("{m:.1} +/- {s:.1}{}", ascii_sanitize(unit)),
+            );
+            lines.push(format!(
+                "{:<34} {:>10}   [{}]",
+                ascii_sanitize(name),
                 val_str,
                 norm_str
             ));
@@ -287,6 +330,7 @@ mod tests {
             patient_name: "Paciente Demo".into(),
             visit_label: "Inicial".into(),
             date_iso: "2026-12-31".into(),
+            custom_metrics: Vec::new(),
         };
         let md = export_markdown_with_header(&report, None, Some(&header));
         assert!(md.contains("**Clínica**: Clínica Dr. Parra"));

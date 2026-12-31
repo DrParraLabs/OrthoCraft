@@ -37,7 +37,7 @@ pub use segmentation::{
     heuristic_arch_segmentation, paint_segmentation_brush, propagate_and_smooth_labels,
     sample_mesh_for_segmentation, smooth_triangle_labels,
 };
-pub use simulator::{AlignmentSimulation, ArchForm, ToothAlignmentPlan};
+pub use simulator::{AlignmentPlanVariant, AlignmentSimulation, ArchForm, ToothAlignmentPlan};
 pub use stl::{load_stl_from_bytes, load_stl_from_path, save_binary_stl, write_binary_stl_bytes};
 pub use tooth_templates::{
     DUNDEE_ATLAS_ATTRIBUTION, DUNDEE_ATLAS_BASE_URL, DUNDEE_ATLAS_FILES, FittedToothTemplate,

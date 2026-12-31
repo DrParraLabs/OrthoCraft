@@ -10,10 +10,10 @@ use eframe::egui::{
 };
 use orthocraft_ceph::{
     ALL_LANDMARKS, CEPHA29_ATTRIBUTION, CEPHA29_INT8_FILENAME, CEPHA29_INT8_URL, CephCalibration,
-    CephPanel, CephReport, CephReportHeader, Cepha29OnnxDetector, DetectorError, LandmarkDetector,
-    LandmarkId, PredictedLandmark, SuperimpositionMode, align_trace_to_reference,
-    evaluate_cephalometry, export_markdown_with_header, export_pdf_bytes_with_header,
-    landmark_from_code,
+    CephPanel, CephReport, CephReportHeader, Cepha29OnnxDetector, CustomCephDef, CustomMetricKind,
+    DetectorError, LandmarkDetector, LandmarkId, PredictedLandmark, SuperimpositionMode,
+    align_trace_to_reference, evaluate_cephalometry, evaluate_custom_metric,
+    export_markdown_with_header, export_pdf_bytes_with_header, landmark_from_code,
 };
 
 use crate::theme::{
@@ -201,6 +201,12 @@ struct CephUndoSnapshot {
     calibration_pts: Vec<[f64; 2]>,
 }
 
+#[derive(Debug, Clone)]
+pub struct NamedVtoPlan {
+    pub name: String,
+    pub state: VtoSimState,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VtoSimState {
     pub enabled: bool,
@@ -275,10 +281,21 @@ pub struct CephUiState {
     pub superimpose_load_request: Option<i64>,
     // 2D VTO / STO interactive profile simulation
     pub vto: VtoSimState,
+    pub vto_plans: Vec<NamedVtoPlan>,
+    pub vto_compare_idx: Option<usize>,
     // Guided step-by-step digitization & 4× point-locator loupe
     pub guided_mode: bool,
     pub guided_panel: Option<CephPanel>,
     pub show_magnifier: bool,
+    // Global custom cephalometric analysis wizard (persisted in preferences.json)
+    pub custom_defs: Vec<CustomCephDef>,
+    pub custom_defs_changed: bool,
+    pub draft_custom_name: String,
+    pub draft_custom_kind: CustomMetricKind,
+    pub draft_custom_pts: [LandmarkId; 4],
+    pub draft_custom_has_norm: bool,
+    pub draft_custom_mean: f64,
+    pub draft_custom_sd: f64,
 }
 
 pub fn default_cepha29_model_path() -> PathBuf {
@@ -330,9 +347,19 @@ impl Default for CephUiState {
             superimpose_cal: None,
             superimpose_load_request: None,
             vto: VtoSimState::default(),
+            vto_plans: Vec::new(),
+            vto_compare_idx: None,
             guided_mode: false,
             guided_panel: None,
             show_magnifier: true,
+            custom_defs: Vec::new(),
+            custom_defs_changed: false,
+            draft_custom_name: String::new(),
+            draft_custom_kind: CustomMetricKind::default(),
+            draft_custom_pts: [LandmarkId::S, LandmarkId::N, LandmarkId::A, LandmarkId::B],
+            draft_custom_has_norm: false,
+            draft_custom_mean: 0.0,
+            draft_custom_sd: 2.0,
         }
     }
 }
@@ -458,6 +485,8 @@ impl CephUiState {
         self.superimpose_cal = None;
         self.superimpose_load_request = None;
         self.vto = VtoSimState::default();
+        self.vto_plans.clear();
+        self.vto_compare_idx = None;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -1122,6 +1151,157 @@ pub fn draw_ceph_side_panel(
             );
         }
 
+        // 3b. Mi Análisis Personalizado (Wizard)
+        let custom_badge = format!("{}", ceph.custom_defs.len());
+        inspector_section(
+            ui,
+            "ceph_panel_custom",
+            "Mi Análisis Personalizado (Wizard)",
+            Some((
+                &custom_badge,
+                if ceph.custom_defs.is_empty() {
+                    TEXT_MUTED
+                } else {
+                    ACCENT_TEAL
+                },
+            )),
+            false,
+            |ui| {
+                let mut remove_idx = None;
+                for (i, def) in ceph.custom_defs.iter().enumerate() {
+                    let val = evaluate_custom_metric(def, &ceph.points, ceph.calibration);
+                    let unit = def.kind.unit();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&def.name).size(11.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button(RichText::new("×").color(ACCENT_ROSE))
+                                .clicked()
+                            {
+                                remove_idx = Some(i);
+                            }
+                            if let Some((mean, sd)) = def.norm {
+                                ui.label(
+                                    RichText::new(format!("{mean:.1}±{sd:.1}{unit}"))
+                                        .size(10.0)
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+                            let (txt, col) = match val {
+                                Some(v) => {
+                                    let c = match def.norm {
+                                        Some((mean, sd)) if (v - mean).abs() <= sd => {
+                                            ACCENT_EMERALD
+                                        }
+                                        Some(_) => ACCENT_ROSE,
+                                        None => ACCENT_TEAL,
+                                    };
+                                    (format!("{v:.1}{unit}"), c)
+                                }
+                                None => ("—".to_string(), TEXT_MUTED),
+                            };
+                            ui.label(RichText::new(txt).strong().size(11.5).color(col));
+                        });
+                    });
+                }
+                if let Some(i) = remove_idx {
+                    ceph.custom_defs.remove(i);
+                    ceph.custom_defs_changed = true;
+                }
+                egui::CollapsingHeader::new(
+                    RichText::new("➕ Nueva medida personalizada").size(11.5),
+                )
+                .id_salt("ceph_custom_wizard_form")
+                .default_open(ceph.custom_defs.is_empty())
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Nombre:").size(11.0).color(TEXT_MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ceph.draft_custom_name)
+                                .hint_text("Ej. SN–PP, Co–Me…")
+                                .desired_width(175.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Tipo:").size(11.0).color(TEXT_MUTED));
+                        egui::ComboBox::from_id_salt("ceph_custom_kind_combo")
+                            .selected_text(ceph.draft_custom_kind.label())
+                            .width(195.0)
+                            .show_ui(ui, |ui| {
+                                for kind in CustomMetricKind::ALL {
+                                    ui.selectable_value(
+                                        &mut ceph.draft_custom_kind,
+                                        kind,
+                                        kind.label(),
+                                    );
+                                }
+                            });
+                    });
+                    let role_labels: &[&str] = match ceph.draft_custom_kind {
+                        CustomMetricKind::Angle3Pt => &["Punto A", "Vértice V", "Punto C"],
+                        CustomMetricKind::Angle4Pt => {
+                            &["Línea 1 (A)", "Línea 1 (B)", "Línea 2 (C)", "Línea 2 (D)"]
+                        }
+                        CustomMetricKind::PointToLineMm => &["Punto P", "Línea (A)", "Línea (B)"],
+                        CustomMetricKind::DistanceMm => &["Punto A", "Punto B"],
+                    };
+                    for (slot_i, role_lbl) in role_labels.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("{role_lbl}:")).size(10.5).color(TEXT_MUTED));
+                            let cur = ceph.draft_custom_pts[slot_i];
+                            egui::ComboBox::from_id_salt(("ceph_custom_pt_combo", slot_i))
+                                .selected_text(format!("{} — {}", cur.info().code, cur.info().name))
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    for info in ALL_LANDMARKS {
+                                        ui.selectable_value(
+                                            &mut ceph.draft_custom_pts[slot_i],
+                                            info.id,
+                                            format!("{} — {}", info.code, info.name),
+                                        );
+                                    }
+                                });
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut ceph.draft_custom_has_norm, "Norma");
+                        if ceph.draft_custom_has_norm {
+                            ui.add(
+                                egui::DragValue::new(&mut ceph.draft_custom_mean)
+                                    .speed(0.2)
+                                    .prefix("x̄ "),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut ceph.draft_custom_sd)
+                                    .speed(0.1)
+                                    .range(0.1..=50.0)
+                                    .prefix("± "),
+                            );
+                        }
+                    });
+                    let can_add = !ceph.draft_custom_name.trim().is_empty();
+                    if ui
+                        .add_enabled(can_add, egui::Button::new("Agregar medida").small())
+                        .clicked()
+                    {
+                        let arity = ceph.draft_custom_kind.arity();
+                        let def = CustomCephDef {
+                            name: ceph.draft_custom_name.trim().to_string(),
+                            kind: ceph.draft_custom_kind,
+                            landmarks: ceph.draft_custom_pts[..arity].to_vec(),
+                            norm: ceph
+                                .draft_custom_has_norm
+                                .then_some((ceph.draft_custom_mean, ceph.draft_custom_sd.max(0.1))),
+                        };
+                        ceph.custom_defs.push(def);
+                        ceph.draft_custom_name.clear();
+                        ceph.custom_defs_changed = true;
+                        ceph.status = Some("Medida personalizada guardada en preferencias.".into());
+                    }
+                });
+            },
+        );
+
         // 4. Export Markdown / PDF
         inspector_section(
             ui,
@@ -1356,7 +1536,70 @@ pub fn draw_ceph_side_panel(
                     if ui.small_button("Reset").clicked() {
                         ceph.vto.reset();
                     }
+                    if ui
+                        .add_enabled(
+                            ceph.vto_plans.len() < 4,
+                            egui::Button::new("+ Guardar plan").small(),
+                        )
+                        .clicked()
+                    {
+                        let letter = (b'A' + (ceph.vto_plans.len() as u8)) as char;
+                        ceph.vto.enabled = true;
+                        ceph.vto_plans.push(NamedVtoPlan {
+                            name: format!("Plan {letter}"),
+                            state: ceph.vto,
+                        });
+                    }
                 });
+                if !ceph.vto_plans.is_empty() {
+                    let mut load_idx = None;
+                    let mut rm_idx = None;
+                    ui.separator();
+                    for (i, plan) in ceph.vto_plans.iter().enumerate() {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button(&plan.name).clicked() {
+                                load_idx = Some(i);
+                            }
+                            let is_cmp = ceph.vto_compare_idx == Some(i);
+                            if ui.selectable_label(is_cmp, "Comparar").clicked() {
+                                ceph.vto_compare_idx = if is_cmp { None } else { Some(i) };
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "Mx{:+.1} Md{:+.1} U1{:+.1} L1{:+.1}",
+                                    plan.state.max_ap_mm,
+                                    plan.state.mand_ap_mm,
+                                    plan.state.u1_ap_mm,
+                                    plan.state.l1_ap_mm
+                                ))
+                                .size(9.5)
+                                .color(TEXT_MUTED),
+                            );
+                            if ui
+                                .small_button(RichText::new("×").color(ACCENT_ROSE))
+                                .clicked()
+                            {
+                                rm_idx = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(i) = load_idx
+                        && let Some(p) = ceph.vto_plans.get(i)
+                    {
+                        ceph.vto = p.state;
+                        ceph.vto.enabled = true;
+                    }
+                    if let Some(i) = rm_idx {
+                        ceph.vto_plans.remove(i);
+                        if ceph.vto_compare_idx == Some(i) {
+                            ceph.vto_compare_idx = None;
+                        } else if let Some(ci) = ceph.vto_compare_idx
+                            && ci > i
+                        {
+                            ceph.vto_compare_idx = Some(ci - 1);
+                        }
+                    }
+                }
                 ui.label(
                     RichText::new(
                         "⚠ Simulación educativa ilustrativa basada en proporciones medias de tejido blando; no predice resultados quirúrgicos u ortodóncicos reales.",
@@ -2088,6 +2331,52 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
             shift(LandmarkId::L1Tip, ceph.vto.mand_ap_mm + ceph.vto.l1_ap_mm),
         ) {
             painter.line_segment([lr, lt], vto_stroke);
+        }
+
+        // Optional second VTO plan overlay for side-by-side comparison (teal)
+        if let Some(cmp) = ceph.vto_compare_idx.and_then(|i| ceph.vto_plans.get(i)) {
+            let cmp_shift = |id: LandmarkId, dx_mm: f32| -> Option<Pos2> {
+                let &[x, y] = ceph.points.get(&id)?;
+                Some(to_screen([x + face_dir * dx_mm as f64 * px_per_mm, y]))
+            };
+            let cmp_stroke = Stroke::new(1.8, ACCENT_TEAL);
+            let cmp_seq = [
+                cmp_shift(LandmarkId::Prn, cmp.state.max_ap_mm * 0.2),
+                cmp_shift(LandmarkId::Sn, cmp.state.max_ap_mm * 0.55),
+                cmp_shift(
+                    LandmarkId::UL,
+                    cmp.state.max_ap_mm * 0.45 + cmp.state.u1_ap_mm * 0.65,
+                ),
+                cmp_shift(
+                    LandmarkId::LL,
+                    cmp.state.mand_ap_mm * 0.5 + cmp.state.l1_ap_mm * 0.65,
+                ),
+                cmp_shift(LandmarkId::PogSoft, cmp.state.mand_ap_mm * 0.85),
+            ];
+            for w in cmp_seq.windows(2) {
+                if let (Some(a), Some(b)) = (w[0], w[1]) {
+                    painter.line_segment([a, b], cmp_stroke);
+                }
+            }
+            if let (Some(ur), Some(ut)) = (
+                cmp_shift(LandmarkId::U1Root, cmp.state.max_ap_mm),
+                cmp_shift(LandmarkId::U1Tip, cmp.state.max_ap_mm + cmp.state.u1_ap_mm),
+            ) {
+                painter.line_segment([ur, ut], cmp_stroke);
+            }
+            if let (Some(lr), Some(lt)) = (
+                cmp_shift(LandmarkId::L1Root, cmp.state.mand_ap_mm),
+                cmp_shift(LandmarkId::L1Tip, cmp.state.mand_ap_mm + cmp.state.l1_ap_mm),
+            ) {
+                painter.line_segment([lr, lt], cmp_stroke);
+            }
+            painter.text(
+                rect.left_top() + Vec2::new(12.0, 28.0),
+                egui::Align2::LEFT_TOP,
+                format!("VTO Activo (verde) vs {} (celeste)", cmp.name),
+                FontId::proportional(11.0),
+                ACCENT_TEAL,
+            );
         }
     }
 

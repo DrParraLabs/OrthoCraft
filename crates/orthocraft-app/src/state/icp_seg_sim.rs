@@ -854,4 +854,144 @@ impl AppState {
             ArchKind::Lower => self.sim_lower.as_ref(),
         }
     }
+
+    pub fn sim_variants(&self, kind: ArchKind) -> &[orthocraft_core::AlignmentPlanVariant] {
+        match kind {
+            ArchKind::Upper => &self.sim_variants_upper,
+            ArchKind::Lower => &self.sim_variants_lower,
+        }
+    }
+
+    pub fn active_sim_variant_idx(&self, kind: ArchKind) -> Option<usize> {
+        match kind {
+            ArchKind::Upper => self.active_sim_variant_upper,
+            ArchKind::Lower => self.active_sim_variant_lower,
+        }
+    }
+
+    pub fn save_current_sim_variant(&mut self, kind: ArchKind) {
+        let Some(sim) = self.active_simulation(kind) else {
+            return;
+        };
+        let existing_len = self.sim_variants(kind).len();
+        if existing_len >= 4 {
+            self.set_status_error("Máximo 4 variantes de plan por arcada.");
+            return;
+        }
+        let name = format!("Plan {} · {}", existing_len + 1, sim.arch_form.label());
+        let variant = sim.extract_variant(name);
+        match kind {
+            ArchKind::Upper => {
+                self.sim_variants_upper.push(variant);
+                self.active_sim_variant_upper = Some(self.sim_variants_upper.len() - 1);
+            }
+            ArchKind::Lower => {
+                self.sim_variants_lower.push(variant);
+                self.active_sim_variant_lower = Some(self.sim_variants_lower.len() - 1);
+            }
+        }
+        self.set_status_ok(format!("Variante guardada ({}).", kind.label()));
+    }
+
+    pub fn generate_all_arch_form_variants(&mut self, kind: ArchKind) {
+        if self.active_simulation(kind).is_none() {
+            self.build_alignment_simulation(kind);
+        }
+        let mut md_overrides = std::collections::HashMap::new();
+        for &(a, fdi, p_a, p_b) in &self.manual_crowns {
+            if a == kind {
+                md_overrides.insert(fdi, (p_a, p_b));
+            }
+        }
+        let Some(arch) = self.arch(kind) else { return };
+        let Some(ref seg) = arch.segmentation else {
+            return;
+        };
+        let mut built = Vec::with_capacity(3);
+        for (i, form) in [
+            orthocraft_core::ArchForm::Ovoid,
+            orthocraft_core::ArchForm::Square,
+            orthocraft_core::ArchForm::Tapered,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if let Some(sim) = AlignmentSimulation::build_with_md_overrides(
+                &arch.mesh,
+                seg,
+                kind,
+                form,
+                &md_overrides,
+            ) {
+                built.push(sim.extract_variant(format!("Plan {} · {}", i + 1, form.label())));
+            }
+        }
+        if built.is_empty() {
+            self.set_status_error("No se pudieron generar variantes de forma de arco.");
+            return;
+        }
+        let target_form = self.sim_arch_form;
+        let pick_idx = built
+            .iter()
+            .position(|v| v.arch_form == target_form)
+            .unwrap_or(0);
+        match kind {
+            ArchKind::Upper => {
+                self.sim_variants_upper = built;
+                self.active_sim_variant_upper = Some(pick_idx);
+            }
+            ArchKind::Lower => {
+                self.sim_variants_lower = built;
+                self.active_sim_variant_lower = Some(pick_idx);
+            }
+        }
+        self.activate_sim_variant(kind, pick_idx);
+        self.set_status_ok(format!(
+            "3 variantes de arco listas para comparar ({}).",
+            kind.label()
+        ));
+    }
+
+    pub fn activate_sim_variant(&mut self, kind: ArchKind, idx: usize) {
+        let variant = match kind {
+            ArchKind::Upper => self.sim_variants_upper.get(idx).cloned(),
+            ArchKind::Lower => self.sim_variants_lower.get(idx).cloned(),
+        };
+        let Some(variant) = variant else {
+            return;
+        };
+        self.sim_arch_form = variant.arch_form;
+        match kind {
+            ArchKind::Upper => {
+                if let Some(sim) = self.sim_upper.as_mut() {
+                    sim.apply_variant(&variant);
+                }
+                self.active_sim_variant_upper = Some(idx);
+            }
+            ArchKind::Lower => {
+                if let Some(sim) = self.sim_lower.as_mut() {
+                    sim.apply_variant(&variant);
+                }
+                self.active_sim_variant_lower = Some(idx);
+            }
+        }
+        self.apply_simulation_progress(kind, self.sim_progress);
+    }
+
+    pub fn remove_sim_variant(&mut self, kind: ArchKind, idx: usize) {
+        match kind {
+            ArchKind::Upper => {
+                if idx < self.sim_variants_upper.len() {
+                    self.sim_variants_upper.remove(idx);
+                    self.active_sim_variant_upper = None;
+                }
+            }
+            ArchKind::Lower => {
+                if idx < self.sim_variants_lower.len() {
+                    self.sim_variants_lower.remove(idx);
+                    self.active_sim_variant_lower = None;
+                }
+            }
+        }
+    }
 }
