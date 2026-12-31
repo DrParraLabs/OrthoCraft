@@ -83,6 +83,39 @@ impl DetectedFace {
         eye_dx < self.bbox[2] * 0.28 || nose_offset > eye_dx * 0.65
     }
 
+    /// Returns `true` when eyes are clearly above the mouth (head upright, not sideways/upside-down).
+    pub fn is_upright(&self) -> bool {
+        let eye_mid_x = 0.5 * (self.left_eye[0] + self.right_eye[0]);
+        let eye_mid_y = 0.5 * (self.left_eye[1] + self.right_eye[1]);
+        let mouth_mid_x = 0.5 * (self.left_mouth[0] + self.right_mouth[0]);
+        let mouth_mid_y = 0.5 * (self.left_mouth[1] + self.right_mouth[1]);
+        let dy = mouth_mid_y - eye_mid_y;
+        let dx = (mouth_mid_x - eye_mid_x).abs();
+        dy > 0.03 && dy > dx * 0.75
+    }
+
+    /// Combined confidence favoring upright faces (used when picking best 90° orientation).
+    pub fn upright_orientation_score(&self) -> f32 {
+        let eye_mid_x = 0.5 * (self.left_eye[0] + self.right_eye[0]);
+        let eye_mid_y = 0.5 * (self.left_eye[1] + self.right_eye[1]);
+        let mouth_mid_x = 0.5 * (self.left_mouth[0] + self.right_mouth[0]);
+        let mouth_mid_y = 0.5 * (self.left_mouth[1] + self.right_mouth[1]);
+        let dy = mouth_mid_y - eye_mid_y;
+        let dx = (mouth_mid_x - eye_mid_x).abs();
+        let upright_bonus = if dy > 0.03 && dy > dx * 0.75 {
+            1.0
+        } else if dy > 0.0 {
+            0.25
+        } else {
+            -0.5
+        };
+        // Reward eye-line being roughly horizontal when upright
+        let eye_dx = (self.left_eye[0] - self.right_eye[0]).abs();
+        let eye_dy = (self.left_eye[1] - self.right_eye[1]).abs();
+        let horiz_bonus = if eye_dx > eye_dy { 0.15 } else { -0.15 };
+        self.score + upright_bonus + horiz_bonus
+    }
+
     /// Computes a standardized 3:4 clinical portrait crop `[x, y, w, h]` around the face.
     pub fn clinical_portrait_crop(&self, img_w: f32, img_h: f32) -> [f32; 4] {
         let fx = self.bbox[0] * img_w;
@@ -105,6 +138,48 @@ impl DetectedFace {
         let y0 = (cy - crop_h * 0.46).clamp(0.0, (img_h - crop_h).max(0.0));
         [x0 / img_w, y0 / img_h, crop_w / img_w, crop_h / img_h]
     }
+}
+
+/// Rotates an image by `steps` × 90° clockwise (`0`, `1`, `2`, `3`).
+fn rotate_90_cw(img: &DynamicImage, steps: u8) -> DynamicImage {
+    match steps % 4 {
+        1 => img.rotate90(),
+        2 => img.rotate180(),
+        3 => img.rotate270(),
+        _ => img.clone(),
+    }
+}
+
+/// Detects the primary face across `0°`, `90°`, `270°`, and `180°` orientations, returning
+/// `(rotate_90_steps, face_in_rotated_coords, rotated_image)` so sideways or upside-down
+/// extraoral photos are automatically oriented vertically (head up).
+pub fn detect_upright_face_yunet(
+    session: &mut Session,
+    img: &DynamicImage,
+) -> Option<(u8, DetectedFace, DynamicImage)> {
+    // Fast path: check 0° first; accept immediately if face is high-confidence & clearly upright
+    let f0 = detect_primary_face_yunet(session, img).ok().flatten();
+    if let Some(face) = f0
+        && face.score >= 0.80
+        && face.is_upright()
+    {
+        return Some((0, face, img.clone()));
+    }
+
+    let mut best: Option<(f32, u8, DetectedFace, DynamicImage)> =
+        f0.map(|face| (face.upright_orientation_score(), 0u8, face, img.clone()));
+
+    for rot in [1u8, 3u8, 2u8] {
+        let rotated = rotate_90_cw(img, rot);
+        if let Ok(Some(face)) = detect_primary_face_yunet(session, &rotated) {
+            let sc = face.upright_orientation_score();
+            if best.as_ref().is_none_or(|(b, _, _, _)| sc > *b) {
+                best = Some((sc, rot, face, rotated));
+            }
+        }
+    }
+
+    best.map(|(_, rot, face, rimg)| (rot, face, rimg))
 }
 
 /// Runs YuNet on a single extraoral photo to compute exact `(fine_angle_deg, crop_rect)`
@@ -588,6 +663,7 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
     struct Candidate {
         path: PathBuf,
         dims: (u32, u32),
+        rotate_90_steps: u8,
         face: Option<DetectedFace>,
         intra_crop: Option<[f32; 4]>,
         scores: [f32; 9],
@@ -598,15 +674,18 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
         let Ok(bytes) = read_image_bytes_supporting_heic(path) else {
             continue;
         };
-        let Ok(img) = image::load_from_memory(&bytes) else {
+        let Ok(orig_img) = image::load_from_memory(&bytes) else {
             continue;
         };
-        let dims = img.dimensions();
-        let sharpness = compute_sharpness_score(&img);
-        let face = match yunet_sess.as_mut() {
-            Some(sess) => detect_primary_face_yunet(sess, &img).ok().flatten(),
-            None => None,
+        let sharpness = compute_sharpness_score(&orig_img);
+        let (rotate_90_steps, face, img) = match yunet_sess.as_mut() {
+            Some(sess) => match detect_upright_face_yunet(sess, &orig_img) {
+                Some((rot, f, rimg)) => (rot, Some(f), rimg),
+                None => (0, None, orig_img),
+            },
+            None => (0, None, orig_img),
         };
+        let dims = img.dimensions();
         let clip_embed = match clip_sess.as_mut() {
             Some(sess) => encode_clip_vision(sess, &img).ok(),
             None => None,
@@ -696,6 +775,7 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
         candidates.push(Candidate {
             path: path.clone(),
             dims,
+            rotate_90_steps,
             face,
             intra_crop,
             scores,
@@ -722,6 +802,7 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
         };
         if slot.is_extraoral() {
             if let Some(ref f) = cand.face {
+                edit.rotate_90_steps = cand.rotate_90_steps;
                 if !matches!(
                     slot,
                     PhotoSlot::ExtraoralProfile | PhotoSlot::ExtraoralProfile34
@@ -796,4 +877,42 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
         assignments,
         candidates_by_slot,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_face(
+        right_eye: [f32; 2],
+        left_eye: [f32; 2],
+        right_mouth: [f32; 2],
+        left_mouth: [f32; 2],
+    ) -> DetectedFace {
+        DetectedFace {
+            score: 0.90,
+            bbox: [0.2, 0.2, 0.6, 0.6],
+            right_eye,
+            left_eye,
+            nose: [0.5, 0.5],
+            right_mouth,
+            left_mouth,
+        }
+    }
+
+    #[test]
+    fn upright_face_orientation_scoring_prefers_vertical_head() {
+        let upright = mk_face([0.40, 0.35], [0.60, 0.35], [0.42, 0.62], [0.58, 0.62]);
+        let sideways = mk_face([0.35, 0.40], [0.35, 0.60], [0.62, 0.42], [0.62, 0.58]);
+        let upside_down = mk_face([0.60, 0.65], [0.40, 0.65], [0.58, 0.38], [0.42, 0.38]);
+
+        assert!(upright.is_upright());
+        assert!(!sideways.is_upright());
+        assert!(!upside_down.is_upright());
+
+        assert!(upright.upright_orientation_score() > sideways.upright_orientation_score() + 0.5);
+        assert!(
+            upright.upright_orientation_score() > upside_down.upright_orientation_score() + 1.0
+        );
+    }
 }
