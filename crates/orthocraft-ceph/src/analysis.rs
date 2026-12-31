@@ -36,6 +36,24 @@ impl CephPanel {
             Self::DownsAndKim => "Downs y Kim (ODI/APDI)",
         }
     }
+
+    pub fn required_landmarks(self) -> &'static [LandmarkId] {
+        use LandmarkId::*;
+        match self {
+            Self::Steiner => &[S, N, A, B, Go, Gn, Pog, U1Tip, U1Root, L1Tip, L1Root],
+            Self::Ricketts => &[
+                N, Ba, Po, Or, A, Pog, Go, Me, ANS, PT, Xi, Pm, Co, Gn, U1Tip, U1Root, L1Tip,
+                L1Root,
+            ],
+            Self::PalatalAndSoftTissue => {
+                &[ANS, PNS, Go, Gn, U1Tip, U1Root, Prn, Sn, UL, LL, PogSoft]
+            }
+            Self::BjorkJarabak => &[N, S, Ar, Go, Me],
+            Self::McNamara => &[Po, Or, N, Co, A, Pog, Gn, ANS, Me],
+            Self::TweedAndWits => &[Po, Or, Go, Me, A, B, U1Tip, L1Tip, L1Root, U6],
+            Self::DownsAndKim => &[Po, Or, S, N, ANS, PNS, A, B, Pog, Gn, Go, Me],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1058,5 +1076,29 @@ mod tests {
         pts.insert(LandmarkId::B, [205.0, 210.0]);
         let rep_iii = evaluate_cephalometry(&pts, Some(cal));
         assert!(get(&rep_iii, "Wits (AO–BO)") < 0.0);
+    }
+
+    #[test]
+    fn panel_required_landmarks_cover_all_panel_metrics() {
+        let cal = CephCalibration {
+            pixels_per_mm: 5.0,
+            reference_mm: 10.0,
+        };
+        for panel in CephPanel::ALL {
+            let mut pts = HashMap::new();
+            for (i, &id) in panel.required_landmarks().iter().enumerate() {
+                let x = 80.0 + (i as f64) * 11.0;
+                let y = 100.0 + ((i * 7) % 13) as f64 * 12.0;
+                pts.insert(id, [x, y]);
+            }
+            let report = evaluate_cephalometry(&pts, Some(cal));
+            for m in report.by_panel(panel) {
+                assert!(
+                    m.value.is_some(),
+                    "panel {panel:?} missing metric '{}' with required_landmarks()",
+                    m.name
+                );
+            }
+        }
     }
 }

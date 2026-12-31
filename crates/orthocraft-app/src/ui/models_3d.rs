@@ -1560,18 +1560,25 @@ impl OrthoCraftApp {
             ui.add_space(8.0);
 
             // Detected tooth widths & send to Bolton
-            let (widths, ant6, ov12) = {
-                let seg = self
-                    .state
-                    .arch(kind)
-                    .and_then(|a| a.segmentation.as_ref())
-                    .unwrap();
-                (
-                    seg.tooth_widths_mm.clone(),
-                    seg.anterior_6_sum_mm(kind),
-                    seg.overall_12_sum_mm(kind),
-                )
+            let Some((widths, ant6, ov12)) = self
+                .state
+                .arch(kind)
+                .and_then(|a| a.segmentation.as_ref())
+                .map(|seg| {
+                    (
+                        seg.tooth_widths_mm.clone(),
+                        seg.anterior_6_sum_mm(kind),
+                        seg.overall_12_sum_mm(kind),
+                    )
+                })
+            else {
+                return;
             };
+            let outliers: Vec<u8> = widths
+                .iter()
+                .filter(|&&(_, w)| !(4.0..=13.5).contains(&w))
+                .map(|&(fdi, _)| fdi)
+                .collect();
 
             card_frame(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -1591,6 +1598,29 @@ impl OrthoCraftApp {
                         .size(11.5)
                         .color(ACCENT_TEAL),
                 );
+                if !outliers.is_empty() {
+                    let list = outliers
+                        .iter()
+                        .map(u8::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ui.add_space(3.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "⚠ Ancho M–D atípico (<4,0 o >13,5 mm) en FDI [{list}]: revisa con Pincel FDI."
+                            ))
+                            .size(10.5)
+                            .color(ACCENT_AMBER),
+                        );
+                        if let Some(&first_fdi) = outliers.first()
+                            && ui.small_button(format!("Corregir FDI {first_fdi}")).clicked()
+                        {
+                            self.state.seg_brush_label = first_fdi;
+                            self.state.tool_mode = ToolMode::PaintToothLabel;
+                        }
+                    });
+                }
                 ui.separator();
                 egui::Grid::new("fdi_widths_grid")
                     .num_columns(2)
@@ -1598,7 +1628,15 @@ impl OrthoCraftApp {
                     .show(ui, |ui| {
                         for chunk in widths.chunks(2) {
                             for &(fdi, w) in chunk {
-                                ui.label(RichText::new(format!("FDI {fdi}: {w:.1} mm")).size(11.0));
+                                let is_outlier = !(4.0..=13.5).contains(&w);
+                                let lbl = if is_outlier {
+                                    RichText::new(format!("FDI {fdi}: {w:.1} mm ⚠"))
+                                        .size(11.0)
+                                        .color(ACCENT_AMBER)
+                                } else {
+                                    RichText::new(format!("FDI {fdi}: {w:.1} mm")).size(11.0)
+                                };
+                                ui.label(lbl);
                             }
                             ui.end_row();
                         }

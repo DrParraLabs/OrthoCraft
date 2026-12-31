@@ -2231,7 +2231,9 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
     {
         (tex.id(), sz[0].max(1) as f32, sz[1].max(1) as f32)
     } else {
-        let photo = state.photos.get(&slot).unwrap();
+        let Some(photo) = state.photos.get(&slot) else {
+            return;
+        };
         (
             photo.texture.id(),
             photo.display_size[0].max(1) as f32,

@@ -78,8 +78,8 @@ fn draw_slice_measurements(
             painter.circle_filled(sp, 3.5, ACCENT_AMBER);
             painter.circle_stroke(sp, 4.5, Stroke::new(1.0, Color32::WHITE));
         }
-        if let Some(txt) = m.display_value() {
-            let anchor = *spts.last().unwrap() + Vec2::new(6.0, -8.0);
+        if let (Some(txt), Some(&last_pt)) = (m.display_value(), spts.last()) {
+            let anchor = last_pt + Vec2::new(6.0, -8.0);
             painter.text(
                 anchor,
                 egui::Align2::LEFT_BOTTOM,
@@ -507,8 +507,9 @@ impl DicomUiState {
             return;
         }
         entry.pts_mm.push(pt_mm);
-        if entry.pts_mm.len() >= needed {
-            let done = self.pending_measure.take().unwrap();
+        if entry.pts_mm.len() >= needed
+            && let Some(done) = self.pending_measure.take()
+        {
             self.measurements.push(done);
         }
     }
@@ -1294,8 +1295,7 @@ pub fn draw_dicom_workspace(
         dicom.gpu_uploaded = upload_volume(rs, vol);
     }
     dicom.ensure_textures(&ctx);
-    let (dims, size_mm, spacing_mm, min_hu, max_hu) = {
-        let vol = dicom.volume.as_ref().unwrap();
+    let Some((dims, size_mm, spacing_mm, min_hu, max_hu)) = dicom.volume.as_ref().map(|vol| {
         (
             vol.dims,
             vol.size_mm(),
@@ -1303,6 +1303,8 @@ pub fn draw_dicom_workspace(
             vol.min_hu as f32,
             vol.max_hu as f32,
         )
+    }) else {
+        return;
     };
     let [nx, ny, nz] = dims;
 

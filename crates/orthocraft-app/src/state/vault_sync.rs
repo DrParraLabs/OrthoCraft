@@ -601,6 +601,7 @@ impl AppState {
         self.arch_load_error_upper = None;
         self.arch_load_error_lower = None;
         self.models_stl_auto_collapsed = false;
+        self.presentation_mode = false;
         self.last_saved_snapshot_hash = None;
         self.ceph_ui.clear_case();
         self.dicom_ui.clear_case();

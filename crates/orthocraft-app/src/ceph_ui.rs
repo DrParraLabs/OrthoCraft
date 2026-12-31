@@ -10,9 +10,10 @@ use eframe::egui::{
 };
 use orthocraft_ceph::{
     ALL_LANDMARKS, CEPHA29_ATTRIBUTION, CEPHA29_INT8_FILENAME, CEPHA29_INT8_URL, CephCalibration,
-    CephPanel, CephReport, Cepha29OnnxDetector, DetectorError, LandmarkDetector, LandmarkId,
-    PredictedLandmark, SuperimpositionMode, align_trace_to_reference, evaluate_cephalometry,
-    export_markdown, export_pdf_bytes, landmark_from_code,
+    CephPanel, CephReport, CephReportHeader, Cepha29OnnxDetector, DetectorError, LandmarkDetector,
+    LandmarkId, PredictedLandmark, SuperimpositionMode, align_trace_to_reference,
+    evaluate_cephalometry, export_markdown_with_header, export_pdf_bytes_with_header,
+    landmark_from_code,
 };
 
 use crate::theme::{
@@ -274,6 +275,10 @@ pub struct CephUiState {
     pub superimpose_load_request: Option<i64>,
     // 2D VTO / STO interactive profile simulation
     pub vto: VtoSimState,
+    // Guided step-by-step digitization & 4× point-locator loupe
+    pub guided_mode: bool,
+    pub guided_panel: Option<CephPanel>,
+    pub show_magnifier: bool,
 }
 
 pub fn default_cepha29_model_path() -> PathBuf {
@@ -325,6 +330,9 @@ impl Default for CephUiState {
             superimpose_cal: None,
             superimpose_load_request: None,
             vto: VtoSimState::default(),
+            guided_mode: false,
+            guided_panel: None,
+            show_magnifier: true,
         }
     }
 }
@@ -664,6 +672,46 @@ impl CephUiState {
     pub fn report(&self) -> CephReport {
         evaluate_cephalometry(&self.points, self.calibration)
     }
+
+    pub fn guided_sequence(&self) -> Vec<LandmarkId> {
+        self.guided_panel
+            .map(|p| p.required_landmarks().to_vec())
+            .unwrap_or_else(|| ALL_LANDMARKS.iter().map(|l| l.id).collect())
+    }
+
+    pub fn advance_guided_landmark(&mut self) {
+        let seq = self.guided_sequence();
+        if seq.is_empty() {
+            return;
+        }
+        let start = self
+            .active_landmark
+            .and_then(|id| seq.iter().position(|&x| x == id))
+            .map_or(0, |idx| (idx + 1) % seq.len());
+        for offset in 0..seq.len() {
+            let candidate = seq[(start + offset) % seq.len()];
+            if !self.points.contains_key(&candidate) {
+                self.active_landmark = Some(candidate);
+                self.tool = CephTool::PlaceLandmark;
+                return;
+            }
+        }
+        self.active_landmark = None;
+        self.status = Some("✓ Todos los puntos del análisis seleccionado están trazados.".into());
+    }
+
+    pub fn low_confidence_landmarks(&self) -> Vec<(LandmarkId, f32)> {
+        let mut out: Vec<(LandmarkId, f32)> = self
+            .points
+            .keys()
+            .filter_map(|&id| {
+                let conf = *self.confidences.get(&id)?;
+                (conf < 0.55).then_some((id, conf))
+            })
+            .collect();
+        out.sort_by(|a, b| a.1.total_cmp(&b.1));
+        out
+    }
 }
 
 pub fn draw_ceph_side_panel(
@@ -671,6 +719,7 @@ pub fn draw_ceph_side_panel(
     ceph: &mut CephUiState,
     profile_photo: Option<(&TextureHandle, [usize; 2])>,
     saved_visits: &[(i64, String)],
+    report_header: &CephReportHeader,
 ) {
     ceph.poll_background_tasks();
     let report = ceph.report();
@@ -766,6 +815,7 @@ pub fn draw_ceph_side_panel(
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.checkbox(&mut ceph.show_lines, "Planos");
+                            ui.checkbox(&mut ceph.show_magnifier, "Lupa 4×");
                         });
                     });
                 } else {
@@ -776,10 +826,60 @@ pub fn draw_ceph_side_panel(
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.checkbox(&mut ceph.show_lines, "Planos");
+                            ui.checkbox(&mut ceph.show_magnifier, "Lupa 4×");
                         });
                     });
                 }
 
+                // Guided step-by-step tracing selector (filter by analysis)
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(&mut ceph.guided_mode, "Guiado");
+                    let cur_guided_lbl = match ceph.guided_panel {
+                        None => format!("Todos ({}/{})", ceph.points.len(), ALL_LANDMARKS.len()),
+                        Some(p) => {
+                            let req = p.required_landmarks();
+                            let done = req.iter().filter(|id| ceph.points.contains_key(id)).count();
+                            format!("{} ({done}/{})", p.title(), req.len())
+                        }
+                    };
+                    egui::ComboBox::from_id_salt("ceph_guided_panel")
+                        .selected_text(cur_guided_lbl)
+                        .width(160.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    ceph.guided_panel.is_none(),
+                                    format!("Todos ({})", ALL_LANDMARKS.len()),
+                                )
+                                .clicked()
+                            {
+                                ceph.guided_panel = None;
+                            }
+                            for p in CephPanel::ALL {
+                                let req = p.required_landmarks();
+                                let done = req.iter().filter(|id| ceph.points.contains_key(id)).count();
+                                if ui
+                                    .selectable_label(
+                                        ceph.guided_panel == Some(p),
+                                        format!("{} ({done}/{})", p.title(), req.len()),
+                                    )
+                                    .clicked()
+                                {
+                                    ceph.guided_panel = Some(p);
+                                    if ceph.guided_mode {
+                                        ceph.active_landmark = None;
+                                        ceph.advance_guided_landmark();
+                                    }
+                                }
+                            }
+                        });
+                    if ui.small_button("Siguiente →").clicked() {
+                        ceph.advance_guided_landmark();
+                    }
+                });
+
+                let guided_seq = ceph.guided_sequence();
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     egui::ComboBox::from_id_salt("ceph_landmark_select")
@@ -798,7 +898,8 @@ pub fn draw_ceph_side_panel(
                             {
                                 ceph.active_landmark = None;
                             }
-                            for info in ALL_LANDMARKS {
+                            for id in &guided_seq {
+                                let info = id.info();
                                 let placed = ceph.points.contains_key(&info.id);
                                 let check = if placed { " ✓" } else { "" };
                                 let label = format!("{} — {}{check}", info.code, info.name);
@@ -817,6 +918,49 @@ pub fn draw_ceph_side_panel(
                         ceph.confidences.clear();
                     }
                 });
+
+                // Concise 1-line anatomical placement hint for active landmark
+                if let Some(active_id) = ceph.active_landmark {
+                    let info = active_id.info();
+                    ui.label(
+                        RichText::new(format!("📍 {}: {}", info.code, info.guide))
+                            .size(10.5)
+                            .color(ACCENT_TEAL),
+                    );
+                }
+
+                // Explicit AI low-confidence alert banner with 1-click jump to review with loupe
+                let low_conf = ceph.low_confidence_landmarks();
+                if !low_conf.is_empty() {
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 24))
+                        .stroke(Stroke::new(1.0, ACCENT_AMBER))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "⚠ IA: {} punto(s) de baja confianza — clic para revisar con lupa:",
+                                    low_conf.len()
+                                ))
+                                .size(10.5)
+                                .color(ACCENT_AMBER),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for (id, conf) in low_conf {
+                                    let lbl = format!("{} ({:.0}%)", id.info().code, conf * 100.0);
+                                    if ui
+                                        .selectable_label(ceph.active_landmark == Some(id), lbl)
+                                        .clicked()
+                                    {
+                                        ceph.active_landmark = Some(id);
+                                        ceph.tool = CephTool::PlaceLandmark;
+                                    }
+                                }
+                            });
+                        });
+                }
 
                 // Compact quick-picks for Ricketts manual points not predicted by CEPHA29
                 let ricketts_manual = [LandmarkId::PT, LandmarkId::Xi, LandmarkId::Ba, LandmarkId::Pm];
@@ -1005,7 +1149,11 @@ pub fn draw_ceph_side_panel(
                                 .add_filter("Markdown", &["md"])
                                 .save_file()
                             {
-                                let md = export_markdown(&report, ceph.calibration);
+                                let md = export_markdown_with_header(
+                                    &report,
+                                    ceph.calibration,
+                                    Some(report_header),
+                                );
                                 match std::fs::write(&path, md) {
                                     Ok(()) => {
                                         ceph.status = Some("Informe Markdown exportado.".into());
@@ -1029,7 +1177,11 @@ pub fn draw_ceph_side_panel(
                                 .add_filter("PDF", &["pdf"])
                                 .save_file()
                             {
-                                let pdf = export_pdf_bytes(&report, ceph.calibration);
+                                let pdf = export_pdf_bytes_with_header(
+                                    &report,
+                                    ceph.calibration,
+                                    Some(report_header),
+                                );
                                 match std::fs::write(&path, pdf) {
                                     Ok(()) => {
                                         ceph.status = Some("Informe PDF exportado.".into());
@@ -1745,6 +1897,9 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
                         "Punto {} marcado ({px_x:.0}, {px_y:.0} px)",
                         active_id.info().code
                     ));
+                    if ceph.guided_mode {
+                        ceph.advance_guided_landmark();
+                    }
                 }
             }
         }
@@ -1934,6 +2089,120 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
         ) {
             painter.line_segment([lr, lt], vto_stroke);
         }
+    }
+
+    // 4× Point-Locator Magnifier Loupe (zero extra texture memory: GPU UV crop)
+    let needs_loupe = ceph.show_magnifier
+        && (ceph.dragging_landmark.is_some()
+            || ceph.active_landmark.is_some()
+            || ceph.tool == CephTool::CalibrateRuler
+            || ceph.profile_overlay.pick_step > 0);
+    if needs_loupe
+        && let Some(cursor) = pointer_pos
+        && img_rect.contains(cursor)
+    {
+        let u = ((cursor.x - img_rect.min.x) / img_rect.width()).clamp(0.0, 1.0);
+        let v = ((cursor.y - img_rect.min.y) / img_rect.height()).clamp(0.0, 1.0);
+        let du = (42.0 / img_w).min(0.45);
+        let dv = (42.0 / img_h).min(0.45);
+        let cu = u.clamp(du, 1.0 - du);
+        let cv = v.clamp(dv, 1.0 - dv);
+        let uv_rect = Rect::from_min_max(Pos2::new(cu - du, cv - dv), Pos2::new(cu + du, cv + dv));
+
+        let flip_left = cursor.x > rect.right() - 190.0 && cursor.y < rect.top() + 190.0;
+        let card_pos = if flip_left {
+            rect.left_top() + Vec2::new(12.0, 12.0)
+        } else {
+            rect.right_top() + Vec2::new(-150.0, 12.0)
+        };
+        let card_rect = Rect::from_min_size(card_pos, Vec2::new(138.0, 156.0));
+        let view_rect = Rect::from_min_size(card_pos + Vec2::new(4.0, 4.0), Vec2::splat(130.0));
+
+        painter.rect_filled(
+            card_rect,
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(15, 19, 26, 238),
+        );
+        painter.rect_stroke(
+            card_rect,
+            CornerRadius::same(8),
+            Stroke::new(1.2, ACCENT_TEAL),
+            egui::StrokeKind::Inside,
+        );
+        painter.image(tex_id, view_rect, uv_rect, Color32::WHITE);
+
+        let loupe_painter = painter.with_clip_rect(view_rect);
+        let map_uv = |nu: f32, nv: f32| -> Pos2 {
+            Pos2::new(
+                view_rect.min.x + ((nu - (cu - du)) / (2.0 * du)) * view_rect.width(),
+                view_rect.min.y + ((nv - (cv - dv)) / (2.0 * dv)) * view_rect.height(),
+            )
+        };
+        for (id, pt) in &ceph.points {
+            let nu = (pt[0] as f32) / img_w;
+            let nv = (pt[1] as f32) / img_h;
+            if nu >= cu - du && nu <= cu + du && nv >= cv - dv && nv <= cv + dv {
+                let lp = map_uv(nu, nv);
+                let col = if ceph.active_landmark == Some(*id) {
+                    ACCENT_AMBER
+                } else {
+                    ACCENT_TEAL
+                };
+                loupe_painter.circle_filled(lp, 3.0, col);
+                loupe_painter.circle_stroke(lp, 4.0, Stroke::new(1.0, Color32::WHITE));
+            }
+        }
+        // Precision crosshair with 3 px open gap at center
+        let cross = map_uv(u, v);
+        let ch_stroke = Stroke::new(1.1, ACCENT_TEAL);
+        loupe_painter.line_segment(
+            [
+                Pos2::new(cross.x - 16.0, cross.y),
+                Pos2::new(cross.x - 3.0, cross.y),
+            ],
+            ch_stroke,
+        );
+        loupe_painter.line_segment(
+            [
+                Pos2::new(cross.x + 3.0, cross.y),
+                Pos2::new(cross.x + 16.0, cross.y),
+            ],
+            ch_stroke,
+        );
+        loupe_painter.line_segment(
+            [
+                Pos2::new(cross.x, cross.y - 16.0),
+                Pos2::new(cross.x, cross.y - 3.0),
+            ],
+            ch_stroke,
+        );
+        loupe_painter.line_segment(
+            [
+                Pos2::new(cross.x, cross.y + 3.0),
+                Pos2::new(cross.x, cross.y + 16.0),
+            ],
+            ch_stroke,
+        );
+
+        let target_lbl = if ceph.profile_overlay.pick_step == 1 {
+            "Ancla perfil: Prn".to_string()
+        } else if ceph.profile_overlay.pick_step == 2 {
+            "Ancla perfil: Pog'".to_string()
+        } else if ceph.tool == CephTool::CalibrateRuler {
+            "Regla (2 pts)".to_string()
+        } else if let Some(id) = ceph.dragging_landmark.or(ceph.active_landmark) {
+            format!("{} · {}", id.info().code, id.info().name)
+        } else {
+            "Lupa 4×".to_string()
+        };
+        let short_lbl: String = target_lbl.chars().take(21).collect();
+        painter.text(
+            Pos2::new(card_rect.center().x, card_rect.max.y - 10.0),
+            egui::Align2::CENTER_CENTER,
+            short_lbl,
+            FontId::proportional(10.0),
+            Color32::WHITE,
+        );
     }
 }
 

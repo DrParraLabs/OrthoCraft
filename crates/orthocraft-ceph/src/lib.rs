@@ -21,7 +21,10 @@ pub use detector::{
     DetectorError, LandmarkDetector, PredictedLandmark, decode_heatmaps, landmark_from_code,
 };
 pub use evidence::{ALL_CEPH_EVIDENCE, CephEvidence};
-pub use export::{export_markdown, export_pdf_bytes};
+pub use export::{
+    CephReportHeader, export_markdown, export_markdown_with_header, export_pdf_bytes,
+    export_pdf_bytes_with_header,
+};
 pub use landmarks::{ALL_LANDMARKS, LandmarkId, LandmarkInfo};
 pub use superimposition::{SuperimpositionMode, align_trace_to_reference};
 

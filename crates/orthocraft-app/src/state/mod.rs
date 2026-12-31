@@ -320,6 +320,9 @@ pub struct AppState {
     // Welcome screen & First-run AI model setup modal
     pub show_welcome: bool,
     pub show_model_setup: bool,
+    pub presentation_mode: bool,
+    pub clinic_name: String,
+    pub doctor_name: String,
     pub logo_texture: Option<eframe::egui::TextureHandle>,
     pub models_stl_auto_collapsed: bool,
 
@@ -466,6 +469,9 @@ impl AppState {
             base_report_lower: None,
             show_welcome: true,
             show_model_setup: false,
+            presentation_mode: false,
+            clinic_name: String::new(),
+            doctor_name: String::new(),
             logo_texture: None,
             models_stl_auto_collapsed: false,
             arch_load_error_upper: None,
@@ -815,10 +821,9 @@ impl AppState {
                 self.status_message = Some(format!("Carga primero el STL de {}.", kind.label()));
                 return;
             };
-            if arch.original_mesh_before_base.is_none() {
-                arch.original_mesh_before_base = Some(arch.mesh.clone());
-            }
-            arch.original_mesh_before_base.clone().unwrap()
+            arch.original_mesh_before_base
+                .get_or_insert_with(|| arch.mesh.clone())
+                .clone()
         };
 
         match build_printable_base(&source_mesh, &cfg) {

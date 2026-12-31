@@ -697,13 +697,57 @@ impl OrthoCraftApp {
 
     pub(super) fn draw_model_setup_window(&mut self, ctx: &egui::Context) {
         let mut open = self.state.show_model_setup;
-        egui::Window::new("Configuración inicial — Modelos IA locales")
+        egui::Window::new("Configuración — Clínica y Modelos IA locales")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(470.0, 510.0))
+            .fixed_size(Vec2::new(480.0, 560.0))
             .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(500.0)
+                    .show(ui, |ui| {
+                // 0. Clinic / Doctor Letterhead for PDF / Markdown reports
+                card_frame(ui, |ui| {
+                    ui.label(
+                        RichText::new("Membrete Clínico (Informes PDF / Markdown)")
+                            .strong()
+                            .size(12.5),
+                    );
+                    ui.add_space(3.0);
+                    let mut prefs_changed = false;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Clínica:").size(11.0).color(TEXT_MUTED));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.state.clinic_name)
+                                    .hint_text("Nombre de clínica o consulta…")
+                                    .desired_width(340.0),
+                            )
+                            .changed()
+                        {
+                            prefs_changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Doctor(a):").size(11.0).color(TEXT_MUTED));
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.state.doctor_name)
+                                    .hint_text("Dr./Dra. Nombre Apellido")
+                                    .desired_width(332.0),
+                            )
+                            .changed()
+                        {
+                            prefs_changed = true;
+                        }
+                    });
+                    if prefs_changed {
+                        self.state.save_user_preferences();
+                    }
+                });
+
+                ui.add_space(8.0);
                 ui.label(
                     RichText::new(
                         "OrthoCraft corre 100% local en tu equipo (nunca se suben imágenes ni STL a la nube). Los modelos IA son opcionales y se guardan en tu carpeta local de aplicación.",
@@ -914,7 +958,8 @@ impl OrthoCraftApp {
                     });
                 }
 
-                ui.add_space(10.0);
+                });
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Continuar a OrthoCraft").clicked() {

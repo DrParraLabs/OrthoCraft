@@ -297,6 +297,7 @@ pub fn draw_radiographs_side_panel(
     ceph_state: &mut CephUiState,
     profile_photo: Option<(&TextureHandle, [usize; 2])>,
     saved_visits: &[(i64, String)],
+    report_header: &orthocraft_ceph::CephReportHeader,
 ) {
     // Sub-view switcher at top of Radiografías side panel
     ui.horizontal_wrapped(|ui| {
@@ -318,7 +319,7 @@ pub fn draw_radiographs_side_panel(
 
     match rx_state.sub_view {
         RadiographSubView::LateralCeph => {
-            draw_ceph_side_panel(ui, ceph_state, profile_photo, saved_visits);
+            draw_ceph_side_panel(ui, ceph_state, profile_photo, saved_visits, report_header);
         }
         RadiographSubView::OverviewGrid => {
             draw_overview_side_panel(ui, rx_state, ceph_state);

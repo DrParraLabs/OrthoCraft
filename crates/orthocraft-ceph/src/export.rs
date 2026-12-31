@@ -1,9 +1,56 @@
 use crate::CephCalibration;
 use crate::analysis::{CephPanel, CephReport};
 
+/// Optional clinic and patient letterhead printed on exported Markdown/PDF reports.
+#[derive(Debug, Clone, Default)]
+pub struct CephReportHeader {
+    pub clinic_name: String,
+    pub doctor_name: String,
+    pub patient_name: String,
+    pub visit_label: String,
+    pub date_iso: String,
+}
+
+impl CephReportHeader {
+    pub fn has_any(&self) -> bool {
+        !self.clinic_name.trim().is_empty()
+            || !self.doctor_name.trim().is_empty()
+            || !self.patient_name.trim().is_empty()
+            || !self.visit_label.trim().is_empty()
+            || !self.date_iso.trim().is_empty()
+    }
+}
+
 /// Exports a clean Markdown clinical report for the cephalometric session.
 pub fn export_markdown(report: &CephReport, calibration: Option<CephCalibration>) -> String {
+    export_markdown_with_header(report, calibration, None)
+}
+
+/// Exports a Markdown clinical report with optional clinic, doctor, and patient letterhead.
+pub fn export_markdown_with_header(
+    report: &CephReport,
+    calibration: Option<CephCalibration>,
+    header: Option<&CephReportHeader>,
+) -> String {
     let mut out = String::from("# Informe Cefalométrico — OrthoCraft\n\n");
+    if let Some(h) = header.filter(|h| h.has_any()) {
+        if !h.clinic_name.trim().is_empty() {
+            out.push_str(&format!("- **Clínica**: {}\n", h.clinic_name.trim()));
+        }
+        if !h.doctor_name.trim().is_empty() {
+            out.push_str(&format!("- **Profesional**: {}\n", h.doctor_name.trim()));
+        }
+        if !h.patient_name.trim().is_empty() {
+            out.push_str(&format!("- **Paciente**: {}\n", h.patient_name.trim()));
+        }
+        if !h.visit_label.trim().is_empty() {
+            out.push_str(&format!("- **Visita**: {}\n", h.visit_label.trim()));
+        }
+        if !h.date_iso.trim().is_empty() {
+            out.push_str(&format!("- **Fecha**: {}\n", h.date_iso.trim()));
+        }
+        out.push('\n');
+    }
     out.push_str("> Procesamiento 100% local en memoria. Normas **CL**: Wang et al. (2023; muestra chileno-latina, 10–20 años). Resto: normas clásicas.\n\n");
 
     match calibration {
@@ -34,8 +81,45 @@ pub fn export_markdown(report: &CephReport, calibration: Option<CephCalibration>
 
 /// Generates a minimal, valid multi-page PDF 1.4 clinical report in memory.
 pub fn export_pdf_bytes(report: &CephReport, calibration: Option<CephCalibration>) -> Vec<u8> {
+    export_pdf_bytes_with_header(report, calibration, None)
+}
+
+/// Generates a multi-page PDF 1.4 clinical report with optional clinic/doctor/patient letterhead.
+pub fn export_pdf_bytes_with_header(
+    report: &CephReport,
+    calibration: Option<CephCalibration>,
+    header: Option<&CephReportHeader>,
+) -> Vec<u8> {
     let mut lines = Vec::new();
     lines.push("OrthoCraft - Informe Cefalometrico (100% Local)".to_string());
+    if let Some(h) = header.filter(|h| h.has_any()) {
+        if !h.clinic_name.trim().is_empty() {
+            lines.push(format!("Clinica: {}", ascii_sanitize(h.clinic_name.trim())));
+        }
+        if !h.doctor_name.trim().is_empty() {
+            lines.push(format!(
+                "Profesional: {}",
+                ascii_sanitize(h.doctor_name.trim())
+            ));
+        }
+        let mut meta = Vec::new();
+        if !h.patient_name.trim().is_empty() {
+            meta.push(format!(
+                "Paciente: {}",
+                ascii_sanitize(h.patient_name.trim())
+            ));
+        }
+        if !h.visit_label.trim().is_empty() {
+            meta.push(format!("Visita: {}", ascii_sanitize(h.visit_label.trim())));
+        }
+        if !h.date_iso.trim().is_empty() {
+            meta.push(format!("Fecha: {}", ascii_sanitize(h.date_iso.trim())));
+        }
+        if !meta.is_empty() {
+            lines.push(meta.join(" | "));
+        }
+        lines.push("----------------------------------------------------------------".to_string());
+    }
     lines.push("Normas CL: Wang et al. (2023) | Clasicas: Steiner / Ricketts".to_string());
     match calibration {
         Some(cal) => lines.push(format!(
@@ -192,5 +276,28 @@ mod tests {
         assert!(md.contains("Wang et al. (2023"));
         let pdf = export_pdf_bytes(&report, None);
         assert!(pdf.starts_with(b"%PDF-1.4"));
+    }
+
+    #[test]
+    fn exports_markdown_and_pdf_with_clinical_header() {
+        let report = evaluate_cephalometry(&HashMap::new(), None);
+        let header = CephReportHeader {
+            clinic_name: "Clínica Dr. Parra".into(),
+            doctor_name: "Dr. Alfonso Parra".into(),
+            patient_name: "Paciente Demo".into(),
+            visit_label: "Inicial".into(),
+            date_iso: "2026-12-31".into(),
+        };
+        let md = export_markdown_with_header(&report, None, Some(&header));
+        assert!(md.contains("**Clínica**: Clínica Dr. Parra"));
+        assert!(md.contains("**Profesional**: Dr. Alfonso Parra"));
+        assert!(md.contains("**Paciente**: Paciente Demo"));
+        assert!(md.contains("**Fecha**: 2026-12-31"));
+
+        let pdf = export_pdf_bytes_with_header(&report, None, Some(&header));
+        let pdf_str = String::from_utf8_lossy(&pdf);
+        assert!(pdf_str.contains("Clinica: Clinica Dr. Parra"));
+        assert!(pdf_str.contains("Profesional: Dr. Alfonso Parra"));
+        assert!(pdf_str.contains("Paciente: Paciente Demo | Visita: Inicial | Fecha: 2026-12-31"));
     }
 }

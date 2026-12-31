@@ -71,131 +71,92 @@ impl eframe::App for OrthoCraftApp {
 
         let panel_style = ui.style().clone();
 
-        egui::Panel::top("top_bar")
-            .frame(
-                egui::Frame::side_top_panel(&panel_style)
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
-            )
-            .show(ui, |ui| {
-                self.draw_top_bar(ui);
-            });
+        if !self.state.presentation_mode {
+            egui::Panel::top("top_bar")
+                .frame(
+                    egui::Frame::side_top_panel(&panel_style)
+                        .inner_margin(egui::Margin::symmetric(12, 8)),
+                )
+                .show(ui, |ui| {
+                    self.draw_top_bar(ui);
+                });
 
-        egui::Panel::bottom("status_bar")
-            .frame(
-                egui::Frame::side_top_panel(&panel_style)
-                    .inner_margin(egui::Margin::symmetric(12, 5)),
-            )
-            .show(ui, |ui| {
-                self.draw_status_bar(ui);
-            });
+            egui::Panel::bottom("status_bar")
+                .frame(
+                    egui::Frame::side_top_panel(&panel_style)
+                        .inner_margin(egui::Margin::symmetric(12, 5)),
+                )
+                .show(ui, |ui| {
+                    self.draw_status_bar(ui);
+                });
 
-        egui::Panel::right("clinical_panel")
-            .resizable(true)
-            .default_size(350.0)
-            .size_range(300.0..=480.0)
-            .frame(egui::Frame::side_top_panel(&panel_style).inner_margin(egui::Margin::same(12)))
-            .show(ui, |ui| match self.state.workspace_mode {
-                WorkspaceMode::Models3D => self.draw_side_panel(ui),
-                WorkspaceMode::Cephalometry2D => {
-                    let profile_photo = self
-                        .state
-                        .photos_ui
-                        .photos
-                        .get(&orthocraft_vault::PhotoSlot::ExtraoralProfile)
-                        .map(|p| (&p.texture, p.display_size));
-                    let saved_visits: Vec<(i64, String)> = self
-                        .state
-                        .visits_cache
-                        .iter()
-                        .filter(|v| Some(v.id) != self.state.loaded_visit_id)
-                        .map(|v| (v.id, format!("{} · {}", v.label, v.date_iso)))
-                        .collect();
-                    draw_radiographs_side_panel(
-                        ui,
-                        &mut self.state.radiographs_ui,
-                        &mut self.state.ceph_ui,
-                        profile_photo,
-                        &saved_visits,
-                    );
-                    if let Some(vid) = self.state.ceph_ui.superimpose_load_request.take()
-                        && let Some(ref vault) = self.state.vault
-                        && let Ok(snap) = vault.load_visit_snapshot(vid)
-                    {
-                        let mut pts = std::collections::HashMap::new();
-                        for (code, pt) in snap.ceph_landmarks {
-                            if let Some(id) = orthocraft_ceph::landmark_from_code(&code) {
-                                pts.insert(id, pt);
+            egui::Panel::right("clinical_panel")
+                .resizable(true)
+                .default_size(350.0)
+                .size_range(300.0..=480.0)
+                .frame(
+                    egui::Frame::side_top_panel(&panel_style).inner_margin(egui::Margin::same(12)),
+                )
+                .show(ui, |ui| match self.state.workspace_mode {
+                    WorkspaceMode::Models3D => self.draw_side_panel(ui),
+                    WorkspaceMode::Cephalometry2D => {
+                        let profile_photo = self
+                            .state
+                            .photos_ui
+                            .photos
+                            .get(&orthocraft_vault::PhotoSlot::ExtraoralProfile)
+                            .map(|p| (&p.texture, p.display_size));
+                        let saved_visits: Vec<(i64, String)> = self
+                            .state
+                            .visits_cache
+                            .iter()
+                            .filter(|v| Some(v.id) != self.state.loaded_visit_id)
+                            .map(|v| (v.id, format!("{} · {}", v.label, v.date_iso)))
+                            .collect();
+                        let (ty, tm, td) = orthocraft_vault::today_ymd();
+                        let active_patient_name = self
+                            .state
+                            .active_patient_id
+                            .and_then(|pid| self.state.patients_cache.iter().find(|p| p.id == pid))
+                            .map(|p| p.code_or_name.clone())
+                            .unwrap_or_default();
+                        let (visit_label, date_iso) = self
+                            .state
+                            .active_visit_id
+                            .and_then(|vid| self.state.visits_cache.iter().find(|v| v.id == vid))
+                            .map(|v| (v.label.clone(), v.date_iso.clone()))
+                            .unwrap_or_else(|| (String::new(), format!("{ty:04}-{tm:02}-{td:02}")));
+                        let report_header = orthocraft_ceph::CephReportHeader {
+                            clinic_name: self.state.clinic_name.clone(),
+                            doctor_name: self.state.doctor_name.clone(),
+                            patient_name: active_patient_name,
+                            visit_label,
+                            date_iso,
+                        };
+                        draw_radiographs_side_panel(
+                            ui,
+                            &mut self.state.radiographs_ui,
+                            &mut self.state.ceph_ui,
+                            profile_photo,
+                            &saved_visits,
+                            &report_header,
+                        );
+                        if let Some(vid) = self.state.ceph_ui.superimpose_load_request.take()
+                            && let Some(ref vault) = self.state.vault
+                            && let Ok(snap) = vault.load_visit_snapshot(vid)
+                        {
+                            let mut pts = std::collections::HashMap::new();
+                            for (code, pt) in snap.ceph_landmarks {
+                                if let Some(id) = orthocraft_ceph::landmark_from_code(&code) {
+                                    pts.insert(id, pt);
+                                }
                             }
-                        }
-                        if pts.is_empty() {
-                            self.state.ceph_ui.status = Some(
-                                "La visita seleccionada no tiene landmarks cefalométricos.".into(),
-                            );
-                        } else {
-                            let label = self
-                                .state
-                                .visits_cache
-                                .iter()
-                                .find(|v| v.id == vid)
-                                .map(|v| format!("{} · {}", v.label, v.date_iso))
-                                .unwrap_or_else(|| format!("Visita #{vid}"));
-                            self.state.ceph_ui.superimpose_visit_id = Some(vid);
-                            self.state.ceph_ui.superimpose_label = Some(label);
-                            self.state.ceph_ui.superimpose_points = pts;
-                            self.state.ceph_ui.superimpose_cal =
-                                snap.ceph_pixels_per_mm.map(|px| {
-                                    orthocraft_ceph::CephCalibration {
-                                        pixels_per_mm: px,
-                                        reference_mm: 10.0,
-                                    }
-                                });
-                            self.state.ceph_ui.superimpose_enabled = true;
-                        }
-                    }
-                }
-                WorkspaceMode::ClinicalPhotos => {
-                    let saved_visits: Vec<(i64, String)> = self
-                        .state
-                        .visits_cache
-                        .iter()
-                        .filter(|v| Some(v.id) != self.state.loaded_visit_id)
-                        .map(|v| (v.id, format!("{} · {}", v.label, v.date_iso)))
-                        .collect();
-                    draw_photos_side_panel(ui, &mut self.state.photos_ui, &saved_visits);
-                    if let Some(vid) = self.state.photos_ui.compare_load_request.take()
-                        && let Some(ref vault) = self.state.vault
-                        && let Ok(snap) = vault.load_visit_snapshot(vid)
-                    {
-                        let slot = self.state.photos_ui.selected_slot;
-                        if let Some(rec) = snap.photos.get(&slot) {
-                            let root = AppState::vault_root_dir();
-                            let resolved = orthocraft_vault::resolve_vault_path(&root, &rec.path);
-                            let crypto = vault.crypto();
-                            let bytes = if resolved.extension().and_then(|e| e.to_str())
-                                == Some("enc")
-                            {
-                                orthocraft_vault::read_patient_media_bytes(
-                                    &resolved,
-                                    crypto,
-                                    self.state.active_patient_id,
-                                    "photos",
-                                )
-                                .ok()
-                            } else {
-                                crate::photos_ui::read_image_bytes_supporting_heic(&resolved).ok()
-                            };
-                            if let Some(b) = bytes
-                                && let Ok(img) = image::load_from_memory(&b)
-                            {
-                                let rgba = crate::photos_ui::apply_photo_edits(&img, rec, None);
-                                let sz = [rgba.width() as usize, rgba.height() as usize];
-                                let ci =
-                                    egui::ColorImage::from_rgba_unmultiplied(sz, rgba.as_raw());
-                                let tex = ctx.load_texture(
-                                    "photo_compare_before",
-                                    ci,
-                                    egui::TextureOptions::LINEAR,
+                            if pts.is_empty() {
+                                self.state.ceph_ui.status = Some(
+                                    "La visita seleccionada no tiene landmarks cefalométricos."
+                                        .into(),
                                 );
+                            } else {
                                 let label = self
                                     .state
                                     .visits_cache
@@ -203,28 +164,110 @@ impl eframe::App for OrthoCraftApp {
                                     .find(|v| v.id == vid)
                                     .map(|v| format!("{} · {}", v.label, v.date_iso))
                                     .unwrap_or_else(|| format!("Visita #{vid}"));
-                                self.state.photos_ui.compare_visit_id = Some(vid);
-                                self.state.photos_ui.compare_slot = Some(slot);
-                                self.state.photos_ui.compare_texture = Some(tex);
-                                self.state.photos_ui.compare_size = sz;
-                                self.state.photos_ui.compare_label = Some(label);
+                                self.state.ceph_ui.superimpose_visit_id = Some(vid);
+                                self.state.ceph_ui.superimpose_label = Some(label);
+                                self.state.ceph_ui.superimpose_points = pts;
+                                self.state.ceph_ui.superimpose_cal =
+                                    snap.ceph_pixels_per_mm.map(|px| {
+                                        orthocraft_ceph::CephCalibration {
+                                            pixels_per_mm: px,
+                                            reference_mm: 10.0,
+                                        }
+                                    });
+                                self.state.ceph_ui.superimpose_enabled = true;
                             }
-                        } else {
-                            self.state.photos_ui.compare_texture = None;
-                            self.state.photos_ui.compare_slot = Some(slot);
-                            self.state.photos_ui.status = Some(
-                                "La visita seleccionada no tiene foto para esta vista.".into(),
-                            );
                         }
                     }
+                    WorkspaceMode::ClinicalPhotos => {
+                        let saved_visits: Vec<(i64, String)> = self
+                            .state
+                            .visits_cache
+                            .iter()
+                            .filter(|v| Some(v.id) != self.state.loaded_visit_id)
+                            .map(|v| (v.id, format!("{} · {}", v.label, v.date_iso)))
+                            .collect();
+                        draw_photos_side_panel(ui, &mut self.state.photos_ui, &saved_visits);
+                        if let Some(vid) = self.state.photos_ui.compare_load_request.take()
+                            && let Some(ref vault) = self.state.vault
+                            && let Ok(snap) = vault.load_visit_snapshot(vid)
+                        {
+                            let slot = self.state.photos_ui.selected_slot;
+                            if let Some(rec) = snap.photos.get(&slot) {
+                                let root = AppState::vault_root_dir();
+                                let resolved =
+                                    orthocraft_vault::resolve_vault_path(&root, &rec.path);
+                                let crypto = vault.crypto();
+                                let bytes = if resolved.extension().and_then(|e| e.to_str())
+                                    == Some("enc")
+                                {
+                                    orthocraft_vault::read_patient_media_bytes(
+                                        &resolved,
+                                        crypto,
+                                        self.state.active_patient_id,
+                                        "photos",
+                                    )
+                                    .ok()
+                                } else {
+                                    crate::photos_ui::read_image_bytes_supporting_heic(&resolved)
+                                        .ok()
+                                };
+                                if let Some(b) = bytes
+                                    && let Ok(img) = image::load_from_memory(&b)
+                                {
+                                    let rgba = crate::photos_ui::apply_photo_edits(&img, rec, None);
+                                    let sz = [rgba.width() as usize, rgba.height() as usize];
+                                    let ci =
+                                        egui::ColorImage::from_rgba_unmultiplied(sz, rgba.as_raw());
+                                    let tex = ctx.load_texture(
+                                        "photo_compare_before",
+                                        ci,
+                                        egui::TextureOptions::LINEAR,
+                                    );
+                                    let label = self
+                                        .state
+                                        .visits_cache
+                                        .iter()
+                                        .find(|v| v.id == vid)
+                                        .map(|v| format!("{} · {}", v.label, v.date_iso))
+                                        .unwrap_or_else(|| format!("Visita #{vid}"));
+                                    self.state.photos_ui.compare_visit_id = Some(vid);
+                                    self.state.photos_ui.compare_slot = Some(slot);
+                                    self.state.photos_ui.compare_texture = Some(tex);
+                                    self.state.photos_ui.compare_size = sz;
+                                    self.state.photos_ui.compare_label = Some(label);
+                                }
+                            } else {
+                                self.state.photos_ui.compare_texture = None;
+                                self.state.photos_ui.compare_slot = Some(slot);
+                                self.state.photos_ui.status = Some(
+                                    "La visita seleccionada no tiene foto para esta vista.".into(),
+                                );
+                            }
+                        }
+                    }
+                    WorkspaceMode::DicomCbct => draw_dicom_side_panel(
+                        ui,
+                        &mut self.state.dicom_ui,
+                        self.state.upper.as_ref().map(|a| &a.mesh),
+                        self.state.lower.as_ref().map(|a| &a.mesh),
+                    ),
+                });
+        } else if self.state.workspace_mode == WorkspaceMode::Models3D && self.state.sim_playing {
+            let kind = self.state.sim_arch;
+            if self.state.active_simulation(kind).is_some() {
+                let dt = ui.input(|i| i.unstable_dt).min(0.05);
+                self.state.sim_progress += dt * 0.28;
+                if self.state.sim_progress >= 1.0 {
+                    self.state.sim_progress = 1.0;
+                    self.state.sim_playing = false;
                 }
-                WorkspaceMode::DicomCbct => draw_dicom_side_panel(
-                    ui,
-                    &mut self.state.dicom_ui,
-                    self.state.upper.as_ref().map(|a| &a.mesh),
-                    self.state.lower.as_ref().map(|a| &a.mesh),
-                ),
-            });
+                self.state
+                    .apply_simulation_progress(kind, self.state.sim_progress);
+                ctx.request_repaint();
+            } else {
+                self.state.sim_playing = false;
+            }
+        }
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::from_rgb(17, 19, 24)))
@@ -236,7 +279,60 @@ impl eframe::App for OrthoCraftApp {
                     &mut self.state.ceph_ui,
                 ),
                 WorkspaceMode::ClinicalPhotos => {
-                    draw_photos_workspace(ui, &mut self.state.photos_ui)
+                    let slot = self.state.photos_ui.selected_slot;
+                    if self.state.presentation_mode
+                        && let Some(ref before_tex) = self.state.photos_ui.compare_texture
+                        && let Some(after_photo) = self.state.photos_ui.photos.get(&slot)
+                    {
+                        let r = ui.available_rect_before_wrap().shrink(24.0);
+                        let (iw, ih) = (
+                            after_photo.display_size[0].max(1) as f32,
+                            after_photo.display_size[1].max(1) as f32,
+                        );
+                        let scale = (r.width() / iw).min(r.height() / ih).max(0.05);
+                        let img_rect = egui::Rect::from_center_size(
+                            r.center(),
+                            egui::Vec2::new(iw * scale, ih * scale),
+                        );
+                        let painter = ui.painter_at(img_rect);
+                        let split_x = img_rect.left()
+                            + img_rect.width()
+                                * self.state.photos_ui.compare_curtain_frac.clamp(0.0, 1.0);
+                        painter.image(
+                            after_photo.texture.id(),
+                            img_rect,
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        let left_rect = egui::Rect::from_min_max(
+                            img_rect.min,
+                            egui::Pos2::new(split_x, img_rect.max.y),
+                        );
+                        painter.with_clip_rect(left_rect).image(
+                            before_tex.id(),
+                            img_rect,
+                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        painter.line_segment(
+                            [
+                                egui::Pos2::new(split_x, img_rect.top()),
+                                egui::Pos2::new(split_x, img_rect.bottom()),
+                            ],
+                            Stroke::new(2.0, ACCENT_AMBER),
+                        );
+                        if let Some(ref lbl) = self.state.photos_ui.compare_label {
+                            painter.text(
+                                img_rect.left_top() + egui::Vec2::new(10.0, 10.0),
+                                egui::Align2::LEFT_TOP,
+                                lbl,
+                                egui::FontId::proportional(13.0),
+                                ACCENT_AMBER,
+                            );
+                        }
+                    } else {
+                        draw_photos_workspace(ui, &mut self.state.photos_ui);
+                    }
                 }
                 WorkspaceMode::DicomCbct => draw_dicom_workspace(
                     ui,
@@ -244,6 +340,10 @@ impl eframe::App for OrthoCraftApp {
                     self.state.wgpu_state.as_ref(),
                 ),
             });
+
+        if self.state.presentation_mode {
+            self.draw_presentation_hud(&ctx);
+        }
 
         if self.state.show_model_setup {
             self.draw_model_setup_window(&ctx);
@@ -280,7 +380,16 @@ impl OrthoCraftApp {
                     _ => ToolMode::MeasurePointToPoint,
                 };
             }
+            if i.key_pressed(egui::Key::F11) {
+                self.state.presentation_mode = !self.state.presentation_mode;
+            }
             if i.key_pressed(egui::Key::Escape) {
+                if self.state.presentation_mode
+                    && self.state.photos_ui.fullscreen_slot.is_none()
+                    && self.state.dicom_ui.maximized_quadrant.is_none()
+                {
+                    self.state.presentation_mode = false;
+                }
                 self.state.pending_point = None;
                 self.state.tool_mode = ToolMode::Navigate;
             }
@@ -329,6 +438,7 @@ impl OrthoCraftApp {
                 .on_hover_text("Volver a la pantalla de inicio")
                 .clicked()
             {
+                self.state.presentation_mode = false;
                 self.state.show_welcome = true;
             }
             ui.label(
@@ -444,8 +554,175 @@ impl OrthoCraftApp {
                         self.state.updater.start_check();
                     }
                 }
+                if ui
+                    .button(RichText::new("Presentar").color(ACCENT_TEAL))
+                    .on_hover_text("Modo presentación limpio para paciente (F11)")
+                    .clicked()
+                {
+                    self.state.presentation_mode = true;
+                }
             });
         });
+    }
+
+    fn draw_presentation_hud(&mut self, ctx: &egui::Context) {
+        egui::Area::new(egui::Id::unique("chairside_presentation_hud"))
+            .anchor(egui::Align2::CENTER_TOP, egui::Vec2::new(0.0, 12.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(18, 22, 29, 232))
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let title = self
+                                .state
+                                .active_patient_id
+                                .and_then(|pid| {
+                                    self.state.patients_cache.iter().find(|p| p.id == pid)
+                                })
+                                .map(|p| p.code_or_name.as_str())
+                                .unwrap_or("Modo Presentación");
+                            ui.label(
+                                RichText::new(title)
+                                    .strong()
+                                    .size(12.0)
+                                    .color(Color32::WHITE),
+                            );
+                            ui.separator();
+
+                            for (mode, lbl) in [
+                                (WorkspaceMode::ClinicalPhotos, "Fotografías"),
+                                (WorkspaceMode::Cephalometry2D, "Radiografías"),
+                                (WorkspaceMode::Models3D, "Modelos 3D"),
+                                (WorkspaceMode::DicomCbct, "CBCT / DICOM"),
+                            ] {
+                                if ui
+                                    .selectable_label(self.state.workspace_mode == mode, lbl)
+                                    .clicked()
+                                {
+                                    self.state.workspace_mode = mode;
+                                }
+                            }
+
+                            match self.state.workspace_mode {
+                                WorkspaceMode::Models3D => {
+                                    let kind = self.state.sim_arch;
+                                    if self.state.active_simulation(kind).is_some() {
+                                        ui.separator();
+                                        let play_lbl =
+                                            if self.state.sim_playing { "⏸" } else { "▶" };
+                                        if ui.small_button(play_lbl).clicked() {
+                                            if !self.state.sim_playing
+                                                && self.state.sim_progress >= 0.99
+                                            {
+                                                self.state.sim_progress = 0.0;
+                                            }
+                                            self.state.sim_playing = !self.state.sim_playing;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut self.state.sim_progress,
+                                                    0.0..=1.0,
+                                                )
+                                                .custom_formatter(|v, _| {
+                                                    format!("{:.0}%", v * 100.0)
+                                                })
+                                                .show_value(true),
+                                            )
+                                            .changed()
+                                        {
+                                            self.state.sim_playing = false;
+                                            self.state.apply_simulation_progress(
+                                                kind,
+                                                self.state.sim_progress,
+                                            );
+                                        }
+                                        ui.checkbox(&mut self.state.sim_show_3d_roots, "Raíces 3D");
+                                    }
+                                    if self.state.upper.is_some() && self.state.lower.is_some() {
+                                        let mut occ = self.state.occlusogram_enabled;
+                                        if ui.checkbox(&mut occ, "Oclusograma").changed() {
+                                            self.state.occlusogram_enabled = occ;
+                                            self.state.refresh_occlusogram();
+                                        }
+                                    }
+                                }
+                                WorkspaceMode::ClinicalPhotos => {
+                                    if self.state.photos_ui.compare_texture.is_some() {
+                                        ui.separator();
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.state.photos_ui.compare_curtain_frac,
+                                                0.0..=1.0,
+                                            )
+                                            .text("Antes/Después"),
+                                        );
+                                    }
+                                }
+                                WorkspaceMode::Cephalometry2D => {
+                                    ui.separator();
+                                    use crate::radiographs_ui::RadiographSubView;
+                                    for (sv, lbl) in [
+                                        (RadiographSubView::OverviewGrid, "Grilla"),
+                                        (RadiographSubView::Panoramic, "OPG"),
+                                        (RadiographSubView::LateralCeph, "Lateral"),
+                                        (RadiographSubView::FrontalPA, "PA"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(
+                                                self.state.radiographs_ui.sub_view == sv,
+                                                lbl,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.state.radiographs_ui.sub_view = sv;
+                                        }
+                                    }
+                                    if self.state.radiographs_ui.sub_view
+                                        == RadiographSubView::LateralCeph
+                                    {
+                                        if self.state.ceph_ui.profile_overlay.texture.is_some() {
+                                            ui.checkbox(
+                                                &mut self.state.ceph_ui.profile_overlay.enabled,
+                                                "Foto Perfil",
+                                            );
+                                        }
+                                        ui.checkbox(&mut self.state.ceph_ui.vto.enabled, "VTO 2D");
+                                    }
+                                }
+                                WorkspaceMode::DicomCbct => {
+                                    if self.state.dicom_ui.volume.is_some() {
+                                        ui.separator();
+                                        let is_3d_full = self.state.dicom_ui.maximized_quadrant
+                                            == Some(3)
+                                            && self.state.dicom_ui.quadrant4_3d;
+                                        if ui.selectable_label(is_3d_full, "3D Completo").clicked()
+                                        {
+                                            if is_3d_full {
+                                                self.state.dicom_ui.maximized_quadrant = None;
+                                            } else {
+                                                self.state.dicom_ui.quadrant4_3d = true;
+                                                self.state.dicom_ui.maximized_quadrant = Some(3);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            ui.separator();
+                            if ui
+                                .button(RichText::new("Salir (Esc)").strong().color(ACCENT_ROSE))
+                                .clicked()
+                            {
+                                self.state.presentation_mode = false;
+                            }
+                        });
+                    });
+            });
     }
 
     fn draw_status_bar(&self, ui: &mut Ui) {
@@ -644,32 +921,20 @@ impl OrthoCraftApp {
                 },
             );
 
-            // 4. Coronas FDI (IA)
+            // 4. Coronas FDI (IA o Geométrica)
             let (seg_badge, seg_col) = if self.state.is_any_seg_running() {
-                ("Segmentando…", ACCENT_TEAL)
+                ("Segmentando…".to_string(), ACCENT_TEAL)
             } else {
-                let u_ai = self
-                    .state
-                    .upper
-                    .as_ref()
-                    .is_some_and(|a| a.seg_source == Some(SegmentationSource::OnnxAi));
-                let l_ai = self
-                    .state
-                    .lower
-                    .as_ref()
-                    .is_some_and(|a| a.seg_source == Some(SegmentationSource::OnnxAi));
-                match (u_ai, l_ai) {
-                    (true, true) => ("IA Sup + Inf ✓", ACCENT_EMERALD),
-                    (true, false) => ("IA Sup ✓", ACCENT_EMERALD),
-                    (false, true) => ("IA Inf ✓", ACCENT_EMERALD),
-                    (false, false) => ("Sin seg.", TEXT_MUTED),
-                }
+                format_segmentation_badge(
+                    self.state.upper.as_ref().and_then(|a| a.seg_source),
+                    self.state.lower.as_ref().and_then(|a| a.seg_source),
+                )
             };
             inspector_section(
                 ui,
                 "m3d_sec_crowns",
                 "Coronas FDI (IA)",
-                Some((seg_badge, seg_col)),
+                Some((&seg_badge, seg_col)),
                 false,
                 |ui| {
                     self.draw_segmentation_tab(ui);
@@ -883,5 +1148,78 @@ fn draw_bolton_result(
         );
     } else {
         ui.label(RichText::new(diagnosis.label()).size(11.5).color(color));
+    }
+}
+
+pub(crate) fn format_segmentation_badge(
+    u: Option<SegmentationSource>,
+    l: Option<SegmentationSource>,
+) -> (String, Color32) {
+    let tag = |s: SegmentationSource| match s {
+        SegmentationSource::OnnxAi => "IA",
+        SegmentationSource::GeometricFallback => "Geom.",
+    };
+    match (u, l) {
+        (Some(SegmentationSource::OnnxAi), Some(SegmentationSource::OnnxAi)) => {
+            ("IA Sup + Inf ✓".to_string(), ACCENT_EMERALD)
+        }
+        (
+            Some(SegmentationSource::GeometricFallback),
+            Some(SegmentationSource::GeometricFallback),
+        ) => ("Geom. Sup + Inf ✓".to_string(), ACCENT_AMBER),
+        (Some(su), Some(sl)) => (
+            format!("Sup {} · Inf {} ✓", tag(su), tag(sl)),
+            ACCENT_EMERALD,
+        ),
+        (Some(su), None) => (
+            format!("{} Sup ✓", tag(su)),
+            if su == SegmentationSource::OnnxAi {
+                ACCENT_EMERALD
+            } else {
+                ACCENT_AMBER
+            },
+        ),
+        (None, Some(sl)) => (
+            format!("{} Inf ✓", tag(sl)),
+            if sl == SegmentationSource::OnnxAi {
+                ACCENT_EMERALD
+            } else {
+                ACCENT_AMBER
+            },
+        ),
+        (None, None) => ("Sin seg.".to_string(), TEXT_MUTED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn segmentation_badge_distinguishes_ai_and_geometric() {
+        assert_eq!(format_segmentation_badge(None, None).0, "Sin seg.");
+        assert_eq!(
+            format_segmentation_badge(
+                Some(SegmentationSource::OnnxAi),
+                Some(SegmentationSource::OnnxAi)
+            ),
+            ("IA Sup + Inf ✓".to_string(), ACCENT_EMERALD)
+        );
+        assert_eq!(
+            format_segmentation_badge(Some(SegmentationSource::GeometricFallback), None),
+            ("Geom. Sup ✓".to_string(), ACCENT_AMBER)
+        );
+        assert_eq!(
+            format_segmentation_badge(None, Some(SegmentationSource::GeometricFallback)),
+            ("Geom. Inf ✓".to_string(), ACCENT_AMBER)
+        );
+        assert_eq!(
+            format_segmentation_badge(
+                Some(SegmentationSource::OnnxAi),
+                Some(SegmentationSource::GeometricFallback)
+            )
+            .0,
+            "Sup IA · Inf Geom. ✓"
+        );
     }
 }

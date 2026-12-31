@@ -88,6 +88,8 @@ struct UserPreferences {
     seg_onnx_path: String,
     ceph_onnx_path: String,
     dicom_root_dir: Option<String>,
+    clinic_name: String,
+    doctor_name: String,
 }
 
 impl UserPreferences {
@@ -109,6 +111,8 @@ impl UserPreferences {
             seg_onnx_path: state.seg_onnx_path.clone(),
             ceph_onnx_path: state.ceph_ui.onnx_model_path.clone(),
             dicom_root_dir: state.dicom_ui.dicom_root_dir.clone(),
+            clinic_name: state.clinic_name.clone(),
+            doctor_name: state.doctor_name.clone(),
         }
     }
 
@@ -141,6 +145,8 @@ impl UserPreferences {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        state.clinic_name = self.clinic_name.clone();
+        state.doctor_name = self.doctor_name.clone();
     }
 
     fn to_json_string(&self) -> Result<String, serde_json::Error> {
@@ -162,6 +168,8 @@ impl UserPreferences {
             "seg_onnx_path": self.seg_onnx_path,
             "ceph_onnx_path": self.ceph_onnx_path,
             "dicom_root_dir": self.dicom_root_dir,
+            "clinic_name": self.clinic_name,
+            "doctor_name": self.doctor_name,
         });
         serde_json::to_string_pretty(&val)
     }
@@ -223,6 +231,8 @@ impl UserPreferences {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            clinic_name: get_str("clinic_name", &defaults.clinic_name),
+            doctor_name: get_str("doctor_name", &defaults.doctor_name),
         })
     }
 }
@@ -294,6 +304,8 @@ mod tests {
             seg_onnx_path: String::new(),
             ceph_onnx_path: String::new(),
             dicom_root_dir: None,
+            clinic_name: String::new(),
+            doctor_name: String::new(),
         };
 
         let custom = UserPreferences {
@@ -313,6 +325,8 @@ mod tests {
             seg_onnx_path: "/models/imeshsegnet_17.onnx".to_string(),
             ceph_onnx_path: "/models/cepha29.onnx".to_string(),
             dicom_root_dir: Some("/Volumes/ClinicSSD/DICOM".to_string()),
+            clinic_name: "Clínica Ortho".to_string(),
+            doctor_name: "Dra. Demo".to_string(),
         };
 
         let json = custom.to_json_string().expect("serialize prefs");
