@@ -73,12 +73,51 @@ pub struct LoadedArch {
     pub alpha: f32,
     pub color: [f32; 3],
     pub using_vertex_colors: bool,
+    /// True only when FDI segmentation colors (not native scanner RGB) are displayed on GPU.
+    pub showing_fdi_colors: bool,
     pub segmentation: Option<MeshSegmentation>,
     pub seg_source: Option<SegmentationSource>,
     pub analysis_overlay: Option<ArchAnalysisOverlay>,
     pub original_mesh_before_base: Option<TriangleMesh>,
     pub roots_mesh: Option<TriangleMesh>,
     pub roots_gpu_handle: Option<MeshGpuHandle>,
+}
+
+impl LoadedArch {
+    /// Uploads `mesh` using its native `.ply`/`.obj` RGB vertex colors when present.
+    pub fn upload_natural_mesh(
+        wgpu_state: &RenderState,
+        mesh: &TriangleMesh,
+    ) -> (MeshGpuHandle, bool) {
+        if let Some(ref cols) = mesh.vertex_colors {
+            (upload_mesh_with_colors(wgpu_state, mesh, Some(cols)), true)
+        } else {
+            (upload_mesh(wgpu_state, mesh), false)
+        }
+    }
+
+    /// Refreshes GPU vertices back to natural appearance (native scanner RGB if present,
+    /// otherwise untextured dental stone), clearing `showing_fdi_colors`.
+    pub fn refresh_natural_vertices(&mut self, wgpu_state: &RenderState) {
+        if let Some(ref cols) = self.mesh.vertex_colors {
+            orthocraft_render::renderer::update_mesh_vertices(
+                wgpu_state,
+                self.gpu_handle,
+                &self.mesh,
+                Some(cols),
+            );
+            self.using_vertex_colors = true;
+        } else {
+            orthocraft_render::renderer::update_mesh_vertices(
+                wgpu_state,
+                self.gpu_handle,
+                &self.mesh,
+                None,
+            );
+            self.using_vertex_colors = false;
+        }
+        self.showing_fdi_colors = false;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -673,12 +712,7 @@ impl AppState {
         }
 
         let bvh = MeshBvh::build(&mesh);
-        let has_native_colors = mesh.vertex_colors.is_some();
-        let gpu_handle = if let Some(ref cols) = mesh.vertex_colors {
-            upload_mesh_with_colors(&wgpu_state, &mesh, Some(cols))
-        } else {
-            upload_mesh(&wgpu_state, &mesh)
-        };
+        let (gpu_handle, has_native_colors) = LoadedArch::upload_natural_mesh(&wgpu_state, &mesh);
         let color = match kind {
             ArchKind::Upper => [0.89, 0.87, 0.82], // Warm dental stone ivory
             ArchKind::Lower => [0.78, 0.84, 0.90], // Subtle cool slate-ivory
@@ -722,6 +756,7 @@ impl AppState {
             alpha: 1.0,
             color,
             using_vertex_colors: has_native_colors,
+            showing_fdi_colors: false,
             segmentation: None,
             seg_source: None,
             analysis_overlay: None,
@@ -786,6 +821,7 @@ impl AppState {
                     arch.bvh_dirty = false;
                     arch.gpu_handle = new_handle;
                     arch.using_vertex_colors = false;
+                    arch.showing_fdi_colors = false;
                     arch.segmentation = None;
                     arch.seg_source = None;
                     arch.analysis_overlay = None;
@@ -840,7 +876,7 @@ impl AppState {
             && let Some(orig) = arch.original_mesh_before_base.take()
         {
             let bvh = MeshBvh::build(&orig);
-            let handle = upload_mesh(&wgpu_state, &orig);
+            let (handle, has_cols) = LoadedArch::upload_natural_mesh(&wgpu_state, &orig);
             remove_mesh(&wgpu_state, arch.gpu_handle);
             if let Some(rh) = arch.roots_gpu_handle.take() {
                 remove_mesh(&wgpu_state, rh);
@@ -850,7 +886,8 @@ impl AppState {
             arch.bvh = bvh;
             arch.bvh_dirty = false;
             arch.gpu_handle = handle;
-            arch.using_vertex_colors = false;
+            arch.using_vertex_colors = has_cols;
+            arch.showing_fdi_colors = false;
             arch.segmentation = None;
             arch.seg_source = None;
             arch.analysis_overlay = None;
@@ -1236,11 +1273,15 @@ impl AppState {
                         arch.gpu_handle =
                             upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
                         arch.using_vertex_colors = true;
+                        arch.showing_fdi_colors = true;
                         arch.segmentation = Some(seg);
                     } else {
                         remove_mesh(&wgpu_state, arch.gpu_handle);
-                        arch.gpu_handle = upload_mesh(&wgpu_state, &arch.mesh);
-                        arch.using_vertex_colors = false;
+                        let (h, has_cols) =
+                            LoadedArch::upload_natural_mesh(&wgpu_state, &arch.mesh);
+                        arch.gpu_handle = h;
+                        arch.using_vertex_colors = has_cols;
+                        arch.showing_fdi_colors = false;
                         arch.segmentation = None;
                     }
                 }

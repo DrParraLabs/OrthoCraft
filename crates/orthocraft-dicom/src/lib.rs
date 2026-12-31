@@ -797,56 +797,76 @@ pub fn reconstruct_panoramic_rgba(
     let half_slab = (slab_thickness_mm * 0.5).max(0.5);
     let slab_steps = panoramic_slab_steps(slab_thickness_mm);
 
-    for col in 0..w {
-        let p = dense[col];
-        let prev = dense[col.saturating_sub(1)];
-        let next = dense[(col + 1).min(w - 1)];
-        let tx = next[0] - prev[0];
-        let ty = next[1] - prev[1];
-        let tlen = (tx * tx + ty * ty).sqrt().max(1e-6);
-        let nx = -ty / tlen;
-        let ny = tx / tlen;
+    // Precompute column point & unit normal once before parallel row sampling
+    let col_frames: Vec<([f64; 2], [f64; 2])> = (0..w)
+        .map(|col| {
+            let p = dense[col];
+            let prev = dense[col.saturating_sub(1)];
+            let next = dense[(col + 1).min(w - 1)];
+            let tx = next[0] - prev[0];
+            let ty = next[1] - prev[1];
+            let tlen = (tx * tx + ty * ty).sqrt().max(1e-6);
+            (p, [-ty / tlen, tx / tlen])
+        })
+        .collect();
 
-        for row in 0..h {
-            let z_mm = (h - 1 - row) as f64 * sz;
-            let hu_val = match projection {
-                PanoramicProjectionMode::Mip => {
-                    let mut max_hu = -1000.0_f32;
-                    for k in 0..slab_steps {
-                        let frac = if slab_steps <= 1 {
-                            0.0
-                        } else {
-                            (k as f64) / ((slab_steps - 1) as f64) * 2.0 - 1.0
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(1);
+    let rows_per_chunk = h.div_ceil(n_threads).max(1);
+
+    std::thread::scope(|scope| {
+        for (chunk_idx, row_slice) in rgba.chunks_mut(rows_per_chunk * w * 4).enumerate() {
+            let row_start = chunk_idx * rows_per_chunk;
+            let frames = &col_frames;
+            scope.spawn(move || {
+                let num_rows = row_slice.len() / (w * 4);
+                for local_row in 0..num_rows {
+                    let row = row_start + local_row;
+                    let z_mm = (h - 1 - row) as f64 * sz;
+                    for (col, &(p, n)) in frames.iter().enumerate() {
+                        let [nx, ny] = n;
+                        let hu_val = match projection {
+                            PanoramicProjectionMode::Mip => {
+                                let mut max_hu = -1000.0_f32;
+                                for k in 0..slab_steps {
+                                    let frac = if slab_steps <= 1 {
+                                        0.0
+                                    } else {
+                                        (k as f64) / ((slab_steps - 1) as f64) * 2.0 - 1.0
+                                    };
+                                    let off = frac * half_slab;
+                                    let hu = vol.sample_mm(p[0] + nx * off, p[1] + ny * off, z_mm);
+                                    if hu > max_hu {
+                                        max_hu = hu;
+                                    }
+                                }
+                                max_hu
+                            }
+                            PanoramicProjectionMode::Mean => {
+                                let mut sum_hu = 0.0_f32;
+                                for k in 0..slab_steps {
+                                    let frac = if slab_steps <= 1 {
+                                        0.0
+                                    } else {
+                                        (k as f64) / ((slab_steps - 1) as f64) * 2.0 - 1.0
+                                    };
+                                    let off = frac * half_slab;
+                                    sum_hu += vol.sample_mm(p[0] + nx * off, p[1] + ny * off, z_mm);
+                                }
+                                sum_hu / (slab_steps as f32)
+                            }
                         };
-                        let off = frac * half_slab;
-                        let hu = vol.sample_mm(p[0] + nx * off, p[1] + ny * off, z_mm);
-                        if hu > max_hu {
-                            max_hu = hu;
-                        }
+                        let g = hu_to_u8(hu_val, window_width, window_level);
+                        let idx = (local_row * w + col) * 4;
+                        row_slice[idx] = g;
+                        row_slice[idx + 1] = g;
+                        row_slice[idx + 2] = g;
                     }
-                    max_hu
                 }
-                PanoramicProjectionMode::Mean => {
-                    let mut sum_hu = 0.0_f32;
-                    for k in 0..slab_steps {
-                        let frac = if slab_steps <= 1 {
-                            0.0
-                        } else {
-                            (k as f64) / ((slab_steps - 1) as f64) * 2.0 - 1.0
-                        };
-                        let off = frac * half_slab;
-                        sum_hu += vol.sample_mm(p[0] + nx * off, p[1] + ny * off, z_mm);
-                    }
-                    sum_hu / (slab_steps as f32)
-                }
-            };
-            let g = hu_to_u8(hu_val, window_width, window_level);
-            let idx = (row * w + col) * 4;
-            rgba[idx] = g;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = g;
+            });
         }
-    }
+    });
     (w, h, rgba)
 }
 

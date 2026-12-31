@@ -32,10 +32,54 @@ pub fn load_mesh_from_bytes(name: &str, bytes: &[u8]) -> Result<TriangleMesh, Me
     {
         return load_ply_from_bytes(name, bytes);
     }
-    if matches!(ext.as_deref(), Some("obj")) {
+    if matches!(ext.as_deref(), Some("obj")) || looks_like_obj_bytes(bytes) {
         return load_obj_from_bytes(name, bytes);
     }
     load_stl_from_bytes(name, bytes)
+}
+
+/// Detects Wavefront `.obj` payloads even when stored without extension (e.g. encrypted `.enc`
+/// blobs restored from the patient vault).
+fn looks_like_obj_bytes(bytes: &[u8]) -> bool {
+    let sample_len = bytes.len().min(8192);
+    let mut end = sample_len;
+    while end > 0 && std::str::from_utf8(&bytes[..end]).is_err() {
+        end -= 1;
+    }
+    let Ok(prefix) = std::str::from_utf8(&bytes[..end]) else {
+        return false;
+    };
+    let trimmed_start = prefix.trim_start();
+    if trimmed_start.len() >= 6
+        && trimmed_start[..5].eq_ignore_ascii_case("solid")
+        && trimmed_start.as_bytes()[5].is_ascii_whitespace()
+        && trimmed_start.contains("facet")
+    {
+        return false;
+    }
+    for raw_line in prefix.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with("mtllib ") || line.starts_with("usemtl ") {
+            return true;
+        }
+        if let Some(rest) = line.strip_prefix("v ") {
+            let mut it = rest.split_whitespace();
+            if let (Some(x), Some(y), Some(z)) = (it.next(), it.next(), it.next())
+                && x.parse::<f64>().is_ok()
+                && y.parse::<f64>().is_ok()
+                && z.parse::<f64>().is_ok()
+            {
+                return true;
+            }
+        }
+        if line.starts_with("vn ") || line.starts_with("vt ") || line.starts_with("f ") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Parses a Wavefront `.obj` mesh (supports `v x y z [r g b]`, `f v`, `v/vt`, `v//vn`, `v/vt/vn`,
@@ -72,10 +116,13 @@ pub fn load_obj_from_bytes(name: &str, bytes: &[u8]) -> Result<TriangleMesh, Mes
                     && let (Ok(r), Ok(g), Ok(b)) =
                         (rs.parse::<f32>(), gs.parse::<f32>(), bs.parse::<f32>())
                 {
-                    any_color = true;
+                    if !any_color {
+                        colors.resize(positions.len() - 1, [0.86, 0.84, 0.79]);
+                        any_color = true;
+                    }
                     max_color_val = max_color_val.max(r).max(g).max(b);
                     colors.push([r, g, b]);
-                } else {
+                } else if any_color {
                     colors.push([0.86, 0.84, 0.79]);
                 }
             }
@@ -287,10 +334,12 @@ pub fn load_ply_from_bytes(name: &str, bytes: &[u8]) -> Result<TriangleMesh, Mes
     if vertex_count == 0 || face_count == 0 {
         return Err(MeshError::EmptyMesh);
     }
+    if vertex_count > 25_000_000 || face_count > 50_000_000 {
+        return Err(MeshError::InvalidFormat(
+            "Cabecera PLY con conteo de vértices/caras fuera de rango".into(),
+        ));
+    }
 
-    let mut positions = Vec::with_capacity(vertex_count);
-    let mut colors: Vec<[f32; 3]> = Vec::with_capacity(vertex_count);
-    let mut indices = Vec::with_capacity(face_count * 3);
     let mut has_rgb = false;
     let mut color_is_float = false;
 
@@ -302,6 +351,15 @@ pub fn load_ply_from_bytes(name: &str, bytes: &[u8]) -> Result<TriangleMesh, Mes
             color_is_float = ty.is_float();
         }
     }
+
+    let cap_v = vertex_count.min(bytes.len() / 12 + 1024);
+    let mut positions = Vec::with_capacity(cap_v);
+    let mut colors: Vec<[f32; 3]> = if has_rgb {
+        Vec::with_capacity(cap_v)
+    } else {
+        Vec::new()
+    };
+    let mut indices = Vec::with_capacity(face_count.min(bytes.len() / 6 + 1024) * 3);
 
     let mut max_col = 0.0_f32;
     match format {
@@ -387,7 +445,16 @@ pub fn load_ply_from_bytes(name: &str, bytes: &[u8]) -> Result<TriangleMesh, Mes
                         }
                         PlyProp::List { count_ty, item_ty } => {
                             let (cnt, next) = count_ty.read_le_f64(body, off)?;
-                            off = next + (cnt.max(0.0) as usize) * item_ty.byte_len();
+                            let skip = (cnt.max(0.0) as usize)
+                                .checked_mul(item_ty.byte_len())
+                                .and_then(|n| next.checked_add(n))
+                                .filter(|&end| end <= body.len())
+                                .ok_or_else(|| {
+                                    MeshError::InvalidFormat(
+                                        "PLY binario truncado o corrupto".into(),
+                                    )
+                                })?;
+                            off = skip;
                         }
                     }
                 }
@@ -421,7 +488,14 @@ pub fn load_ply_from_bytes(name: &str, bytes: &[u8]) -> Result<TriangleMesh, Mes
                             }
                         }
                         PlyProp::Scalar { ty, .. } => {
-                            off += ty.byte_len();
+                            off = off
+                                .checked_add(ty.byte_len())
+                                .filter(|&end| end <= body.len())
+                                .ok_or_else(|| {
+                                    MeshError::InvalidFormat(
+                                        "PLY binario truncado o corrupto".into(),
+                                    )
+                                })?;
                         }
                     }
                 }
@@ -548,5 +622,40 @@ f 1/1/1 2/2/1 3/3/1 4/4/1
         assert_eq!(mesh.triangle_count(), 2);
         let cols = mesh.vertex_colors.expect("obj colors");
         assert!((cols[0][0] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn detects_obj_without_extension_for_encrypted_vault_blobs() {
+        let obj = "\
+# colored obj stored as .enc
+v 0 0 0 255 0 0
+v 1 0 0 0 255 0
+v 0 1 0 0 0 255
+f 1 2 3
+";
+        let mesh = load_mesh_from_bytes("deadbeef1234.enc", obj.as_bytes()).expect("obj from enc");
+        assert_eq!(mesh.vertex_count(), 3);
+        assert_eq!(mesh.triangle_count(), 1);
+        let cols = mesh.vertex_colors.expect("vertex colors preserved");
+        assert!((cols[0][0] - 1.0).abs() < 1e-4);
+        assert!((cols[1][1] - 1.0).abs() < 1e-4);
+        assert!((cols[2][2] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rejects_corrupt_ply_header_counts_without_panicking() {
+        let bad = "\
+ply
+format binary_little_endian 1.0
+element vertex 999999999
+property float x
+property float y
+property float z
+element face 1
+property list uchar int vertex_indices
+end_header
+";
+        let res = load_mesh_from_bytes("corrupt.ply", bad.as_bytes());
+        assert!(res.is_err());
     }
 }

@@ -954,13 +954,7 @@ impl OrthoCraftApp {
                         && let Some(old_arch) = self.state.arch_mut(prev_moving)
                         && old_arch.using_vertex_colors
                     {
-                        orthocraft_render::renderer::update_mesh_vertices(
-                            &wgpu,
-                            old_arch.gpu_handle,
-                            &old_arch.mesh,
-                            None,
-                        );
-                        old_arch.using_vertex_colors = false;
+                        old_arch.refresh_natural_vertices(&wgpu);
                     }
                     self.state.refresh_heatmap();
                 }

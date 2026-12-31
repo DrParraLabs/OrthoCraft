@@ -384,6 +384,7 @@ impl CephUiState {
         self.trace_rx = None;
         self.status = None;
         self.show_xi_warning = false;
+        self.profile_overlay = ProfileOverlayState::default();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -943,8 +944,24 @@ pub fn draw_ceph_side_panel(
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut ceph.profile_overlay.enabled, "Mostrar");
-                        ui.checkbox(&mut ceph.profile_overlay.flip_x, "Espejar");
+                        let flip_changed = ui
+                            .checkbox(&mut ceph.profile_overlay.flip_x, "Espejar")
+                            .changed();
                         ui.checkbox(&mut ceph.profile_overlay.drag_mode, "Arrastrar foto");
+                        if flip_changed
+                            && ceph.profile_overlay.photo_prn_px.is_some()
+                            && ceph.profile_overlay.photo_pog_px.is_some()
+                            && let (Some(&c_prn), Some(&c_pog)) = (
+                                ceph.points.get(&LandmarkId::Prn),
+                                ceph.points.get(&LandmarkId::PogSoft),
+                            )
+                        {
+                            ceph.profile_overlay.apply_two_point_alignment(
+                                ceph.image_size,
+                                c_prn,
+                                c_pog,
+                            );
+                        }
                     });
                     ui.add(
                         egui::Slider::new(&mut ceph.profile_overlay.opacity, 0.05..=1.0)

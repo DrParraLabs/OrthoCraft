@@ -485,8 +485,60 @@ fn run_cmd_stream(cmd: &mut Command, tx: &mpsc::Sender<BgEvent>) -> Result<(), S
     }
 }
 
+fn enriched_command(program: &str) -> Command {
+    let mut extra_dirs: Vec<PathBuf> = Vec::new();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(ref h) = home {
+        let cargo_bin = h.join(".cargo").join("bin");
+        if cargo_bin.is_dir() {
+            extra_dirs.push(cargo_bin);
+        }
+    }
+    #[cfg(unix)]
+    {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let p = PathBuf::from(dir);
+            if p.is_dir() {
+                extra_dirs.push(p);
+            }
+        }
+    }
+
+    let resolved_prog = if program == "cargo"
+        && let Some(ref h) = home
+    {
+        let bin_name = if cfg!(target_os = "windows") {
+            "cargo.exe"
+        } else {
+            "cargo"
+        };
+        let candidate = h.join(".cargo").join("bin").join(bin_name);
+        if candidate.is_file() {
+            candidate
+        } else {
+            PathBuf::from(program)
+        }
+    } else {
+        PathBuf::from(program)
+    };
+
+    let mut cmd = Command::new(resolved_prog);
+    if !extra_dirs.is_empty() {
+        let mut paths = extra_dirs;
+        if let Some(existing) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&existing));
+        }
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+    }
+    cmd
+}
+
 fn run_git_update_and_build(repo: &Path, tx: &mpsc::Sender<BgEvent>) -> Result<PathBuf, String> {
-    let mut git = Command::new("git");
+    let mut git = enriched_command("git");
     git.current_dir(repo).args(["pull", "--ff-only"]);
     run_cmd_stream(&mut git, tx).map_err(|e| {
         format!(
@@ -497,7 +549,7 @@ fn run_git_update_and_build(repo: &Path, tx: &mpsc::Sender<BgEvent>) -> Result<P
     let _ = tx.send(BgEvent::BuildLine(
         "Compilando nueva versión (cargo build --release --bin OrthoCraft)…".into(),
     ));
-    let mut cargo = Command::new("cargo");
+    let mut cargo = enriched_command("cargo");
     cargo
         .current_dir(repo)
         .args(["build", "--release", "--bin", "OrthoCraft"]);

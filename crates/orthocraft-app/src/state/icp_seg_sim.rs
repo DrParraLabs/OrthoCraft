@@ -5,9 +5,9 @@ use glam::{DMat4, DVec3};
 use orthocraft_core::{
     AlignmentSimulation, ArchKind, IcpConfig, MeshBvh, compute_vertex_distances_mm, demo,
     distance_to_heatmap_rgb, heuristic_arch_segmentation, kabsch_rigid_transform,
-    load_stl_from_bytes, paint_segmentation_brush, segment_mesh_onnx, trimmed_icp,
+    load_mesh_from_bytes, paint_segmentation_brush, segment_mesh_onnx, trimmed_icp,
 };
-use orthocraft_render::renderer::{remove_mesh, update_mesh_vertices, upload_mesh};
+use orthocraft_render::renderer::{remove_mesh, update_mesh_vertices, upload_mesh_with_colors};
 use orthocraft_vault::{
     read_patient_media_bytes, resolve_vault_path, save_arch_segmentation_cache,
 };
@@ -99,17 +99,17 @@ impl AppState {
             .map(|v| format!("{} · {}", v.label, v.date_iso))
             .unwrap_or_else(|| format!("#{mov_vid}"));
 
-        let ref_mesh = match load_stl_from_bytes(&format!("Ref ({ref_meta})"), &ref_bytes) {
+        let ref_mesh = match load_mesh_from_bytes(&format!("Ref ({ref_meta})"), &ref_bytes) {
             Ok(m) => m,
             Err(e) => {
-                self.set_status_error(format!("STL de referencia inválido: {e}"));
+                self.set_status_error(format!("Modelo de referencia inválido: {e}"));
                 return;
             }
         };
-        let mov_mesh = match load_stl_from_bytes(&format!("Móvil ({mov_meta})"), &mov_bytes) {
+        let mov_mesh = match load_mesh_from_bytes(&format!("Móvil ({mov_meta})"), &mov_bytes) {
             Ok(m) => m,
             Err(e) => {
-                self.set_status_error(format!("STL móvil inválido: {e}"));
+                self.set_status_error(format!("Modelo móvil inválido: {e}"));
                 return;
             }
         };
@@ -310,8 +310,18 @@ impl AppState {
             arch.mesh.transform_in_place(mat);
             arch.bvh = MeshBvh::build(&arch.mesh);
             remove_mesh(&wgpu_state, arch.gpu_handle);
-            arch.gpu_handle = upload_mesh(&wgpu_state, &arch.mesh);
-            arch.using_vertex_colors = false;
+            if arch.showing_fdi_colors
+                && let Some(ref seg) = arch.segmentation
+            {
+                let colors = seg.vertex_colors();
+                arch.gpu_handle = upload_mesh_with_colors(&wgpu_state, &arch.mesh, Some(&colors));
+                arch.using_vertex_colors = true;
+            } else {
+                let (h, has_cols) = super::LoadedArch::upload_natural_mesh(&wgpu_state, &arch.mesh);
+                arch.gpu_handle = h;
+                arch.using_vertex_colors = has_cols;
+                arch.showing_fdi_colors = false;
+            }
         }
         self.last_vertex_distances = None;
     }
@@ -327,11 +337,16 @@ impl AppState {
         };
 
         if !self.heatmap_enabled {
-            if let Some(arch) = self.arch_mut(moving_kind)
-                && arch.using_vertex_colors
-            {
-                update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, None);
-                arch.using_vertex_colors = false;
+            if let Some(arch) = self.arch_mut(moving_kind) {
+                if arch.showing_fdi_colors
+                    && let Some(ref seg) = arch.segmentation
+                {
+                    let colors = seg.vertex_colors();
+                    update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
+                    arch.using_vertex_colors = true;
+                } else {
+                    arch.refresh_natural_vertices(&wgpu_state);
+                }
             }
             return;
         }
@@ -365,6 +380,7 @@ impl AppState {
         if let Some(arch) = self.arch_mut(moving_kind) {
             update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
             arch.using_vertex_colors = true;
+            arch.showing_fdi_colors = false;
         }
     }
 
@@ -390,16 +406,14 @@ impl AppState {
         };
         if let Some(arch) = self.arch_mut(kind) {
             if visible {
-                if let Some(ref seg) = arch.segmentation
-                    && !arch.using_vertex_colors
-                {
+                if let Some(ref seg) = arch.segmentation {
                     let colors = seg.vertex_colors();
                     update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
                     arch.using_vertex_colors = true;
+                    arch.showing_fdi_colors = true;
                 }
-            } else if arch.using_vertex_colors {
-                update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, None);
-                arch.using_vertex_colors = false;
+            } else {
+                arch.refresh_natural_vertices(&wgpu_state);
             }
         }
     }
@@ -417,6 +431,7 @@ impl AppState {
         let colors = seg.vertex_colors();
         update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
         arch.using_vertex_colors = true;
+        arch.showing_fdi_colors = true;
         arch.segmentation = Some(seg);
         arch.seg_source = Some(SegmentationSource::GeometricFallback);
         if count == 0 {
@@ -500,7 +515,7 @@ impl AppState {
                     };
 
                     let should_color = msg.apply_colors_immediately
-                        || self.arch(msg.kind).is_some_and(|a| a.using_vertex_colors);
+                        || self.arch(msg.kind).is_some_and(|a| a.showing_fdi_colors);
 
                     let active_pid = self.active_patient_id;
                     let crypto = self.vault.as_ref().and_then(|v| v.crypto()).cloned();
@@ -520,6 +535,7 @@ impl AppState {
                                 Some(&colors),
                             ) {
                                 arch.using_vertex_colors = true;
+                                arch.showing_fdi_colors = true;
                             }
                         }
                         if let Some(pid) = active_pid
@@ -628,6 +644,7 @@ impl AppState {
         let colors = seg.vertex_colors();
         update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
         arch.using_vertex_colors = true;
+        arch.showing_fdi_colors = true;
     }
 
     pub fn build_alignment_simulation(&mut self, kind: ArchKind) {
@@ -756,12 +773,12 @@ impl AppState {
             sim.apply_at_progress(&mut arch.mesh, &seg.vertex_labels, progress as f64);
             arch.bvh_dirty = true;
             if natural {
-                update_mesh_vertices(wgpu_state, arch.gpu_handle, &arch.mesh, None);
-                arch.using_vertex_colors = false;
+                arch.refresh_natural_vertices(wgpu_state);
             } else {
                 let colors = seg.vertex_colors();
                 update_mesh_vertices(wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
                 arch.using_vertex_colors = true;
+                arch.showing_fdi_colors = true;
             }
             if let (Some(rm), Some(rh)) = (arch.roots_mesh.as_mut(), arch.roots_gpu_handle) {
                 sim.apply_roots_at_progress(rm, progress as f64);

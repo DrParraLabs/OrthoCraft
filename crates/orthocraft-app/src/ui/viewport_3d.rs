@@ -410,12 +410,12 @@ impl OrthoCraftApp {
                             .state
                             .upper
                             .as_ref()
-                            .is_some_and(|a| a.using_vertex_colors)
+                            .is_some_and(|a| a.showing_fdi_colors)
                             || self
                                 .state
                                 .lower
                                 .as_ref()
-                                .is_some_and(|a| a.using_vertex_colors);
+                                .is_some_and(|a| a.showing_fdi_colors);
                         ui.horizontal(|ui| {
                             if ui
                                 .selectable_label(

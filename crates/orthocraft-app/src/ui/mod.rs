@@ -41,6 +41,12 @@ impl eframe::App for OrthoCraftApp {
             self.state.dicom_ui.dicom_root_changed = false;
             self.state.save_user_preferences();
         }
+        if self.state.dicom_ui.volume.is_none() && self.state.dicom_ui.gpu_needs_release {
+            if let Some(ref rs) = self.state.wgpu_state {
+                orthocraft_render::remove_volume(rs);
+            }
+            self.state.dicom_ui.gpu_needs_release = false;
+        }
         self.state.sync_active_patient_media_and_autosave();
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);

@@ -235,6 +235,7 @@ pub struct DicomUiState {
     tex_cross: Option<TextureHandle>,
     tex_vol3d: Option<TextureHandle>,
     gpu_uploaded: bool,
+    pub gpu_needs_release: bool,
     dirty_axial: bool,
     dirty_coronal: bool,
     dirty_sagittal: bool,
@@ -296,6 +297,7 @@ impl Default for DicomUiState {
             tex_cross: None,
             tex_vol3d: None,
             gpu_uploaded: false,
+            gpu_needs_release: false,
             dirty_axial: true,
             dirty_coronal: true,
             dirty_sagittal: true,
@@ -321,6 +323,7 @@ impl DicomUiState {
         self.tex_cross = None;
         self.tex_vol3d = None;
         self.gpu_uploaded = false;
+        self.gpu_needs_release = true;
         self.vol_is_dragging = false;
         self.maximized_quadrant = None;
         self.clip_min = [0.0, 0.0, 0.0];
@@ -351,6 +354,7 @@ impl DicomUiState {
         self.status_is_error = false;
         self.volume = Some(vol);
         self.gpu_uploaded = false;
+        self.gpu_needs_release = true;
         self.mark_all_dirty();
     }
 
@@ -966,24 +970,41 @@ pub fn draw_dicom_side_panel(
                         }
                         ui.separator();
                         ui.label(RichText::new("Planos de corte 3D (Clip Box)").strong().size(11.0));
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("X:").size(10.5).color(TEXT_MUTED));
-                            ui.add(egui::Slider::new(&mut dicom.clip_min[0], 0.0..=0.95).show_value(false));
-                            ui.add(egui::Slider::new(&mut dicom.clip_max[0], 0.05..=1.0).show_value(false));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Y:").size(10.5).color(TEXT_MUTED));
-                            ui.add(egui::Slider::new(&mut dicom.clip_min[1], 0.0..=0.95).show_value(false));
-                            ui.add(egui::Slider::new(&mut dicom.clip_max[1], 0.05..=1.0).show_value(false));
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Z:").size(10.5).color(TEXT_MUTED));
-                            ui.add(egui::Slider::new(&mut dicom.clip_min[2], 0.0..=0.95).show_value(false));
-                            ui.add(egui::Slider::new(&mut dicom.clip_max[2], 0.05..=1.0).show_value(false));
-                        });
+                        for (axis, label) in [(0usize, "X:"), (1usize, "Y:"), (2usize, "Z:")] {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(label).size(10.5).color(TEXT_MUTED));
+                                let min_changed = ui
+                                    .add(
+                                        egui::Slider::new(&mut dicom.clip_min[axis], 0.0..=0.95)
+                                            .show_value(false),
+                                    )
+                                    .changed();
+                                let max_changed = ui
+                                    .add(
+                                        egui::Slider::new(&mut dicom.clip_max[axis], 0.05..=1.0)
+                                            .show_value(false),
+                                    )
+                                    .changed();
+                                if min_changed {
+                                    if dicom.clip_min[axis] > dicom.clip_max[axis] - 0.05 {
+                                        dicom.clip_max[axis] =
+                                            (dicom.clip_min[axis] + 0.05).clamp(0.05, 1.0);
+                                    }
+                                    dicom.dirty_vol3d = true;
+                                }
+                                if max_changed {
+                                    if dicom.clip_max[axis] < dicom.clip_min[axis] + 0.05 {
+                                        dicom.clip_min[axis] =
+                                            (dicom.clip_max[axis] - 0.05).clamp(0.0, 0.95);
+                                    }
+                                    dicom.dirty_vol3d = true;
+                                }
+                            });
+                        }
                         if ui.small_button("Resetear cortes").clicked() {
                             dicom.clip_min = [0.0, 0.0, 0.0];
                             dicom.clip_max = [1.0, 1.0, 1.0];
+                            dicom.dirty_vol3d = true;
                         }
                     }
                 },

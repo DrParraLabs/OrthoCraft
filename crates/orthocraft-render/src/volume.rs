@@ -175,8 +175,13 @@ fn f32_to_f16(val: f32) -> u16 {
 }
 
 /// Uploads a `DicomVolume` to GPU memory as a normalized `R16Float` 3D texture.
-/// Automatically downsamples if any axis exceeds the GPU's `max_texture_dimension_3d`.
+/// Returns `false` (falling back to CPU raymarching) if any axis exceeds the GPU's
+/// `max_texture_dimension_3d`.
 pub fn upload_volume(render_state: &RenderState, vol: &DicomVolume) -> bool {
+    // Always release any previously uploaded patient volume first so a failed upload
+    // never leaves stale 3D texture data bound in GPU memory.
+    remove_volume(render_state);
+
     let device = &render_state.device;
     let queue = &render_state.queue;
 
