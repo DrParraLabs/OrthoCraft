@@ -20,6 +20,172 @@ use crate::theme::{
     inspector_section,
 };
 
+#[derive(Clone)]
+pub struct ProfileOverlayState {
+    pub texture: Option<TextureHandle>,
+    pub image_size: [usize; 2],
+    pub enabled: bool,
+    pub opacity: f32,
+    pub flip_x: bool,
+    /// Scale of the profile photo height relative to the radiograph height (multiplied by `img_h`).
+    pub scale: f32,
+    /// Offset of the profile photo center from the radiograph center, in radiograph pixels.
+    pub offset_px: [f32; 2],
+    /// Rotation angle in degrees (clockwise positive).
+    pub rotation_deg: f32,
+    /// When `true`, dragging pans the profile photo instead of the radiograph.
+    pub drag_mode: bool,
+    /// Two-point soft-tissue anchor picking mode (`0` = none, `1` = waiting Prn on photo, `2` = waiting Pog' on photo).
+    pub pick_step: u8,
+    pub photo_prn_px: Option<[f64; 2]>,
+    pub photo_pog_px: Option<[f64; 2]>,
+    pub status: Option<String>,
+}
+
+impl Default for ProfileOverlayState {
+    fn default() -> Self {
+        Self {
+            texture: None,
+            image_size: [0, 0],
+            enabled: false,
+            opacity: 0.45,
+            flip_x: false,
+            scale: 0.90,
+            offset_px: [0.0, 0.0],
+            rotation_deg: 0.0,
+            drag_mode: false,
+            pick_step: 0,
+            photo_prn_px: None,
+            photo_pog_px: None,
+            status: None,
+        }
+    }
+}
+
+impl ProfileOverlayState {
+    pub fn reset_transform(&mut self) {
+        self.scale = 0.90;
+        self.offset_px = [0.0, 0.0];
+        self.rotation_deg = 0.0;
+        self.flip_x = false;
+        self.pick_step = 0;
+        self.photo_prn_px = None;
+        self.photo_pog_px = None;
+        self.status = None;
+    }
+
+    pub fn load_from_path(&mut self, ctx: &egui::Context, path: &Path) -> Result<(), String> {
+        let bytes = crate::photos_ui::read_image_bytes_supporting_heic(path)?;
+        let img = image::load_from_memory(&bytes)
+            .map_err(|e| format!("No se pudo decodificar la foto: {e}"))?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        let color_img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+        self.texture =
+            Some(ctx.load_texture("ceph_profile_overlay", color_img, TextureOptions::LINEAR));
+        self.image_size = [w as usize, h as usize];
+        self.enabled = true;
+        self.photo_prn_px = None;
+        self.photo_pog_px = None;
+        self.pick_step = 0;
+        self.status = Some("Foto de perfil cargada.".into());
+        Ok(())
+    }
+
+    pub fn load_from_texture(&mut self, tex: &TextureHandle, size: [usize; 2]) {
+        self.texture = Some(tex.clone());
+        self.image_size = size;
+        self.enabled = true;
+        self.photo_prn_px = None;
+        self.photo_pog_px = None;
+        self.pick_step = 0;
+        self.status = Some("Usando foto 'Extraoral Perfil' de la sesión.".into());
+    }
+
+    /// Computes exact 2D similarity transform (`scale`, `rotation_deg`, `offset_px`) so
+    /// `photo_prn_px → ceph_prn_px` and `photo_pog_px → ceph_pog_px` (respecting `flip_x`).
+    pub fn apply_two_point_alignment(
+        &mut self,
+        ceph_size: [usize; 2],
+        ceph_prn: [f64; 2],
+        ceph_pog: [f64; 2],
+    ) -> bool {
+        let (Some(p_prn), Some(p_pog)) = (self.photo_prn_px, self.photo_pog_px) else {
+            return false;
+        };
+        let Some((scale, rot_deg, offset_px)) = compute_two_point_similarity_transform(
+            self.image_size,
+            ceph_size,
+            p_prn,
+            p_pog,
+            ceph_prn,
+            ceph_pog,
+            self.flip_x,
+        ) else {
+            self.status = Some("Puntos demasiado cercanos; marca Prn y Pog' separados.".into());
+            return false;
+        };
+        self.scale = scale;
+        self.rotation_deg = rot_deg;
+        self.offset_px = offset_px;
+        self.pick_step = 0;
+        self.status = Some("✓ Perfil alineado con landmarks blandos (Prn / Pog').".into());
+        true
+    }
+}
+
+/// Pure-math 2D similarity transform aligning `(photo_a, photo_b)` onto `(ceph_a, ceph_b)`.
+/// Returns `(scale_rel_to_ceph_h, rotation_deg_cw, offset_from_ceph_center_px)`.
+pub fn compute_two_point_similarity_transform(
+    photo_size: [usize; 2],
+    ceph_size: [usize; 2],
+    photo_a: [f64; 2],
+    photo_b: [f64; 2],
+    ceph_a: [f64; 2],
+    ceph_b: [f64; 2],
+    flip_x: bool,
+) -> Option<(f32, f32, [f32; 2])> {
+    let pw = photo_size[0].max(1) as f64;
+    let ph = photo_size[1].max(1) as f64;
+    let cw = ceph_size[0].max(1) as f64;
+    let ch = ceph_size[1].max(1) as f64;
+
+    let to_local = |p: [f64; 2]| -> [f64; 2] {
+        let x = if flip_x {
+            (pw - p[0]) - pw * 0.5
+        } else {
+            p[0] - pw * 0.5
+        };
+        [x, p[1] - ph * 0.5]
+    };
+    let la = to_local(photo_a);
+    let lb = to_local(photo_b);
+    let pv = [lb[0] - la[0], lb[1] - la[1]];
+    let plen = (pv[0] * pv[0] + pv[1] * pv[1]).sqrt();
+
+    let cv = [ceph_b[0] - ceph_a[0], ceph_b[1] - ceph_a[1]];
+    let clen = (cv[0] * cv[0] + cv[1] * cv[1]).sqrt();
+    if plen < 1.0 || clen < 1.0 {
+        return None;
+    }
+
+    let abs_scale = clen / plen;
+    let rot_rad = cv[1].atan2(cv[0]) - pv[1].atan2(pv[0]);
+    let (sr, cr) = rot_rad.sin_cos();
+
+    let rot_a = [la[0] * cr - la[1] * sr, la[0] * sr + la[1] * cr];
+    let photo_center_ceph = [
+        ceph_a[0] - rot_a[0] * abs_scale,
+        ceph_a[1] - rot_a[1] * abs_scale,
+    ];
+    let offset_px = [
+        (photo_center_ceph[0] - cw * 0.5) as f32,
+        (photo_center_ceph[1] - ch * 0.5) as f32,
+    ];
+    let rel_scale = ((ph * abs_scale) / ch).clamp(0.15, 4.0) as f32;
+    Some((rel_scale, rot_rad.to_degrees() as f32, offset_px))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CephTool {
     PlaceLandmark,
@@ -58,6 +224,7 @@ pub struct CephUiState {
     pub pan: Vec2,
     pub status: Option<String>,
     pub show_xi_warning: bool,
+    pub profile_overlay: ProfileOverlayState,
 }
 
 pub fn default_cepha29_model_path() -> PathBuf {
@@ -100,6 +267,7 @@ impl Default for CephUiState {
             pan: Vec2::ZERO,
             status: None,
             show_xi_warning: false,
+            profile_overlay: ProfileOverlayState::default(),
         }
     }
 }
@@ -432,7 +600,11 @@ impl CephUiState {
     }
 }
 
-pub fn draw_ceph_side_panel(ui: &mut Ui, ceph: &mut CephUiState) {
+pub fn draw_ceph_side_panel(
+    ui: &mut Ui,
+    ceph: &mut CephUiState,
+    profile_photo: Option<(&TextureHandle, [usize; 2])>,
+) {
     ceph.poll_background_tasks();
     let report = ceph.report();
 
@@ -721,6 +893,118 @@ pub fn draw_ceph_side_panel(ui: &mut Ui, ceph: &mut CephUiState) {
                 ui.label(RichText::new(CEPHA29_ATTRIBUTION).size(9.5).color(TEXT_MUTED));
             },
         );
+
+        let ov_badge = if ceph.profile_overlay.enabled && ceph.profile_overlay.texture.is_some() {
+            Some(("Activo", ACCENT_EMERALD))
+        } else {
+            None
+        };
+        inspector_section(
+            ui,
+            "ceph_profile_overlay",
+            "Superposición Foto de Perfil (Tejido Blando)",
+            ov_badge,
+            false,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if let Some((tex, sz)) = profile_photo
+                        && ui.small_button("Usar foto de Perfil").clicked()
+                    {
+                        ceph.profile_overlay.load_from_texture(tex, sz);
+                    }
+                    if ui.small_button("Cargar otra…").clicked()
+                        && let Some(file) = rfd::FileDialog::new()
+                            .set_title("Seleccionar fotografía de perfil lateral")
+                            .add_filter("Imágenes", &["png", "jpg", "jpeg", "heic", "heif"])
+                            .pick_file()
+                        && let Err(err) = ceph.profile_overlay.load_from_path(ui.ctx(), &file)
+                    {
+                        ceph.profile_overlay.status = Some(err);
+                    }
+                    if ceph.profile_overlay.texture.is_some()
+                        && ui
+                            .small_button(RichText::new("Quitar").color(ACCENT_ROSE))
+                            .clicked()
+                    {
+                        ceph.profile_overlay = ProfileOverlayState::default();
+                    }
+                });
+                if profile_photo.is_none() && ceph.profile_overlay.texture.is_none() {
+                    ui.label(
+                        RichText::new(
+                            "Tip: carga 'Extraoral Perfil' en Fotografías para usarla con 1 clic.",
+                        )
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                    );
+                }
+
+                if ceph.profile_overlay.texture.is_some() {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut ceph.profile_overlay.enabled, "Mostrar");
+                        ui.checkbox(&mut ceph.profile_overlay.flip_x, "Espejar");
+                        ui.checkbox(&mut ceph.profile_overlay.drag_mode, "Arrastrar foto");
+                    });
+                    ui.add(
+                        egui::Slider::new(&mut ceph.profile_overlay.opacity, 0.05..=1.0)
+                            .text("Opacidad"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut ceph.profile_overlay.scale, 0.2..=2.5)
+                            .text("Escala"),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut ceph.profile_overlay.rotation_deg, -45.0..=45.0)
+                            .text("Rotación")
+                            .suffix("°"),
+                    );
+                    let has_soft = ceph.points.contains_key(&LandmarkId::Prn)
+                        && ceph.points.contains_key(&LandmarkId::PogSoft);
+                    ui.horizontal(|ui| {
+                        let pick_label = match ceph.profile_overlay.pick_step {
+                            1 => "Clic en Prn (nariz)…",
+                            2 => "Clic en Pog' (mentón)…",
+                            _ => "Alinear con Prn / Pog'",
+                        };
+                        if ui
+                            .add_enabled(
+                                has_soft && ceph.profile_overlay.enabled,
+                                egui::Button::new(pick_label),
+                            )
+                            .on_hover_text(
+                                "Marca Pronasal (Prn) y Pogonion blando (Pog') sobre la foto para encajarla con los landmarks de la RX",
+                            )
+                            .clicked()
+                        {
+                            ceph.profile_overlay.pick_step = 1;
+                            ceph.profile_overlay.photo_prn_px = None;
+                            ceph.profile_overlay.photo_pog_px = None;
+                        }
+                        if ui.small_button("Reset").clicked() {
+                            ceph.profile_overlay.reset_transform();
+                        }
+                    });
+                    if !has_soft {
+                        ui.label(
+                            RichText::new(
+                                "Traza primero Prn y Pog' en la RX (o ejecuta CEPHA29) para alineación automática de tejido blando.",
+                            )
+                            .size(10.0)
+                            .color(ACCENT_AMBER),
+                        );
+                    }
+                    if let Some(ref st) = ceph.profile_overlay.status {
+                        let col = if st.starts_with('✓') {
+                            ACCENT_EMERALD
+                        } else {
+                            TEXT_MUTED
+                        };
+                        ui.label(RichText::new(st).size(10.0).color(col));
+                    }
+                }
+            },
+        );
     });
 }
 
@@ -889,7 +1173,18 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
             || response.dragged_by(egui::PointerButton::Secondary)
             || response.dragged_by(egui::PointerButton::Middle)
         {
-            ceph.pan += response.drag_delta();
+            if ceph.profile_overlay.enabled
+                && ceph.profile_overlay.drag_mode
+                && ceph.profile_overlay.texture.is_some()
+                && ceph.profile_overlay.pick_step == 0
+                && response.dragged_by(egui::PointerButton::Primary)
+            {
+                let d = response.drag_delta();
+                ceph.profile_overlay.offset_px[0] += d.x / fit_scale;
+                ceph.profile_overlay.offset_px[1] += d.y / fit_scale;
+            } else {
+                ceph.pan += response.drag_delta();
+            }
         }
     }
 
@@ -910,13 +1205,102 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
         Color32::WHITE,
     );
 
-    // Clean click (not a drag) places active landmark (if one is selected) or ruler point
+    // Optional soft-tissue profile photo overlay (rotated/scaled/flipped GPU quad)
+    let overlay_transform = if ceph.profile_overlay.enabled
+        && let Some(ref ov_tex) = ceph.profile_overlay.texture
+    {
+        let pw = ceph.profile_overlay.image_size[0].max(1) as f32;
+        let ph = ceph.profile_overlay.image_size[1].max(1) as f32;
+        let abs_scale = (img_h * ceph.profile_overlay.scale) / ph;
+        let draw_s = abs_scale * fit_scale;
+        let rot = ceph.profile_overlay.rotation_deg.to_radians();
+        let (sr, cr) = rot.sin_cos();
+        let center_ceph = [
+            img_w * 0.5 + ceph.profile_overlay.offset_px[0],
+            img_h * 0.5 + ceph.profile_overlay.offset_px[1],
+        ];
+        let center_scr = to_screen([center_ceph[0] as f64, center_ceph[1] as f64]);
+        let hw = pw * 0.5 * draw_s;
+        let hh = ph * 0.5 * draw_s;
+        let rot_pt = |lx: f32, ly: f32| -> Pos2 {
+            Pos2::new(
+                center_scr.x + lx * cr - ly * sr,
+                center_scr.y + lx * sr + ly * cr,
+            )
+        };
+        let (u0, u1) = if ceph.profile_overlay.flip_x {
+            (1.0, 0.0)
+        } else {
+            (0.0, 1.0)
+        };
+        let alpha = (ceph.profile_overlay.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let tint = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+        let mut mesh = egui::Mesh::with_texture(ov_tex.id());
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: rot_pt(-hw, -hh),
+            uv: Pos2::new(u0, 0.0),
+            color: tint,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: rot_pt(hw, -hh),
+            uv: Pos2::new(u1, 0.0),
+            color: tint,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: rot_pt(hw, hh),
+            uv: Pos2::new(u1, 1.0),
+            color: tint,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: rot_pt(-hw, hh),
+            uv: Pos2::new(u0, 1.0),
+            color: tint,
+        });
+        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        painter.add(egui::Shape::mesh(mesh));
+        Some((pw, ph, abs_scale, sr, cr, center_ceph))
+    } else {
+        None
+    };
+
+    // Clean click (not a drag) places active landmark, profile anchor, or ruler point
     if response.clicked_by(egui::PointerButton::Primary)
         && let Some(pos) = response.interact_pointer_pos()
         && img_rect.contains(pos)
     {
         let px_x = ((pos.x - img_rect.min.x) / fit_scale) as f64;
         let px_y = ((pos.y - img_rect.min.y) / fit_scale) as f64;
+
+        if ceph.profile_overlay.pick_step > 0
+            && let Some((pw, ph, abs_scale, sr, cr, center_ceph)) = overlay_transform
+        {
+            let dx = (px_x as f32 - center_ceph[0]) / abs_scale.max(1e-5);
+            let dy = (px_y as f32 - center_ceph[1]) / abs_scale.max(1e-5);
+            let lx = dx * cr + dy * sr;
+            let ly = -dx * sr + dy * cr;
+            let photo_x = if ceph.profile_overlay.flip_x {
+                pw as f64 - (lx + pw * 0.5) as f64
+            } else {
+                (lx + pw * 0.5) as f64
+            };
+            let photo_y = (ly + ph * 0.5) as f64;
+            if ceph.profile_overlay.pick_step == 1 {
+                ceph.profile_overlay.photo_prn_px = Some([photo_x, photo_y]);
+                ceph.profile_overlay.pick_step = 2;
+                ceph.profile_overlay.status =
+                    Some("Ahora haz clic en Pog' (mentón blando) sobre la foto.".into());
+            } else {
+                ceph.profile_overlay.photo_pog_px = Some([photo_x, photo_y]);
+                if let (Some(&c_prn), Some(&c_pog)) = (
+                    ceph.points.get(&LandmarkId::Prn),
+                    ceph.points.get(&LandmarkId::PogSoft),
+                ) {
+                    ceph.profile_overlay
+                        .apply_two_point_alignment(ceph.image_size, c_prn, c_pog);
+                }
+            }
+            return;
+        }
 
         match ceph.tool {
             CephTool::CalibrateRuler => {
@@ -1039,5 +1423,49 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
             FontId::proportional(11.0),
             Color32::WHITE,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_point_similarity_aligns_soft_tissue_prn_and_pog() {
+        let photo_sz = [1000, 1200];
+        let ceph_sz = [800, 800];
+        let p_prn = [650.0, 500.0];
+        let p_pog = [610.0, 820.0];
+        let c_prn = [520.0, 360.0];
+        let c_pog = [490.0, 540.0];
+
+        for flip_x in [false, true] {
+            let (scale, rot_deg, off) = compute_two_point_similarity_transform(
+                photo_sz, ceph_sz, p_prn, p_pog, c_prn, c_pog, flip_x,
+            )
+            .expect("similarity transform");
+            let abs_s = (ceph_sz[1] as f64 * scale as f64) / photo_sz[1] as f64;
+            let (sr, cr) = (rot_deg as f64).to_radians().sin_cos();
+            let center = [
+                ceph_sz[0] as f64 * 0.5 + off[0] as f64,
+                ceph_sz[1] as f64 * 0.5 + off[1] as f64,
+            ];
+            let map = |p: [f64; 2]| -> [f64; 2] {
+                let lx = if flip_x {
+                    (photo_sz[0] as f64 - p[0]) - photo_sz[0] as f64 * 0.5
+                } else {
+                    p[0] - photo_sz[0] as f64 * 0.5
+                };
+                let ly = p[1] - photo_sz[1] as f64 * 0.5;
+                [
+                    center[0] + (lx * cr - ly * sr) * abs_s,
+                    center[1] + (lx * sr + ly * cr) * abs_s,
+                ]
+            };
+            let mp = map(p_prn);
+            let mq = map(p_pog);
+            assert!((mp[0] - c_prn[0]).abs() < 0.5 && (mp[1] - c_prn[1]).abs() < 0.5);
+            assert!((mq[0] - c_pog[0]).abs() < 0.5 && (mq[1] - c_pog[1]).abs() < 0.5);
+        }
     }
 }

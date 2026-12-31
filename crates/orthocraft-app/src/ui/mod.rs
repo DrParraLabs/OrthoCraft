@@ -90,11 +90,20 @@ impl eframe::App for OrthoCraftApp {
             .frame(egui::Frame::side_top_panel(&panel_style).inner_margin(egui::Margin::same(12)))
             .show(ui, |ui| match self.state.workspace_mode {
                 WorkspaceMode::Models3D => self.draw_side_panel(ui),
-                WorkspaceMode::Cephalometry2D => draw_radiographs_side_panel(
-                    ui,
-                    &mut self.state.radiographs_ui,
-                    &mut self.state.ceph_ui,
-                ),
+                WorkspaceMode::Cephalometry2D => {
+                    let profile_photo = self
+                        .state
+                        .photos_ui
+                        .photos
+                        .get(&orthocraft_vault::PhotoSlot::ExtraoralProfile)
+                        .map(|p| (&p.texture, p.display_size));
+                    draw_radiographs_side_panel(
+                        ui,
+                        &mut self.state.radiographs_ui,
+                        &mut self.state.ceph_ui,
+                        profile_photo,
+                    )
+                }
                 WorkspaceMode::ClinicalPhotos => {
                     draw_photos_side_panel(ui, &mut self.state.photos_ui)
                 }
