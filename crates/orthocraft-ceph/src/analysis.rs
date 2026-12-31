@@ -9,15 +9,31 @@ pub enum CephPanel {
     Ricketts,
     PalatalAndSoftTissue,
     BjorkJarabak,
+    McNamara,
+    TweedAndWits,
+    DownsAndKim,
 }
 
 impl CephPanel {
+    pub const ALL: [Self; 7] = [
+        Self::Steiner,
+        Self::Ricketts,
+        Self::PalatalAndSoftTissue,
+        Self::BjorkJarabak,
+        Self::McNamara,
+        Self::TweedAndWits,
+        Self::DownsAndKim,
+    ];
+
     pub fn title(self) -> &'static str {
         match self {
             Self::Steiner => "Steiner",
             Self::Ricketts => "Ricketts",
             Self::PalatalAndSoftTissue => "Plano Palatino y Tejido Blando",
             Self::BjorkJarabak => "Björk–Jarabak (referencia)",
+            Self::McNamara => "McNamara (1984)",
+            Self::TweedAndWits => "Tweed y Wits",
+            Self::DownsAndKim => "Downs y Kim (ODI/APDI)",
         }
     }
 }
@@ -265,6 +281,147 @@ pub fn evaluate_cephalometry(
     };
     let bjork_sum = match (saddle, artic, gonial) {
         (Some(a), Some(b), Some(c)) => Some(a + b + c),
+        _ => None,
+    };
+
+    // McNamara (1984)
+    let n_perp_signed_mm = |p: [f64; 2]| -> Option<f64> {
+        let po = pt(LandmarkId::Po)?;
+        let or = pt(LandmarkId::Or)?;
+        let n = pt(LandmarkId::N)?;
+        let dx = or[0] - po[0];
+        let dy = or[1] - po[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if len <= 1e-9 {
+            return None;
+        }
+        // Unit vector along FH pointing anteriorly (Po -> Or)
+        let ux = dx / len;
+        let uy = dy / len;
+        let px_proj = (p[0] - n[0]) * ux + (p[1] - n[1]) * uy;
+        to_mm(Some(px_proj))
+    };
+    let a_n_perp = pt(LandmarkId::A).and_then(n_perp_signed_mm);
+    let pog_n_perp = pt(LandmarkId::Pog).and_then(n_perp_signed_mm);
+    let co_a = to_mm(match (pt(LandmarkId::Co), pt(LandmarkId::A)) {
+        (Some(co), Some(a)) => Some(dist(co, a)),
+        _ => None,
+    });
+    let co_gn = to_mm(match (pt(LandmarkId::Co), pt(LandmarkId::Gn)) {
+        (Some(co), Some(gn)) => Some(dist(co, gn)),
+        _ => None,
+    });
+    let max_mand_diff = co_gn.zip(co_a).map(|(g, a)| g - a);
+    let ans_me = to_mm(match (pt(LandmarkId::ANS), pt(LandmarkId::Me)) {
+        (Some(ans), Some(me)) => Some(dist(ans, me)),
+        _ => None,
+    });
+
+    // Tweed (1954) & Wits Appraisal (Jacobson, 1975)
+    let fma = r_mp;
+    let impa = match (
+        pt(LandmarkId::Go),
+        pt(LandmarkId::Me),
+        pt(LandmarkId::L1Root),
+        pt(LandmarkId::L1Tip),
+    ) {
+        (Some(go), Some(me), Some(lr), Some(lt)) => angle_between_vectors(me, go, lr, lt),
+        _ => None,
+    };
+    let fmia = fma.zip(impa).map(|(f, i)| 180.0 - f - i);
+    let wits_ao_bo = match (
+        pt(LandmarkId::A),
+        pt(LandmarkId::B),
+        pt(LandmarkId::U1Tip),
+        pt(LandmarkId::L1Tip),
+        pt(LandmarkId::U6),
+    ) {
+        (Some(a), Some(b), Some(u1), Some(l1), Some(u6)) => {
+            let ant = [(u1[0] + l1[0]) * 0.5, (u1[1] + l1[1]) * 0.5];
+            let dx = ant[0] - u6[0];
+            let dy = ant[1] - u6[1];
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 1e-9 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let ao_minus_bo = (a[0] - b[0]) * ux + (a[1] - b[1]) * uy;
+                to_mm(Some(ao_minus_bo))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    // Downs (1948) & Kim (1974 / 1978)
+    let facial_angle = match (
+        pt(LandmarkId::Po),
+        pt(LandmarkId::Or),
+        pt(LandmarkId::N),
+        pt(LandmarkId::Pog),
+    ) {
+        (Some(po), Some(or), Some(n), Some(pog)) => angle_between_vectors(or, po, n, pog),
+        _ => None,
+    };
+    let y_axis = match (
+        pt(LandmarkId::Po),
+        pt(LandmarkId::Or),
+        pt(LandmarkId::S),
+        pt(LandmarkId::Gn),
+    ) {
+        (Some(po), Some(or), Some(s), Some(gn)) => angle_between_vectors(po, or, s, gn),
+        _ => None,
+    };
+    let pp_fh_signed = match (
+        pt(LandmarkId::Po),
+        pt(LandmarkId::Or),
+        pt(LandmarkId::PNS),
+        pt(LandmarkId::ANS),
+    ) {
+        (Some(po), Some(or), Some(pns), Some(ans)) => {
+            let mag = acute_line_angle(po, or, pns, ans);
+            let fh_dir_y = or[1] - po[1];
+            let pp_dir_y = ans[1] - pns[1];
+            let fh_len = (or[0] - po[0]).hypot(or[1] - po[1]);
+            let pp_len = (ans[0] - pns[0]).hypot(ans[1] - pns[1]);
+            if fh_len > 1e-9 && pp_len > 1e-9 {
+                // Tipped down anteriorly relative to FH => positive (deep-bite tendency)
+                let tip_down = (pp_dir_y / pp_len) >= (fh_dir_y / fh_len);
+                Some(if tip_down { mag } else { -mag })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let odi = match (
+        pt(LandmarkId::A),
+        pt(LandmarkId::B),
+        pt(LandmarkId::Go),
+        pt(LandmarkId::Me),
+        pp_fh_signed,
+    ) {
+        (Some(a), Some(b), Some(go), Some(me), Some(pp_fh)) => {
+            angle_between_vectors(a, b, go, me).map(|ab_mp| ab_mp + pp_fh)
+        }
+        _ => None,
+    };
+    let apdi = match (
+        facial_angle,
+        pt(LandmarkId::A),
+        pt(LandmarkId::B),
+        pt(LandmarkId::N),
+        pt(LandmarkId::Pog),
+        pp_fh_signed,
+    ) {
+        (Some(fa), Some(a), Some(b), Some(n), Some(pog), Some(pp_fh)) => {
+            let mag = acute_line_angle(a, b, n, pog);
+            let a_dist = signed_to_line(a, n, pog, face_dir).unwrap_or(0.0);
+            let b_dist = signed_to_line(b, n, pog, face_dir).unwrap_or(0.0);
+            // Class II (A anterior to B relative to N-Pog) => subtract; Class III => add
+            let signed_ab_fp = if a_dist >= b_dist { -mag } else { mag };
+            Some(fa + signed_ab_fp + pp_fh)
+        }
         _ => None,
     };
 
@@ -545,6 +702,131 @@ pub fn evaluate_cephalometry(
                 label: "396 ± 6°",
             }),
         ),
+        // McNamara (1984)
+        metric_mm(
+            CephPanel::McNamara,
+            "A–N perp. (FH)",
+            a_n_perp,
+            Some(CephNorm {
+                mean: 0.0,
+                sd: 2.0,
+                label: "0 ± 2 mm",
+            }),
+        ),
+        metric_mm(
+            CephPanel::McNamara,
+            "Pog–N perp. (FH)",
+            pog_n_perp,
+            Some(CephNorm {
+                mean: -2.0,
+                sd: 4.0,
+                label: "-2 ± 4 mm",
+            }),
+        ),
+        metric_mm(CephPanel::McNamara, "Long. maxilar (Co–A)", co_a, None),
+        metric_mm(CephPanel::McNamara, "Long. mandibular (Co–Gn)", co_gn, None),
+        metric_mm(
+            CephPanel::McNamara,
+            "Diferencia max–mand (CoGn–CoA)",
+            max_mand_diff,
+            Some(CephNorm {
+                mean: 25.0,
+                sd: 5.0,
+                label: "25 ± 5 mm (ad.)",
+            }),
+        ),
+        metric_mm(
+            CephPanel::McNamara,
+            "Alt. facial ant. inf. (ANS–Me)",
+            ans_me,
+            Some(CephNorm {
+                mean: 65.0,
+                sd: 5.0,
+                label: "65 ± 5 mm",
+            }),
+        ),
+        // Tweed & Wits
+        metric_deg(
+            CephPanel::TweedAndWits,
+            "FMA (FH–GoMe)",
+            fma,
+            Some(CephNorm {
+                mean: 25.0,
+                sd: 5.0,
+                label: "25 ± 5°",
+            }),
+        ),
+        metric_deg(
+            CephPanel::TweedAndWits,
+            "IMPA (L1–GoMe)",
+            impa,
+            Some(CephNorm {
+                mean: 90.0,
+                sd: 5.0,
+                label: "90 ± 5°",
+            }),
+        ),
+        metric_deg(
+            CephPanel::TweedAndWits,
+            "FMIA (180 − FMA − IMPA)",
+            fmia,
+            Some(CephNorm {
+                mean: 65.0,
+                sd: 5.0,
+                label: "65 ± 5°",
+            }),
+        ),
+        metric_mm(
+            CephPanel::TweedAndWits,
+            "Wits (AO–BO)",
+            wits_ao_bo,
+            Some(CephNorm {
+                mean: 0.0,
+                sd: 2.0,
+                label: "0 ± 2 mm",
+            }),
+        ),
+        // Downs & Kim
+        metric_deg(
+            CephPanel::DownsAndKim,
+            "Ángulo facial (FH/N–Pog)",
+            facial_angle,
+            Some(CephNorm {
+                mean: 87.8,
+                sd: 3.6,
+                label: "87,8 ± 3,6°",
+            }),
+        ),
+        metric_deg(
+            CephPanel::DownsAndKim,
+            "Eje Y (FH/S–Gn)",
+            y_axis,
+            Some(CephNorm {
+                mean: 59.4,
+                sd: 3.8,
+                label: "59,4 ± 3,8°",
+            }),
+        ),
+        metric_deg(
+            CephPanel::DownsAndKim,
+            "ODI (Kim)",
+            odi,
+            Some(CephNorm {
+                mean: 74.5,
+                sd: 6.0,
+                label: "74,5 ± 6,0°",
+            }),
+        ),
+        metric_deg(
+            CephPanel::DownsAndKim,
+            "APDI (Kim)",
+            apdi,
+            Some(CephNorm {
+                mean: 81.4,
+                sd: 3.8,
+                label: "81,4 ± 3,8°",
+            }),
+        ),
     ];
 
     CephReport { metrics }
@@ -580,6 +862,10 @@ fn metric_mm(
         norm,
         requires_calibration: true,
     }
+}
+
+fn dist(a: [f64; 2], b: [f64; 2]) -> f64 {
+    (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
 fn angle_at(a: [f64; 2], v: [f64; 2], c: [f64; 2]) -> Option<f64> {
@@ -710,5 +996,67 @@ mod tests {
             .find(|m| m.name == "Eje facial (N–Ba / PT–Gn)")
             .and_then(|m| m.value);
         assert!(facial_axis.is_some());
+    }
+
+    #[test]
+    fn computes_mcnamara_tweed_and_wits_mirror_invariant() {
+        let mut pts = HashMap::new();
+        pts.insert(LandmarkId::Po, [80.0, 120.0]);
+        pts.insert(LandmarkId::Or, [180.0, 120.0]);
+        pts.insert(LandmarkId::N, [180.0, 100.0]);
+        pts.insert(LandmarkId::Co, [85.0, 130.0]);
+        pts.insert(LandmarkId::A, [190.0, 160.0]);
+        pts.insert(LandmarkId::B, [175.0, 210.0]);
+        pts.insert(LandmarkId::Pog, [170.0, 235.0]);
+        pts.insert(LandmarkId::Gn, [165.0, 240.0]);
+        pts.insert(LandmarkId::ANS, [192.0, 155.0]);
+        pts.insert(LandmarkId::PNS, [120.0, 155.0]);
+        pts.insert(LandmarkId::Go, [95.0, 200.0]);
+        pts.insert(LandmarkId::Me, [165.0, 235.0]);
+        pts.insert(LandmarkId::U1Tip, [195.0, 190.0]);
+        pts.insert(LandmarkId::L1Tip, [190.0, 190.0]);
+        pts.insert(LandmarkId::L1Root, [178.0, 222.0]);
+        pts.insert(LandmarkId::U6, [145.0, 190.0]);
+        pts.insert(LandmarkId::S, [100.0, 100.0]);
+
+        let cal = CephCalibration {
+            pixels_per_mm: 5.0,
+            reference_mm: 10.0,
+        };
+        let get = |r: &CephReport, name: &str| {
+            r.metrics
+                .iter()
+                .find(|m| m.name == name)
+                .and_then(|m| m.value)
+                .unwrap()
+        };
+
+        let rep = evaluate_cephalometry(&pts, Some(cal));
+        // A is 10 px (2 mm) anterior to N perp; Pog is 10 px (-2 mm) posterior
+        assert!((get(&rep, "A–N perp. (FH)") - 2.0).abs() < 1e-6);
+        assert!((get(&rep, "Pog–N perp. (FH)") + 2.0).abs() < 1e-6);
+        // Tweed triangle closes to 180°
+        let sum = get(&rep, "FMA (FH–GoMe)")
+            + get(&rep, "IMPA (L1–GoMe)")
+            + get(&rep, "FMIA (180 − FMA − IMPA)");
+        assert!((sum - 180.0).abs() < 1e-6);
+        // Class II: A anterior to B along occlusal plane => Wits > 0 (+3 mm)
+        let wits_ii = get(&rep, "Wits (AO–BO)");
+        assert!((wits_ii - 3.0).abs() < 1e-6);
+
+        // Mirror horizontally across x=200 => Wits and Tweed remain invariant
+        let mirrored: HashMap<LandmarkId, [f64; 2]> = pts
+            .iter()
+            .map(|(&k, &[x, y])| (k, [400.0 - x, y]))
+            .collect();
+        let rep_m = evaluate_cephalometry(&mirrored, Some(cal));
+        assert!((get(&rep_m, "Wits (AO–BO)") - wits_ii).abs() < 1e-6);
+        assert!((get(&rep_m, "A–N perp. (FH)") - 2.0).abs() < 1e-6);
+        assert!((get(&rep_m, "IMPA (L1–GoMe)") - get(&rep, "IMPA (L1–GoMe)")).abs() < 1e-6);
+
+        // Class III check: B anterior to A => Wits < 0
+        pts.insert(LandmarkId::B, [205.0, 210.0]);
+        let rep_iii = evaluate_cephalometry(&pts, Some(cal));
+        assert!(get(&rep_iii, "Wits (AO–BO)") < 0.0);
     }
 }

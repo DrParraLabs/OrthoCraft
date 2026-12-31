@@ -770,6 +770,239 @@ impl OrthoCraftApp {
                 }
             }
         });
+
+        ui.add_space(10.0);
+
+        // 4. Dentición Mixta (Tanaka–Johnston, Moyers, Nance)
+        egui::CollapsingHeader::new(
+            RichText::new("Dentición Mixta (Tanaka–Johnston / Moyers / Nance)")
+                .strong()
+                .size(12.5),
+        )
+        .id_salt("ortho_mixed_dentition_card")
+        .default_open(false)
+        .show(ui, |ui| {
+            card_frame(ui, |ui| {
+                let lower_4_ids: [u8; 4] = [42, 41, 31, 32];
+                let lower_4_sum: Option<f64> = {
+                    let mut sum = 0.0;
+                    let mut found = 0usize;
+                    for &fdi in &lower_4_ids {
+                        if let Some((_, _, a, b)) = self
+                            .state
+                            .manual_crowns
+                            .iter()
+                            .find(|(arch, f, _, _)| *arch == ArchKind::Lower && *f == fdi)
+                        {
+                            sum += (*b - *a).length();
+                            found += 1;
+                        }
+                    }
+                    if found == 4 { Some(sum) } else { None }
+                };
+                if ui
+                    .add_enabled(
+                        lower_4_sum.is_some(),
+                        egui::Button::new("Tomar Σ 4 incisivos inf. (32–42) del modelo").small(),
+                    )
+                    .clicked()
+                    && let Some(s) = lower_4_sum
+                {
+                    self.state.mixed_dentition.lower_incisors_sum_mm = s;
+                }
+                mm_input_row(
+                    ui,
+                    "Σ 4 incisivos inf. (mm):",
+                    &mut self.state.mixed_dentition.lower_incisors_sum_mm,
+                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Percentil Moyers:")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                    egui::ComboBox::from_id_salt("moyers_pct_combo")
+                        .selected_text(self.state.mixed_dentition.percentile.label())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for p in orthocraft_ortho::MoyersPercentile::ALL {
+                                ui.selectable_value(
+                                    &mut self.state.mixed_dentition.percentile,
+                                    p,
+                                    p.label(),
+                                );
+                            }
+                        });
+                });
+
+                let rep = self.state.mixed_dentition.evaluate();
+                ui.separator();
+                ui.label(
+                    RichText::new(format!(
+                        "Tanaka–Johnston (3+4+5 / cuadrante): Sup. {:.2} mm · Inf. {:.2} mm",
+                        rep.tanaka_upper_per_quadrant_mm, rep.tanaka_lower_per_quadrant_mm
+                    ))
+                    .size(11.5)
+                    .color(ACCENT_TEAL),
+                );
+                match (
+                    rep.moyers_upper_per_quadrant_mm,
+                    rep.moyers_lower_per_quadrant_mm,
+                ) {
+                    (Some(mu), Some(ml)) => {
+                        ui.label(
+                            RichText::new(format!(
+                                "Moyers {} (3+4+5 / cuadrante): Sup. {:.2} mm · Inf. {:.2} mm",
+                                self.state.mixed_dentition.percentile.label(),
+                                mu,
+                                ml
+                            ))
+                            .size(11.5)
+                            .color(ACCENT_EMERALD),
+                        );
+                    }
+                    _ => {
+                        ui.label(
+                            RichText::new("Moyers disponible entre 19,5 y 25,5 mm.")
+                                .size(10.5)
+                                .color(ACCENT_AMBER),
+                        );
+                    }
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "Espacio de deriva Nance (por lado): Sup. +{:.1} mm · Inf. +{:.1} mm",
+                        rep.leeway_upper_per_side_mm, rep.leeway_lower_per_side_mm
+                    ))
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+
+                ui.separator();
+                ui.label(
+                    RichText::new("Espacio disponible por cuadrante (opcional)")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                );
+                let pred_u = rep
+                    .moyers_upper_per_quadrant_mm
+                    .unwrap_or(rep.tanaka_upper_per_quadrant_mm);
+                let pred_l = rep
+                    .moyers_lower_per_quadrant_mm
+                    .unwrap_or(rep.tanaka_lower_per_quadrant_mm);
+                for (lbl, slot, pred) in [
+                    (
+                        "Cuad. Sup. Der. (1):",
+                        &mut self.state.mixed_dentition.upper_available_quadrant_right_mm,
+                        pred_u,
+                    ),
+                    (
+                        "Cuad. Sup. Izq. (2):",
+                        &mut self.state.mixed_dentition.upper_available_quadrant_left_mm,
+                        pred_u,
+                    ),
+                    (
+                        "Cuad. Inf. Izq. (3):",
+                        &mut self.state.mixed_dentition.lower_available_quadrant_left_mm,
+                        pred_l,
+                    ),
+                    (
+                        "Cuad. Inf. Der. (4):",
+                        &mut self.state.mixed_dentition.lower_available_quadrant_right_mm,
+                        pred_l,
+                    ),
+                ] {
+                    opt_mm_row(ui, lbl, slot, None);
+                    if let Some(avail) = *slot {
+                        let diff = avail - pred;
+                        let col = if diff >= 0.0 {
+                            ACCENT_EMERALD
+                        } else {
+                            ACCENT_ROSE
+                        };
+                        ui.label(
+                            RichText::new(format!("   Balance (Disp − Pred): {diff:+.2} mm"))
+                                .size(10.5)
+                                .color(col),
+                        );
+                    }
+                }
+            });
+        });
+    }
+
+    pub(super) fn draw_occlusogram_tab(&mut self, ui: &mut Ui) {
+        let both_loaded = self.state.upper.is_some() && self.state.lower.is_some();
+        card_frame(ui, |ui| {
+            let mut toggled = self.state.occlusogram_enabled;
+            if ui
+                .add_enabled(
+                    both_loaded,
+                    egui::Checkbox::new(&mut toggled, "Mostrar mapa de contactos oclusales"),
+                )
+                .changed()
+            {
+                self.state.occlusogram_enabled = toggled;
+                self.state.refresh_occlusogram();
+            }
+            if !both_loaded {
+                ui.label(
+                    RichText::new(
+                        "Carga ambas arcadas (Sup. e Inf.) en oclusión para calcular contactos.",
+                    )
+                    .size(11.0)
+                    .color(TEXT_MUTED),
+                );
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Rango máx.:").size(11.5).color(TEXT_MUTED));
+                let slider = ui.add(
+                    egui::Slider::new(&mut self.state.occlusogram_max_mm, 0.5..=5.0)
+                        .step_by(0.1)
+                        .suffix(" mm"),
+                );
+                if slider.changed() && self.state.occlusogram_enabled {
+                    self.state.refresh_occlusogram();
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "■ Rojo <0,2 mm (fuerte)  ■ Ámbar 0,2–0,5  ■ Verde 0,5–1,0  ■ Azul >1,0 mm",
+                )
+                .size(10.0)
+                .color(TEXT_MUTED),
+            );
+
+            for (label, stats_opt) in [
+                ("Superior", self.state.occlusogram_stats_upper),
+                ("Inferior", self.state.occlusogram_stats_lower),
+            ] {
+                if let Some(st) = stats_opt {
+                    ui.separator();
+                    let denom = st.vertex_count.max(1) as f64;
+                    ui.label(
+                        RichText::new(format!(
+                            "{label}: mín. {:.2} mm · <0,2 mm: {:.1}% · 0,2–0,5: {:.1}% · 0,5–1,0: {:.1}%",
+                            st.min_distance_mm,
+                            st.contacts_heavy_lt_0_2mm as f64 * 100.0 / denom,
+                            st.contacts_light_0_2_to_0_5mm as f64 * 100.0 / denom,
+                            st.close_0_5_to_1_0mm as f64 * 100.0 / denom,
+                        ))
+                        .size(11.0)
+                        .color(ACCENT_TEAL),
+                    );
+                }
+            }
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(
+                    "⚠ Referencia geométrica entre mallas STL; depende de la fidelidad del registro de mordida del escáner.",
+                )
+                .size(10.0)
+                .color(ACCENT_AMBER),
+            );
+        });
     }
 
     pub(super) fn draw_registration_icp_tab(&mut self, ui: &mut Ui) {

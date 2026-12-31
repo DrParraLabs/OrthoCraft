@@ -11,8 +11,8 @@ use eframe::egui::{
 use orthocraft_ceph::{
     ALL_LANDMARKS, CEPHA29_ATTRIBUTION, CEPHA29_INT8_FILENAME, CEPHA29_INT8_URL, CephCalibration,
     CephPanel, CephReport, Cepha29OnnxDetector, DetectorError, LandmarkDetector, LandmarkId,
-    PredictedLandmark, evaluate_cephalometry, export_markdown, export_pdf_bytes,
-    landmark_from_code,
+    PredictedLandmark, SuperimpositionMode, align_trace_to_reference, evaluate_cephalometry,
+    export_markdown, export_pdf_bytes, landmark_from_code,
 };
 
 use crate::theme::{
@@ -200,6 +200,45 @@ struct CephUndoSnapshot {
     calibration_pts: Vec<[f64; 2]>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct VtoSimState {
+    pub enabled: bool,
+    pub max_ap_mm: f32,
+    pub mand_ap_mm: f32,
+    pub u1_ap_mm: f32,
+    pub l1_ap_mm: f32,
+    pub warp_profile_photo: bool,
+}
+
+impl Default for VtoSimState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_ap_mm: 0.0,
+            mand_ap_mm: 0.0,
+            u1_ap_mm: 0.0,
+            l1_ap_mm: 0.0,
+            warp_profile_photo: true,
+        }
+    }
+}
+
+impl VtoSimState {
+    pub fn reset(&mut self) {
+        self.max_ap_mm = 0.0;
+        self.mand_ap_mm = 0.0;
+        self.u1_ap_mm = 0.0;
+        self.l1_ap_mm = 0.0;
+    }
+
+    pub fn has_displacement(&self) -> bool {
+        self.max_ap_mm.abs() > 0.01
+            || self.mand_ap_mm.abs() > 0.01
+            || self.u1_ap_mm.abs() > 0.01
+            || self.l1_ap_mm.abs() > 0.01
+    }
+}
+
 pub struct CephUiState {
     pub image_name: Option<String>,
     pub image_path: Option<String>,
@@ -225,6 +264,16 @@ pub struct CephUiState {
     pub status: Option<String>,
     pub show_xi_warning: bool,
     pub profile_overlay: ProfileOverlayState,
+    // Longitudinal ABO superimposition (T0 vs T1)
+    pub superimpose_enabled: bool,
+    pub superimpose_mode: SuperimpositionMode,
+    pub superimpose_visit_id: Option<i64>,
+    pub superimpose_label: Option<String>,
+    pub superimpose_points: HashMap<LandmarkId, [f64; 2]>,
+    pub superimpose_cal: Option<CephCalibration>,
+    pub superimpose_load_request: Option<i64>,
+    // 2D VTO / STO interactive profile simulation
+    pub vto: VtoSimState,
 }
 
 pub fn default_cepha29_model_path() -> PathBuf {
@@ -268,6 +317,14 @@ impl Default for CephUiState {
             status: None,
             show_xi_warning: false,
             profile_overlay: ProfileOverlayState::default(),
+            superimpose_enabled: false,
+            superimpose_mode: SuperimpositionMode::default(),
+            superimpose_visit_id: None,
+            superimpose_label: None,
+            superimpose_points: HashMap::new(),
+            superimpose_cal: None,
+            superimpose_load_request: None,
+            vto: VtoSimState::default(),
         }
     }
 }
@@ -385,6 +442,14 @@ impl CephUiState {
         self.status = None;
         self.show_xi_warning = false;
         self.profile_overlay = ProfileOverlayState::default();
+        self.superimpose_enabled = false;
+        self.superimpose_mode = SuperimpositionMode::default();
+        self.superimpose_visit_id = None;
+        self.superimpose_label = None;
+        self.superimpose_points.clear();
+        self.superimpose_cal = None;
+        self.superimpose_load_request = None;
+        self.vto = VtoSimState::default();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -605,6 +670,7 @@ pub fn draw_ceph_side_panel(
     ui: &mut Ui,
     ceph: &mut CephUiState,
     profile_photo: Option<(&TextureHandle, [usize; 2])>,
+    saved_visits: &[(i64, String)],
 ) {
     ceph.poll_background_tasks();
     let report = ceph.report();
@@ -783,13 +849,99 @@ pub fn draw_ceph_side_panel(
             },
         );
 
-        // 3. Clinical panels (Steiner & Ricketts open by default; Palatal & Björk collapsed)
-        for (panel, default_open) in [
-            (CephPanel::Steiner, true),
-            (CephPanel::Ricketts, true),
-            (CephPanel::PalatalAndSoftTissue, false),
-            (CephPanel::BjorkJarabak, false),
-        ] {
+        // 2b. Profilograma visual (Wigglegram SD)
+        inspector_section(
+            ui,
+            "ceph_profilogram",
+            "Profilograma (Desviación Estándar)",
+            Some(("±3,5 DE", TEXT_MUTED)),
+            false,
+            |ui| {
+                let rows: Vec<_> = report
+                    .metrics
+                    .iter()
+                    .filter_map(|m| {
+                        let val = m.value?;
+                        let norm = m.norm?;
+                        if norm.sd <= 1e-6 {
+                            return None;
+                        }
+                        let z = ((val - norm.mean) / norm.sd).clamp(-3.5, 3.5) as f32;
+                        Some((m.name, z, m.is_within_norm().unwrap_or(true)))
+                    })
+                    .collect();
+                if rows.is_empty() {
+                    ui.label(
+                        RichText::new("Traza puntos cefalométricos para ver el perfil de desviaciones estándar.")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    let row_h = 18.0;
+                    let total_h = rows.len() as f32 * row_h + 18.0;
+                    let width = ui.available_width().max(180.0);
+                    let (rect, _) =
+                        ui.allocate_exact_size(Vec2::new(width, total_h), Sense::hover());
+                    let painter = ui.painter_at(rect);
+                    let label_w = (width * 0.44).clamp(90.0, 150.0);
+                    let plot_l = rect.left() + label_w;
+                    let plot_r = rect.right() - 8.0;
+                    let plot_w = (plot_r - plot_l).max(60.0);
+                    let z_to_x = |z: f32| plot_l + (z + 3.5) / 7.0 * plot_w;
+
+                    // ±1 SD band
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            Pos2::new(z_to_x(-1.0), rect.top() + 14.0),
+                            Pos2::new(z_to_x(1.0), rect.bottom() - 2.0),
+                        ),
+                        CornerRadius::ZERO,
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 32),
+                    );
+                    for (z, col) in [
+                        (-2.0, Color32::from_gray(70)),
+                        (0.0, Color32::from_gray(115)),
+                        (2.0, Color32::from_gray(70)),
+                    ] {
+                        let x = z_to_x(z);
+                        painter.line_segment(
+                            [Pos2::new(x, rect.top() + 14.0), Pos2::new(x, rect.bottom() - 2.0)],
+                            Stroke::new(if z == 0.0 { 1.0 } else { 0.7 }, col),
+                        );
+                        painter.text(
+                            Pos2::new(x, rect.top() + 2.0),
+                            egui::Align2::CENTER_TOP,
+                            format!("{z:+.0}"),
+                            FontId::proportional(9.0),
+                            TEXT_MUTED,
+                        );
+                    }
+                    let mut prev_pt: Option<Pos2> = None;
+                    for (i, (name, z, ok)) in rows.iter().enumerate() {
+                        let cy = rect.top() + 14.0 + (i as f32 + 0.5) * row_h;
+                        let short: String = name.chars().take(18).collect();
+                        painter.text(
+                            Pos2::new(rect.left() + 2.0, cy),
+                            egui::Align2::LEFT_CENTER,
+                            short,
+                            FontId::proportional(9.5),
+                            TEXT_MUTED,
+                        );
+                        let p = Pos2::new(z_to_x(*z), cy);
+                        if let Some(pp) = prev_pt {
+                            painter.line_segment([pp, p], Stroke::new(1.2, ACCENT_TEAL));
+                        }
+                        prev_pt = Some(p);
+                        let col = if *ok { ACCENT_EMERALD } else { ACCENT_ROSE };
+                        painter.circle_filled(p, 3.0, col);
+                    }
+                }
+            },
+        );
+
+        // 3. Clinical panels (Steiner & Ricketts default open; rest collapsed)
+        for panel in CephPanel::ALL {
+            let default_open = matches!(panel, CephPanel::Steiner | CephPanel::Ricketts);
             let items: Vec<_> = report.by_panel(panel).collect();
             let measured = items.iter().filter(|m| m.value.is_some()).count();
             let badge = format!("{measured}/{}", items.len());
@@ -892,6 +1044,174 @@ pub fn draw_ceph_side_panel(
                 });
                 ui.add_space(4.0);
                 ui.label(RichText::new(CEPHA29_ATTRIBUTION).size(9.5).color(TEXT_MUTED));
+            },
+        );
+
+        // 5. Superposición Longitudinal ABO (T0 vs T1)
+        let sup_badge = if ceph.superimpose_enabled && !ceph.superimpose_points.is_empty() {
+            Some(("T0 activo", ACCENT_AMBER))
+        } else {
+            None
+        };
+        inspector_section(
+            ui,
+            "ceph_superimpose",
+            "Superposición Longitudinal (ABO)",
+            sup_badge,
+            false,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Plano:").size(11.0).color(TEXT_MUTED));
+                    egui::ComboBox::from_id_salt("ceph_sup_plane_combo")
+                        .selected_text(ceph.superimpose_mode.label())
+                        .width(175.0)
+                        .show_ui(ui, |ui| {
+                            for mode in SuperimpositionMode::ALL {
+                                ui.selectable_value(
+                                    &mut ceph.superimpose_mode,
+                                    mode,
+                                    mode.label(),
+                                );
+                            }
+                        });
+                });
+                if !saved_visits.is_empty() {
+                    let sel_lbl = ceph
+                        .superimpose_visit_id
+                        .and_then(|vid| saved_visits.iter().find(|(id, _)| *id == vid))
+                        .map(|(_, l)| l.as_str())
+                        .unwrap_or("Elegir visita guardada…");
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("T0 visita:").size(11.0).color(TEXT_MUTED));
+                        egui::ComboBox::from_id_salt("ceph_sup_visit_combo")
+                            .selected_text(sel_lbl)
+                            .width(165.0)
+                            .show_ui(ui, |ui| {
+                                for (vid, label) in saved_visits {
+                                    if ui
+                                        .selectable_label(
+                                            ceph.superimpose_visit_id == Some(*vid),
+                                            label,
+                                        )
+                                        .clicked()
+                                    {
+                                        ceph.superimpose_load_request = Some(*vid);
+                                    }
+                                }
+                            });
+                    });
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !ceph.points.is_empty(),
+                            egui::Button::new("Fijar trazado actual como T0").small(),
+                        )
+                        .clicked()
+                    {
+                        ceph.superimpose_visit_id = None;
+                        ceph.superimpose_label = Some("T0 fijado manualmente".into());
+                        ceph.superimpose_points = ceph.points.clone();
+                        ceph.superimpose_cal = ceph.calibration;
+                        ceph.superimpose_enabled = true;
+                        ceph.status = Some("Trazado T0 fijado para superposición ABO.".into());
+                    }
+                    if !ceph.superimpose_points.is_empty()
+                        && ui
+                            .small_button(RichText::new("Limpiar T0").color(ACCENT_ROSE))
+                            .clicked()
+                    {
+                        ceph.superimpose_enabled = false;
+                        ceph.superimpose_visit_id = None;
+                        ceph.superimpose_label = None;
+                        ceph.superimpose_points.clear();
+                        ceph.superimpose_cal = None;
+                    }
+                });
+                if !ceph.superimpose_points.is_empty() {
+                    ui.checkbox(&mut ceph.superimpose_enabled, "Mostrar trazado T0 (ámbar)");
+                    if let Some(ref lbl) = ceph.superimpose_label {
+                        ui.label(
+                            RichText::new(format!("Ref. T0: {lbl}"))
+                                .size(10.0)
+                                .color(ACCENT_AMBER),
+                        );
+                    }
+                    let t0_report =
+                        evaluate_cephalometry(&ceph.superimpose_points, ceph.superimpose_cal);
+                    let delta_keys = ["SNA", "SNB", "ANB", "U1–NA (°)", "L1–NB (°)"];
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Cambios T1 − T0")
+                            .strong()
+                            .size(11.0)
+                            .color(ACCENT_TEAL),
+                    );
+                    for key in delta_keys {
+                        let v1 = report.metrics.iter().find(|m| m.name == key).and_then(|m| m.value);
+                        let v0 = t0_report.metrics.iter().find(|m| m.name == key).and_then(|m| m.value);
+                        if let (Some(a1), Some(a0)) = (v1, v0) {
+                            let diff = a1 - a0;
+                            ui.label(
+                                RichText::new(format!(
+                                    "Δ{key}: {diff:+.1}°  ({a0:.1}° → {a1:.1}°)"
+                                ))
+                                .size(10.5)
+                                .color(TEXT_MUTED),
+                            );
+                        }
+                    }
+                }
+            },
+        );
+
+        // 6. Simulador VTO / STO 2D (Perfil)
+        let vto_badge = if ceph.vto.enabled {
+            Some(("Activo", ACCENT_EMERALD))
+        } else {
+            None
+        };
+        inspector_section(
+            ui,
+            "ceph_vto",
+            "Simulador VTO / STO 2D (Perfil)",
+            vto_badge,
+            false,
+            |ui| {
+                ui.checkbox(&mut ceph.vto.enabled, "Activar simulación VTO 2D");
+                ui.add(
+                    egui::Slider::new(&mut ceph.vto.max_ap_mm, -8.0..=8.0)
+                        .text("Maxilar AP")
+                        .suffix(" mm"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut ceph.vto.mand_ap_mm, -10.0..=10.0)
+                        .text("Mandíbula AP")
+                        .suffix(" mm"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut ceph.vto.u1_ap_mm, -6.0..=6.0)
+                        .text("Inc. sup. (U1)")
+                        .suffix(" mm"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut ceph.vto.l1_ap_mm, -6.0..=6.0)
+                        .text("Inc. inf. (L1)")
+                        .suffix(" mm"),
+                );
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut ceph.vto.warp_profile_photo, "Deformar foto de perfil");
+                    if ui.small_button("Reset").clicked() {
+                        ceph.vto.reset();
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        "⚠ Simulación educativa ilustrativa basada en proporciones medias de tejido blando; no predice resultados quirúrgicos u ortodóncicos reales.",
+                    )
+                    .size(10.0)
+                    .color(ACCENT_AMBER),
+                );
             },
         );
 
@@ -1253,27 +1573,100 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
         let alpha = (ceph.profile_overlay.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
         let tint = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
         let mut mesh = egui::Mesh::with_texture(ov_tex.id());
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: rot_pt(-hw, -hh),
-            uv: Pos2::new(u0, 0.0),
-            color: tint,
-        });
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: rot_pt(hw, -hh),
-            uv: Pos2::new(u1, 0.0),
-            color: tint,
-        });
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: rot_pt(hw, hh),
-            uv: Pos2::new(u1, 1.0),
-            color: tint,
-        });
-        mesh.vertices.push(egui::epaint::Vertex {
-            pos: rot_pt(-hw, hh),
-            uv: Pos2::new(u0, 1.0),
-            color: tint,
-        });
-        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        let px_per_mm = ceph
+            .calibration
+            .map(|c| c.pixels_per_mm as f32)
+            .unwrap_or_else(|| (img_h / 160.0).max(1.0));
+        let do_warp =
+            ceph.vto.enabled && ceph.vto.warp_profile_photo && ceph.vto.has_displacement();
+        if do_warp {
+            let face_dir: f32 = if let (Some(prn), Some(n)) = (
+                ceph.points.get(&LandmarkId::Prn),
+                ceph.points.get(&LandmarkId::N),
+            ) {
+                if prn[0] < n[0] { -1.0 } else { 1.0 }
+            } else {
+                1.0
+            };
+            // Approximate normalized facial anchor heights in photo space
+            let sn_ref = ceph.points.get(&LandmarkId::Sn).copied();
+            let ul_ref = ceph.points.get(&LandmarkId::UL).copied();
+            let ll_ref = ceph.points.get(&LandmarkId::LL).copied();
+            let pog_ref = ceph.points.get(&LandmarkId::PogSoft).copied();
+            let disp_px = |ceph_x: f32, ceph_y: f32| -> f32 {
+                let mut total_mm = 0.0f32;
+                let gauss_y = |ref_pt: Option<[f64; 2]>, fallback_yf: f32, sigma_mm: f32| -> f32 {
+                    let ry = ref_pt.map(|p| p[1] as f32).unwrap_or(img_h * fallback_yf);
+                    let dy_mm = (ceph_y - ry) / px_per_mm;
+                    (-0.5 * (dy_mm / sigma_mm).powi(2)).exp()
+                };
+                total_mm += ceph.vto.max_ap_mm * 0.55 * gauss_y(sn_ref, 0.45, 16.0);
+                total_mm += ceph.vto.u1_ap_mm * 0.65 * gauss_y(ul_ref, 0.52, 12.0);
+                total_mm += ceph.vto.l1_ap_mm * 0.65 * gauss_y(ll_ref, 0.59, 12.0);
+                total_mm += ceph.vto.mand_ap_mm * 0.85 * gauss_y(pog_ref, 0.68, 18.0);
+                // Smoothly attenuate behind mid-face so ear/back of head stays fixed
+                let mid_x = ceph
+                    .points
+                    .get(&LandmarkId::S)
+                    .map(|p| p[0] as f32)
+                    .unwrap_or(img_w * 0.5);
+                let anterior_t = (((ceph_x - mid_x) * face_dir) / (img_w * 0.20)).clamp(0.0, 1.0);
+                let smooth = anterior_t * anterior_t * (3.0 - 2.0 * anterior_t);
+                face_dir * total_mm * px_per_mm * smooth
+            };
+            const GX: usize = 24;
+            const GY: usize = 16;
+            for gy in 0..=GY {
+                let ty = gy as f32 / GY as f32;
+                let ly = -hh + ty * (2.0 * hh);
+                for gx in 0..=GX {
+                    let tx = gx as f32 / GX as f32;
+                    let lx = -hw + tx * (2.0 * hw);
+                    let mut p = rot_pt(lx, ly);
+                    let cx = (p.x - img_rect.min.x) / fit_scale;
+                    let cy = (p.y - img_rect.min.y) / fit_scale;
+                    p.x += disp_px(cx, cy) * fit_scale;
+                    let u = u0 + (u1 - u0) * tx;
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: p,
+                        uv: Pos2::new(u, ty),
+                        color: tint,
+                    });
+                }
+            }
+            let stride = (GX + 1) as u32;
+            for gy in 0..GY as u32 {
+                for gx in 0..GX as u32 {
+                    let i0 = gy * stride + gx;
+                    let i1 = i0 + 1;
+                    let i2 = i0 + stride + 1;
+                    let i3 = i0 + stride;
+                    mesh.indices.extend_from_slice(&[i0, i1, i2, i0, i2, i3]);
+                }
+            }
+        } else {
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: rot_pt(-hw, -hh),
+                uv: Pos2::new(u0, 0.0),
+                color: tint,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: rot_pt(hw, -hh),
+                uv: Pos2::new(u1, 0.0),
+                color: tint,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: rot_pt(hw, hh),
+                uv: Pos2::new(u1, 1.0),
+                color: tint,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: rot_pt(-hw, hh),
+                uv: Pos2::new(u0, 1.0),
+                color: tint,
+            });
+            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+        }
         painter.add(egui::Shape::mesh(mesh));
         Some((pw, ph, abs_scale, sr, cr, center_ceph))
     } else {
@@ -1440,6 +1833,107 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
             FontId::proportional(11.0),
             Color32::WHITE,
         );
+    }
+
+    // Draw ABO Longitudinal Superimposition (T0 wireframe in amber)
+    if ceph.superimpose_enabled
+        && !ceph.superimpose_points.is_empty()
+        && let Some(aligned_t0) = align_trace_to_reference(
+            &ceph.points,
+            ceph.calibration,
+            &ceph.superimpose_points,
+            ceph.superimpose_cal,
+            ceph.superimpose_mode,
+        )
+    {
+        let t0_stroke = Stroke::new(1.5, ACCENT_AMBER);
+        let t0_pairs: &[(LandmarkId, LandmarkId)] = &[
+            (LandmarkId::S, LandmarkId::N),
+            (LandmarkId::N, LandmarkId::A),
+            (LandmarkId::N, LandmarkId::B),
+            (LandmarkId::ANS, LandmarkId::PNS),
+            (LandmarkId::Go, LandmarkId::Gn),
+            (LandmarkId::U1Root, LandmarkId::U1Tip),
+            (LandmarkId::L1Root, LandmarkId::L1Tip),
+            (LandmarkId::Prn, LandmarkId::Sn),
+            (LandmarkId::Sn, LandmarkId::UL),
+            (LandmarkId::UL, LandmarkId::LL),
+            (LandmarkId::LL, LandmarkId::PogSoft),
+        ];
+        for &(a, b) in t0_pairs {
+            if let (Some(pa), Some(pb)) = (aligned_t0.get(&a), aligned_t0.get(&b)) {
+                painter.line_segment([to_screen(*pa), to_screen(*pb)], t0_stroke);
+            }
+        }
+        painter.text(
+            rect.left_top() + Vec2::new(12.0, 12.0),
+            egui::Align2::LEFT_TOP,
+            format!(
+                "T0 (ámbar · {}) vs T1 (actual)",
+                ceph.superimpose_mode.label()
+            ),
+            FontId::proportional(11.0),
+            ACCENT_AMBER,
+        );
+    }
+
+    // Draw 2D VTO / STO simulated soft-tissue profile & incisor axes in emerald
+    if ceph.vto.enabled {
+        let px_per_mm = ceph
+            .calibration
+            .map(|c| c.pixels_per_mm)
+            .unwrap_or_else(|| (img_h as f64 / 160.0).max(1.0));
+        let face_dir = if let (Some(prn), Some(n)) = (
+            ceph.points.get(&LandmarkId::Prn),
+            ceph.points.get(&LandmarkId::N),
+        ) {
+            if prn[0] < n[0] { -1.0 } else { 1.0 }
+        } else {
+            1.0
+        };
+        let shift = |id: LandmarkId, dx_mm: f32| -> Option<Pos2> {
+            let &[x, y] = ceph.points.get(&id)?;
+            Some(to_screen([x + face_dir * dx_mm as f64 * px_per_mm, y]))
+        };
+        let vto_stroke = Stroke::new(2.0, ACCENT_EMERALD);
+        let soft_seq = [
+            shift(LandmarkId::Prn, ceph.vto.max_ap_mm * 0.2),
+            shift(LandmarkId::Sn, ceph.vto.max_ap_mm * 0.55),
+            shift(
+                LandmarkId::UL,
+                ceph.vto.max_ap_mm * 0.45 + ceph.vto.u1_ap_mm * 0.65,
+            ),
+            shift(
+                LandmarkId::LL,
+                ceph.vto.mand_ap_mm * 0.5 + ceph.vto.l1_ap_mm * 0.65,
+            ),
+            shift(LandmarkId::PogSoft, ceph.vto.mand_ap_mm * 0.85),
+        ];
+        for w in soft_seq.windows(2) {
+            if let (Some(a), Some(b)) = (w[0], w[1]) {
+                painter.line_segment([a, b], vto_stroke);
+            }
+        }
+        // Simulated E-Line (Prn' - Pog'')
+        if let (Some(prn_s), Some(pog_s)) = (soft_seq[0], soft_seq[4]) {
+            painter.line_segment(
+                [prn_s, pog_s],
+                Stroke::new(1.1, Color32::from_rgba_unmultiplied(16, 185, 129, 150)),
+            );
+        }
+        // Simulated incisor axes
+        if let (Some(ur), Some(ut)) = (
+            shift(LandmarkId::U1Root, ceph.vto.max_ap_mm),
+            shift(LandmarkId::U1Tip, ceph.vto.max_ap_mm + ceph.vto.u1_ap_mm),
+        ) {
+            painter.line_segment([ur, ut], vto_stroke);
+        }
+        if let (Some(lr), Some(lt)) = (
+            shift(LandmarkId::L1Root, ceph.vto.mand_ap_mm),
+            shift(LandmarkId::L1Tip, ceph.vto.mand_ap_mm + ceph.vto.l1_ap_mm),
+        ) {
+            painter.line_segment([lr, lt], vto_stroke);
+        }
     }
 }
 

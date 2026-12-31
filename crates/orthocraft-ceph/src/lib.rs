@@ -11,6 +11,7 @@ pub mod detector;
 pub mod evidence;
 pub mod export;
 pub mod landmarks;
+pub mod superimposition;
 
 pub use analysis::{CephMetric, CephNorm, CephPanel, CephReport, evaluate_cephalometry};
 pub use cepha29::{
@@ -22,6 +23,7 @@ pub use detector::{
 pub use evidence::{ALL_CEPH_EVIDENCE, CephEvidence};
 pub use export::{export_markdown, export_pdf_bytes};
 pub use landmarks::{ALL_LANDMARKS, LandmarkId, LandmarkInfo};
+pub use superimposition::{SuperimpositionMode, align_trace_to_reference};
 
 /// Pixel-to-millimeter calibration derived from a reference ruler on the radiograph.
 #[derive(Debug, Clone, Copy)]

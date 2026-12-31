@@ -19,10 +19,12 @@ use glam::{DMat4, DVec3};
 use orthocraft_core::{
     Aabb, AlignmentSimulation, ArchAnalysisOverlay, ArchForm, ArchKind, BaseBuildConfig,
     BaseBuildReport, BaseStyle, IcpResult, IntermolarCriterion, LABEL_GINGIVA, MeshBvh,
-    MeshSegmentation, Ray, RaycastHit, TriangleMesh, build_printable_base, demo,
-    load_mesh_from_bytes, save_binary_stl,
+    MeshSegmentation, OcclusalContactStats, Ray, RaycastHit, TriangleMesh, build_printable_base,
+    demo, load_mesh_from_bytes, save_binary_stl,
 };
-use orthocraft_ortho::{ArchDiscrepancyInput, BoltonInput, PointMeasurement, TransverseWidths};
+use orthocraft_ortho::{
+    ArchDiscrepancyInput, BoltonInput, MixedDentitionInput, PointMeasurement, TransverseWidths,
+};
 use orthocraft_render::{
     ArchRenderState, CameraPreset, MeshGpuHandle, OrbitCamera, UpAxis,
     renderer::{remove_mesh, upload_mesh, upload_mesh_with_colors},
@@ -235,6 +237,7 @@ pub struct AppState {
     pub lower_avail_link: Option<usize>,
 
     pub bolton: BoltonInput,
+    pub mixed_dentition: MixedDentitionInput,
     pub show_analysis_overlay: bool,
     pub intermolar_criterion: IntermolarCriterion,
     pub missing_tooth_policy: MissingToothPolicy,
@@ -266,6 +269,12 @@ pub struct AppState {
     pub heatmap_enabled: bool,
     pub heatmap_max_mm: f32,
     pub last_vertex_distances: Option<Vec<f32>>,
+
+    // 3D Occlusogram (opposing-arch contact clearance)
+    pub occlusogram_enabled: bool,
+    pub occlusogram_max_mm: f64,
+    pub occlusogram_stats_upper: Option<OcclusalContactStats>,
+    pub occlusogram_stats_lower: Option<OcclusalContactStats>,
 
     // Crown Segmentation (Etapa 2) + Automatic background ONNX pipeline
     pub seg_target_arch: ArchKind,
@@ -390,6 +399,7 @@ impl AppState {
             upper_avail_link: None,
             lower_avail_link: None,
             bolton: BoltonInput::default(),
+            mixed_dentition: MixedDentitionInput::default(),
             show_analysis_overlay: true,
             intermolar_criterion: IntermolarCriterion::CentralFossa,
             missing_tooth_policy: MissingToothPolicy::BlockUntilComplete,
@@ -415,6 +425,10 @@ impl AppState {
             heatmap_enabled: false,
             heatmap_max_mm: 3.0,
             last_vertex_distances: None,
+            occlusogram_enabled: false,
+            occlusogram_max_mm: 2.0,
+            occlusogram_stats_upper: None,
+            occlusogram_stats_lower: None,
             seg_target_arch: ArchKind::Upper,
             seg_onnx_path,
             seg_brush_label: LABEL_GINGIVA,
@@ -741,6 +755,9 @@ impl AppState {
         if self.pending_sim_after_seg == Some(kind) {
             self.pending_sim_after_seg = None;
         }
+        self.occlusogram_enabled = false;
+        self.occlusogram_stats_upper = None;
+        self.occlusogram_stats_lower = None;
         self.manual_crowns.retain(|(a, _, _, _)| *a != kind);
         self.recompute_from_manual_crowns();
 
@@ -991,6 +1008,9 @@ impl AppState {
         if self.pending_sim_after_seg == Some(kind) {
             self.pending_sim_after_seg = None;
         }
+        self.occlusogram_enabled = false;
+        self.occlusogram_stats_upper = None;
+        self.occlusogram_stats_lower = None;
         self.manual_crowns.retain(|(a, _, _, _)| *a != kind);
         self.recompute_from_manual_crowns();
         self.last_vertex_distances = None;

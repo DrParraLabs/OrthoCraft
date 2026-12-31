@@ -325,6 +325,10 @@ pub struct PhotoEditRecord {
     pub crop_rect: Option<[f32; 4]>,
     pub brightness: f32,
     pub contrast: f32,
+    /// Optional portrait studio background mode (`0` = Original, `1` = Blanco clínico,
+    /// `2` = Gris neutro, `3` = Estudio oscuro) powered by optional `Xenova/modnet` ONNX.
+    #[serde(default)]
+    pub bg_mode: u8,
 }
 
 impl Default for PhotoEditRecord {
@@ -338,6 +342,7 @@ impl Default for PhotoEditRecord {
             crop_rect: None,
             brightness: 0.0,
             contrast: 1.0,
+            bg_mode: 0,
         }
     }
 }

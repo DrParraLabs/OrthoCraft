@@ -103,15 +103,120 @@ impl eframe::App for OrthoCraftApp {
                         .photos
                         .get(&orthocraft_vault::PhotoSlot::ExtraoralProfile)
                         .map(|p| (&p.texture, p.display_size));
+                    let saved_visits: Vec<(i64, String)> = self
+                        .state
+                        .visits_cache
+                        .iter()
+                        .filter(|v| Some(v.id) != self.state.loaded_visit_id)
+                        .map(|v| (v.id, format!("{} · {}", v.label, v.date_iso)))
+                        .collect();
                     draw_radiographs_side_panel(
                         ui,
                         &mut self.state.radiographs_ui,
                         &mut self.state.ceph_ui,
                         profile_photo,
-                    )
+                        &saved_visits,
+                    );
+                    if let Some(vid) = self.state.ceph_ui.superimpose_load_request.take()
+                        && let Some(ref vault) = self.state.vault
+                        && let Ok(snap) = vault.load_visit_snapshot(vid)
+                    {
+                        let mut pts = std::collections::HashMap::new();
+                        for (code, pt) in snap.ceph_landmarks {
+                            if let Some(id) = orthocraft_ceph::landmark_from_code(&code) {
+                                pts.insert(id, pt);
+                            }
+                        }
+                        if pts.is_empty() {
+                            self.state.ceph_ui.status = Some(
+                                "La visita seleccionada no tiene landmarks cefalométricos.".into(),
+                            );
+                        } else {
+                            let label = self
+                                .state
+                                .visits_cache
+                                .iter()
+                                .find(|v| v.id == vid)
+                                .map(|v| format!("{} · {}", v.label, v.date_iso))
+                                .unwrap_or_else(|| format!("Visita #{vid}"));
+                            self.state.ceph_ui.superimpose_visit_id = Some(vid);
+                            self.state.ceph_ui.superimpose_label = Some(label);
+                            self.state.ceph_ui.superimpose_points = pts;
+                            self.state.ceph_ui.superimpose_cal =
+                                snap.ceph_pixels_per_mm.map(|px| {
+                                    orthocraft_ceph::CephCalibration {
+                                        pixels_per_mm: px,
+                                        reference_mm: 10.0,
+                                    }
+                                });
+                            self.state.ceph_ui.superimpose_enabled = true;
+                        }
+                    }
                 }
                 WorkspaceMode::ClinicalPhotos => {
-                    draw_photos_side_panel(ui, &mut self.state.photos_ui)
+                    let saved_visits: Vec<(i64, String)> = self
+                        .state
+                        .visits_cache
+                        .iter()
+                        .filter(|v| Some(v.id) != self.state.loaded_visit_id)
+                        .map(|v| (v.id, format!("{} · {}", v.label, v.date_iso)))
+                        .collect();
+                    draw_photos_side_panel(ui, &mut self.state.photos_ui, &saved_visits);
+                    if let Some(vid) = self.state.photos_ui.compare_load_request.take()
+                        && let Some(ref vault) = self.state.vault
+                        && let Ok(snap) = vault.load_visit_snapshot(vid)
+                    {
+                        let slot = self.state.photos_ui.selected_slot;
+                        if let Some(rec) = snap.photos.get(&slot) {
+                            let root = AppState::vault_root_dir();
+                            let resolved = orthocraft_vault::resolve_vault_path(&root, &rec.path);
+                            let crypto = vault.crypto();
+                            let bytes = if resolved.extension().and_then(|e| e.to_str())
+                                == Some("enc")
+                            {
+                                orthocraft_vault::read_patient_media_bytes(
+                                    &resolved,
+                                    crypto,
+                                    self.state.active_patient_id,
+                                    "photos",
+                                )
+                                .ok()
+                            } else {
+                                crate::photos_ui::read_image_bytes_supporting_heic(&resolved).ok()
+                            };
+                            if let Some(b) = bytes
+                                && let Ok(img) = image::load_from_memory(&b)
+                            {
+                                let rgba = crate::photos_ui::apply_photo_edits(&img, rec, None);
+                                let sz = [rgba.width() as usize, rgba.height() as usize];
+                                let ci =
+                                    egui::ColorImage::from_rgba_unmultiplied(sz, rgba.as_raw());
+                                let tex = ctx.load_texture(
+                                    "photo_compare_before",
+                                    ci,
+                                    egui::TextureOptions::LINEAR,
+                                );
+                                let label = self
+                                    .state
+                                    .visits_cache
+                                    .iter()
+                                    .find(|v| v.id == vid)
+                                    .map(|v| format!("{} · {}", v.label, v.date_iso))
+                                    .unwrap_or_else(|| format!("Visita #{vid}"));
+                                self.state.photos_ui.compare_visit_id = Some(vid);
+                                self.state.photos_ui.compare_slot = Some(slot);
+                                self.state.photos_ui.compare_texture = Some(tex);
+                                self.state.photos_ui.compare_size = sz;
+                                self.state.photos_ui.compare_label = Some(label);
+                            }
+                        } else {
+                            self.state.photos_ui.compare_texture = None;
+                            self.state.photos_ui.compare_slot = Some(slot);
+                            self.state.photos_ui.status = Some(
+                                "La visita seleccionada no tiene foto para esta vista.".into(),
+                            );
+                        }
+                    }
                 }
                 WorkspaceMode::DicomCbct => draw_dicom_side_panel(
                     ui,
@@ -592,7 +697,28 @@ impl OrthoCraftApp {
                 },
             );
 
-            // 6. Registro ICP & Mapa de Calor
+            // 6. Oclusograma 3D (Contactos)
+            let (occ_badge, occ_col) = if self.state.occlusogram_enabled {
+                if let Some(st) = self.state.occlusogram_stats_upper {
+                    (format!("mín. {:.2} mm", st.min_distance_mm), ACCENT_EMERALD)
+                } else {
+                    ("Activo".to_string(), ACCENT_TEAL)
+                }
+            } else {
+                ("Sup↔Inf".to_string(), TEXT_MUTED)
+            };
+            inspector_section(
+                ui,
+                "m3d_sec_occluso",
+                "Oclusograma 3D (Contactos)",
+                Some((&occ_badge, occ_col)),
+                false,
+                |ui| {
+                    self.draw_occlusogram_tab(ui);
+                },
+            );
+
+            // 7. Registro ICP & Mapa de Calor
             let (icp_badge, icp_col) = if let Some(ref res) = self.state.icp_last_result {
                 (format!("RMSE {:.2} mm", res.rmse_mm), ACCENT_EMERALD)
             } else {

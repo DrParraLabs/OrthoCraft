@@ -13,7 +13,9 @@ use eframe::egui::{
     TextureHandle, TextureOptions, Ui, Vec2,
 };
 use image::{DynamicImage, RgbaImage, imageops};
+#[cfg(feature = "photo-ai")]
 use ort::session::Session;
+#[cfg(feature = "photo-ai")]
 use ort::value::Tensor;
 
 use crate::ceph_ui::{CephUiState, draw_ceph_side_panel, draw_ceph_workspace};
@@ -294,6 +296,7 @@ pub fn draw_radiographs_side_panel(
     rx_state: &mut RadiographsUiState,
     ceph_state: &mut CephUiState,
     profile_photo: Option<(&TextureHandle, [usize; 2])>,
+    saved_visits: &[(i64, String)],
 ) {
     // Sub-view switcher at top of Radiografías side panel
     ui.horizontal_wrapped(|ui| {
@@ -315,7 +318,7 @@ pub fn draw_radiographs_side_panel(
 
     match rx_state.sub_view {
         RadiographSubView::LateralCeph => {
-            draw_ceph_side_panel(ui, ceph_state, profile_photo);
+            draw_ceph_side_panel(ui, ceph_state, profile_photo, saved_visits);
         }
         RadiographSubView::OverviewGrid => {
             draw_overview_side_panel(ui, rx_state, ceph_state);
@@ -1073,6 +1076,7 @@ fn download_model_atomic(url: &str, dest: &Path) -> Result<(), String> {
 }
 
 /// Runs YOLO11n panoramic dental screening (`liodon-ai/dental-panoramic-detector`, 640×640 RGB).
+#[cfg(feature = "photo-ai")]
 fn run_panoramic_yolo_onnx(
     model_path: &Path,
     img: &DynamicImage,
@@ -1209,6 +1213,16 @@ fn run_panoramic_yolo_onnx(
     Ok(kept)
 }
 
+#[cfg(not(feature = "photo-ai"))]
+fn run_panoramic_yolo_onnx(
+    _model_path: &Path,
+    _img: &DynamicImage,
+    _conf_thresh: f32,
+) -> Result<Vec<PanoramicDetection>, String> {
+    Err("Soporte ONNX deshabilitado (compilado sin 'photo-ai').".into())
+}
+
+#[cfg(feature = "photo-ai")]
 fn bbox_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
     let ix0 = a[0].max(b[0]);
     let iy0 = a[1].max(b[1]);

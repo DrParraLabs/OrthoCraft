@@ -7,6 +7,10 @@ Every default numerical constant and algorithm in OrthoCraft is traced to its pr
 - **Bolton Analysis (Anterior 6: 77.2 ± 1.65%, Overall 12: 91.3 ± 1.91%)**
   - Bolton WA. *Disharmony in tooth size and its relation to the analysis and treatment of malocclusion*. Angle Orthod. 1958;28(3):113–130.
   - Bolton WA. *The clinical application of a tooth-size analysis*. Am J Orthod. 1962;48(7):504–529.
+- **Mixed Dentition Space Prediction (Tanaka–Johnston, Moyers, Nance Leeway)**
+  - Tanaka MM, Johnston LE. *The prediction of the size of unerupted canines and premolars in a contemporary orthodontic population*. J Am Dent Assoc. 1974;88(4):798–801.
+  - Moyers RE. *Handbook of Orthodontics* (4th ed.). Year Book Medical Publishers; 1988. (Combined-sex prediction tables for `19.5–25.5 mm`, 50th/75th/85th percentiles).
+  - Nance HN. *The limitations of orthodontic treatment. I. Mixed dentition diagnosis and treatment*. Am J Orthod Oral Surg. 1947;33(4):177–223. (Mean leeway space: `+0.9 mm` maxillary, `+1.7 mm` mandibular per side).
 - **Arch Length Discrepancy / Crowding Severity Thresholds**
   - Proffit WR, Fields HW, Larson B, Sarver DM. *Contemporary Orthodontics* (6th ed.). Elsevier; 2019. (Mild: −1 to −4 mm; Moderate: −4 to −7 mm; Severe: < −7 mm).
 - **Crown Tip, Torque & Root Axis Norms (3D Alignment Simulator)**
@@ -26,6 +30,15 @@ Every default numerical constant and algorithm in OrthoCraft is traced to its pr
   - Ricketts RM. *Perspectives in the clinical application of cephalometrics*. Angle Orthod. 1981;51(2):115–150.
 - **Björk–Jarabak Polygon**
   - Jarabak JR, Fizzell JA. *Technique and Treatment with Light-Wire Edgewise Appliances* (2nd ed.). Mosby; 1972. (Saddle 123 ± 5°, Articular 143 ± 6°, Gonial 128 ± 7°, Sum 396 ± 6°).
+- **McNamara Analysis (1984)**
+  - McNamara JA Jr. *A method of cephalometric evaluation*. Am J Orthod. 1984;86(6):449–469. (`A–N perp.`, `Pog–N perp.`, `Co–A`, `Co–Gn`, `ANS–Me`).
+- **Tweed Diagnostic Triangle & Wits Appraisal**
+  - Tweed CH. *The Frankfort-Mandibular Incisor Angle (FMIA) in orthodontic diagnosis, treatment planning and prognosis*. Angle Orthod. 1954;24(3):121–169. (`FMA`, `IMPA`, `FMIA`).
+  - Jacobson A. *The "Wits" appraisal of jaw disharmony*. Am J Orthod. 1975;67(2):125–138. (`AO–BO` projected onto occlusal plane).
+- **Downs Analysis & Kim ODI / APDI**
+  - Downs WB. *Variations in facial relationships: their significance in treatment and prognosis*. Am J Orthod. 1948;34(10):812–840. (Facial Angle `FH/N–Pog`, Y-Axis `FH/S–Gn`).
+  - Kim YH. *Overbite depth indicator with particular reference to anterior open-bite*. Am J Orthod. 1974;65(6):586–611.
+  - Kim YH, Vietas JJ. *Anteroposterior dysplasia indicator: an adjunct to cephalometric differential diagnosis*. Am J Orthod. 1978;73(6):619–633.
 
 ## 3. 3D Geometry & Mesh Registration
 
@@ -50,6 +63,8 @@ Every default numerical constant and algorithm in OrthoCraft is traced to its pr
   - Author: `opencv/face_detection_yunet` (OpenCV Zoo / libfacedetection, Wu W, Peng H, Yu S. *YuNet: A Tiny Millisecond-level Face Detector*, Machine Intelligence Research 2023). License: **MIT**.
 - **CLIP ViT-B/32 (`Xenova/clip-vit-base-patch32`, `vision_model_int8.onnx`)**
   - Radford A, Kim JW, Hallacy C, et al. *Learning Transferable Visual Models From Natural Language Supervision*. ICML 2021. ONNX INT8 export by `Xenova/clip-vit-base-patch32`. License: **MIT**.
+- **MODNet Portrait Matting (`Xenova/modnet`, `model_quantized.onnx`)**
+  - Ke Z, Sun J, Li K, Yan Q, Lau RWH. *MODNet: Real-Time Trimap-Free Portrait Matting via Objective Decomposition*. AAAI 2022. Quantized ONNX export by `Xenova/modnet` (~6.6 MB). License: **Apache-2.0**.
 - **Dental Panoramic Detector (`liodon-ai/dental-panoramic-detector`, `best.onnx`)**
   - Author: `liodon-ai/dental-panoramic-detector` (Hugging Face), YOLO11n trained on DENTEX + OralXrays (9,928 panoramic radiographs: caries, periapical lesions, impacted teeth). License: **CC-BY-NC-4.0** (non-commercial use only).
 - **3D Permanent Tooth Anatomical Atlas (`sameralseedbth-Dental/dental-3d-models@v1`)**

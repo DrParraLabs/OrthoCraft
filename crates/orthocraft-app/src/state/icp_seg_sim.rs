@@ -3,9 +3,10 @@ use std::time::Duration;
 
 use glam::{DMat4, DVec3};
 use orthocraft_core::{
-    AlignmentSimulation, ArchKind, IcpConfig, MeshBvh, compute_vertex_distances_mm, demo,
-    distance_to_heatmap_rgb, heuristic_arch_segmentation, kabsch_rigid_transform,
-    load_mesh_from_bytes, paint_segmentation_brush, segment_mesh_onnx, trimmed_icp,
+    AlignmentSimulation, ArchKind, IcpConfig, MeshBvh, compute_occlusal_clearance_colors,
+    compute_vertex_distances_mm, demo, distance_to_heatmap_rgb, heuristic_arch_segmentation,
+    kabsch_rigid_transform, load_mesh_from_bytes, paint_segmentation_brush, segment_mesh_onnx,
+    trimmed_icp,
 };
 use orthocraft_render::renderer::{remove_mesh, update_mesh_vertices, upload_mesh_with_colors};
 use orthocraft_vault::{
@@ -376,12 +377,72 @@ impl AppState {
             .map(|&d| distance_to_heatmap_rgb(d, max_mm))
             .collect();
         self.last_vertex_distances = Some(distances);
+        self.occlusogram_enabled = false;
 
         if let Some(arch) = self.arch_mut(moving_kind) {
             update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&colors));
             arch.using_vertex_colors = true;
             arch.showing_fdi_colors = false;
         }
+    }
+
+    pub fn refresh_occlusogram(&mut self) {
+        let Some(wgpu_state) = self.wgpu_state.clone() else {
+            return;
+        };
+        if !self.occlusogram_enabled {
+            for kind in [ArchKind::Upper, ArchKind::Lower] {
+                if let Some(arch) = self.arch_mut(kind) {
+                    if arch.showing_fdi_colors
+                        && let Some(ref seg) = arch.segmentation
+                    {
+                        let colors = seg.vertex_colors();
+                        update_mesh_vertices(
+                            &wgpu_state,
+                            arch.gpu_handle,
+                            &arch.mesh,
+                            Some(&colors),
+                        );
+                        arch.using_vertex_colors = true;
+                    } else {
+                        arch.refresh_natural_vertices(&wgpu_state);
+                    }
+                }
+            }
+            self.occlusogram_stats_upper = None;
+            self.occlusogram_stats_lower = None;
+            return;
+        }
+
+        let (Some(u), Some(l)) = (&self.upper, &self.lower) else {
+            self.occlusogram_enabled = false;
+            self.set_status_error(
+                "Carga ambas arcadas (Superior e Inferior) para calcular el oclusograma 3D.",
+            );
+            return;
+        };
+        let max_mm = self.occlusogram_max_mm;
+        let (u_cols, u_stats) = compute_occlusal_clearance_colors(&u.mesh, &l.mesh, &l.bvh, max_mm);
+        let (l_cols, l_stats) = compute_occlusal_clearance_colors(&l.mesh, &u.mesh, &u.bvh, max_mm);
+        self.heatmap_enabled = false;
+        self.occlusogram_stats_upper = Some(u_stats);
+        self.occlusogram_stats_lower = Some(l_stats);
+
+        if let Some(arch) = self.upper.as_mut() {
+            update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&u_cols));
+            arch.using_vertex_colors = true;
+            arch.showing_fdi_colors = false;
+        }
+        if let Some(arch) = self.lower.as_mut() {
+            update_mesh_vertices(&wgpu_state, arch.gpu_handle, &arch.mesh, Some(&l_cols));
+            arch.using_vertex_colors = true;
+            arch.showing_fdi_colors = false;
+        }
+        self.set_status_ok(format!(
+            "Oclusograma 3D actualizado (mín. {:.2} mm · rango {:.1} mm).",
+            u_stats.min_distance_mm.min(l_stats.min_distance_mm),
+            max_mm
+        ));
     }
 
     pub fn has_valid_onnx_model(&self) -> bool {

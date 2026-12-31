@@ -23,6 +23,66 @@ pub const CLIP_VISION_URL: &str =
     "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model_int8.onnx";
 pub const CLIP_VISION_FILENAME: &str = "clip_vit_b32_vision_int8.onnx";
 
+pub const MODNET_URL: &str =
+    "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model_quantized.onnx";
+pub const MODNET_FILENAME: &str = "modnet_portrait_int8.onnx";
+
+pub fn default_modnet_model_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("OrthoCraft")
+        .join("models")
+        .join(MODNET_FILENAME)
+}
+
+/// Runs optional local `Xenova/modnet` portrait matting (`512×512`, mean/std `0.5`, Apache-2.0)
+/// and returns an alpha matte (`0..=255`) at the original image resolution.
+pub fn compute_portrait_alpha_modnet(img: &DynamicImage) -> Result<image::GrayImage, String> {
+    let model_path = default_modnet_model_path();
+    if !model_path.exists() {
+        return Err("Modelo MODNet no instalado (descárgalo en Configuración → IA).".into());
+    }
+    let env = shared_ort_env().map_err(|e| format!("ORT env: {e}"))?;
+    let mut session = Session::builder(env)
+        .map_err(|e| format!("ORT builder: {e}"))?
+        .with_intra_threads(2)
+        .map_err(|e| format!("ORT threads: {e}"))?
+        .commit_from_file(&model_path)
+        .map_err(|e| format!("Cargando MODNet: {e}"))?;
+
+    let (orig_w, orig_h) = img.dimensions();
+    const SZ: u32 = 512;
+    let resized = img.resize_exact(SZ, SZ, FilterType::Triangle).to_rgb8();
+    let plane = (SZ * SZ) as usize;
+    let mut data = vec![0.0f32; 3 * plane];
+    for (idx, px) in resized.pixels().enumerate() {
+        data[idx] = (px[0] as f32 / 255.0 - 0.5) / 0.5;
+        data[plane + idx] = (px[1] as f32 / 255.0 - 0.5) / 0.5;
+        data[2 * plane + idx] = (px[2] as f32 / 255.0 - 0.5) / 0.5;
+    }
+    let input_tensor = Tensor::from_array(([1usize, 3, SZ as usize, SZ as usize], data))
+        .map_err(|e| format!("Tensor MODNet: {e}"))?;
+    let outputs = session
+        .run(ort::inputs![input_tensor])
+        .map_err(|e| format!("Inferencia MODNet: {e}"))?;
+    let (_shape, raw) = outputs[0]
+        .try_extract_tensor::<f32>()
+        .map_err(|e| format!("Salida MODNet: {e}"))?;
+    if raw.len() < plane {
+        return Err("Salida de máscara MODNet incompleta.".into());
+    }
+    let mut matte = image::GrayImage::new(SZ, SZ);
+    for (i, p) in matte.pixels_mut().enumerate() {
+        p.0[0] = (raw[i].clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+    Ok(image::imageops::resize(
+        &matte,
+        orig_w,
+        orig_h,
+        FilterType::Triangle,
+    ))
+}
+
 pub fn default_yunet_model_path() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))

@@ -16,12 +16,7 @@ pub fn export_markdown(report: &CephReport, calibration: Option<CephCalibration>
         }
     }
 
-    for panel in [
-        CephPanel::Steiner,
-        CephPanel::Ricketts,
-        CephPanel::PalatalAndSoftTissue,
-        CephPanel::BjorkJarabak,
-    ] {
+    for panel in CephPanel::ALL {
         out.push_str(&format!("## {}\n\n", panel.title()));
         out.push_str("| Medida | Valor | Norma |\n|---|---|---|\n");
         for m in report.by_panel(panel) {
@@ -37,7 +32,7 @@ pub fn export_markdown(report: &CephReport, calibration: Option<CephCalibration>
     out
 }
 
-/// Generates a minimal, valid single-page PDF 1.4 clinical report in memory.
+/// Generates a minimal, valid multi-page PDF 1.4 clinical report in memory.
 pub fn export_pdf_bytes(report: &CephReport, calibration: Option<CephCalibration>) -> Vec<u8> {
     let mut lines = Vec::new();
     lines.push("OrthoCraft - Informe Cefalometrico (100% Local)".to_string());
@@ -51,12 +46,7 @@ pub fn export_pdf_bytes(report: &CephReport, calibration: Option<CephCalibration
     }
     lines.push(String::new());
 
-    for panel in [
-        CephPanel::Steiner,
-        CephPanel::Ricketts,
-        CephPanel::PalatalAndSoftTissue,
-        CephPanel::BjorkJarabak,
-    ] {
+    for panel in CephPanel::ALL {
         lines.push(format!("=== {} ===", ascii_sanitize(panel.title())));
         for m in report.by_panel(panel) {
             let val_str = m.value.map_or_else(
@@ -101,16 +91,19 @@ fn ascii_sanitize(s: &str) -> String {
 }
 
 fn build_simple_pdf(lines: &[String]) -> Vec<u8> {
-    let mut stream = String::from("BT\n/F1 9.5 Tf\n48 760 Td\n13 TL\n");
-    for line in lines.iter().take(52) {
-        let escaped = line
-            .replace('\\', "\\\\")
-            .replace('(', "\\(")
-            .replace(')', "\\)");
-        stream.push_str(&format!("({escaped}) Tj T*\n"));
-    }
-    stream.push_str("ET\n");
+    const LINES_PER_PAGE: usize = 50;
+    let chunks: Vec<&[String]> = if lines.is_empty() {
+        vec![&[]]
+    } else {
+        lines.chunks(LINES_PER_PAGE).collect()
+    };
+    let num_pages = chunks.len();
 
+    // Object numbering:
+    // 1 = Catalog, 2 = Pages, 3 = Font (/Courier)
+    // For each page i in 0..num_pages:
+    //   page_id    = 4 + i * 2
+    //   content_id = 5 + i * 2
     let mut pdf = Vec::new();
     pdf.extend_from_slice(b"%PDF-1.4\n");
 
@@ -119,6 +112,11 @@ fn build_simple_pdf(lines: &[String]) -> Vec<u8> {
         offsets.push(pdf.len());
         pdf.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
     };
+
+    let kids: String = (0..num_pages)
+        .map(|i| format!("{} 0 R", 4 + i * 2))
+        .collect::<Vec<_>>()
+        .join(" ");
 
     push_obj(
         &mut pdf,
@@ -130,40 +128,53 @@ fn build_simple_pdf(lines: &[String]) -> Vec<u8> {
         &mut pdf,
         &mut offsets,
         2,
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        &format!("<< /Type /Pages /Kids [{kids}] /Count {num_pages} >>"),
     );
     push_obj(
         &mut pdf,
         &mut offsets,
         3,
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-    );
-    push_obj(
-        &mut pdf,
-        &mut offsets,
-        4,
-        &format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
-    );
-    push_obj(
-        &mut pdf,
-        &mut offsets,
-        5,
         "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
     );
 
+    for (i, page_lines) in chunks.iter().enumerate() {
+        let page_id = 4 + i * 2;
+        let content_id = 5 + i * 2;
+        let mut stream = String::from("BT\n/F1 9.5 Tf\n48 760 Td\n13 TL\n");
+        for line in *page_lines {
+            let escaped = line
+                .replace('\\', "\\\\")
+                .replace('(', "\\(")
+                .replace(')', "\\)");
+            stream.push_str(&format!("({escaped}) Tj T*\n"));
+        }
+        stream.push_str("ET\n");
+
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            page_id,
+            &format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {content_id} 0 R /Resources << /Font << /F1 3 0 R >> >> >>"
+            ),
+        );
+        push_obj(
+            &mut pdf,
+            &mut offsets,
+            content_id,
+            &format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+        );
+    }
+
     let xref_pos = pdf.len();
-    pdf.extend_from_slice(
-        format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
-    );
+    let total_objs = offsets.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {total_objs}\n0000000000 65535 f \n").as_bytes());
     for off in offsets {
         pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
     pdf.extend_from_slice(
-        format!(
-            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
-            6
-        )
-        .as_bytes(),
+        format!("trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n")
+            .as_bytes(),
     );
     pdf
 }

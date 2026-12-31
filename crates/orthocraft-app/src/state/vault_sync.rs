@@ -566,7 +566,11 @@ impl AppState {
         self.upper_avail_link = None;
         self.lower_avail_link = None;
         self.bolton = BoltonInput::default();
+        self.mixed_dentition = orthocraft_ortho::MixedDentitionInput::default();
         self.bolton_est_notes.clear();
+        self.occlusogram_enabled = false;
+        self.occlusogram_stats_upper = None;
+        self.occlusogram_stats_lower = None;
         self.manual_crown_pending = None;
         self.manual_crowns.clear();
         self.dragging_crown_pt = None;

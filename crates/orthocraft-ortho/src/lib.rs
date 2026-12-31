@@ -7,6 +7,7 @@ pub mod arch_analysis;
 pub mod bolton;
 pub mod evidence;
 pub mod measurement;
+pub mod mixed_dentition;
 
 pub use arch_analysis::{
     ArchDiscrepancyInput, ArchDiscrepancyResult, CrowdingSeverity, TransverseWidths,
@@ -14,3 +15,4 @@ pub use arch_analysis::{
 pub use bolton::{BoltonDiagnosis, BoltonInput, BoltonReport, BoltonSectionResult};
 pub use evidence::{ALL_ORTHO_EVIDENCE, ClinicalEvidence};
 pub use measurement::{MeasurementLinkTarget, PointMeasurement};
+pub use mixed_dentition::{MixedDentitionInput, MixedDentitionReport, MoyersPercentile};

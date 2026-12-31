@@ -26,8 +26,9 @@ pub use mesh_io::{
 #[cfg(feature = "onnx")]
 pub use onnx_seg::{segment_mesh_onnx, shared_ort_env};
 pub use registration::{
-    IcpConfig, IcpResult, compute_vertex_distances_mm, distance_to_heatmap_rgb,
-    kabsch_rigid_transform, trimmed_icp,
+    IcpConfig, IcpResult, OcclusalContactStats, compute_occlusal_clearance_colors,
+    compute_vertex_distances_mm, distance_to_heatmap_rgb, kabsch_rigid_transform,
+    occlusal_clearance_to_rgb, trimmed_icp,
 };
 pub use segmentation::{
     ArchAnalysisOverlay, IntermolarCriterion, LABEL_GINGIVA, LOWER_FDI_14, MeshSegmentation,

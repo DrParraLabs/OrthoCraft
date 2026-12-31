@@ -194,6 +194,76 @@ pub fn compute_vertex_distances_mm(
     out
 }
 
+/// Summary statistics for occlusal contact clearance between opposing arches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OcclusalContactStats {
+    pub vertex_count: usize,
+    pub min_distance_mm: f64,
+    pub contacts_heavy_lt_0_2mm: usize,
+    pub contacts_light_0_2_to_0_5mm: usize,
+    pub close_0_5_to_1_0mm: usize,
+    pub open_gt_max_mm: usize,
+}
+
+/// Maps occlusal clearance distance in mm to a clinical occlusogram RGB color:
+/// `< 0.2 mm` (strong/interference red), `0.2–0.5 mm` (amber/yellow contact),
+/// `0.5–1.0 mm` (green close), `1.0–max_mm` (cyan/blue), `> max_mm` (stone ivory).
+pub fn occlusal_clearance_to_rgb(dist_mm: f32, max_mm: f32) -> [f32; 3] {
+    let cap = max_mm.max(0.5);
+    if dist_mm < 0.2 {
+        [0.92, 0.16, 0.18]
+    } else if dist_mm < 0.5 {
+        let u = (dist_mm - 0.2) / 0.3;
+        [0.96, 0.56 + 0.30 * u, 0.12]
+    } else if dist_mm < 1.0 {
+        let u = (dist_mm - 0.5) / 0.5;
+        [0.96 - 0.78 * u, 0.86 - 0.04 * u, 0.12 + 0.26 * u]
+    } else if dist_mm <= cap {
+        let u = (dist_mm - 1.0) / (cap - 1.0).max(0.1);
+        [0.18 - 0.04 * u, 0.82 - 0.38 * u, 0.38 + 0.54 * u]
+    } else {
+        [0.86, 0.84, 0.79]
+    }
+}
+
+/// Computes per-vertex occlusal contact colors and summary statistics for `source_mesh`
+/// measured against the opposing arch `opposing_mesh` using its BVH.
+pub fn compute_occlusal_clearance_colors(
+    source_mesh: &TriangleMesh,
+    opposing_mesh: &TriangleMesh,
+    opposing_bvh: &MeshBvh,
+    max_mm: f64,
+) -> (Vec<[f32; 3]>, OcclusalContactStats) {
+    let distances = compute_vertex_distances_mm(source_mesh, opposing_mesh, opposing_bvh);
+    let max_f = max_mm.max(0.5) as f32;
+    let mut stats = OcclusalContactStats {
+        vertex_count: distances.len(),
+        min_distance_mm: f64::INFINITY,
+        ..Default::default()
+    };
+    let mut colors = Vec::with_capacity(distances.len());
+    for &d in &distances {
+        let df = d as f64;
+        if df < stats.min_distance_mm {
+            stats.min_distance_mm = df;
+        }
+        if d < 0.2 {
+            stats.contacts_heavy_lt_0_2mm += 1;
+        } else if d < 0.5 {
+            stats.contacts_light_0_2_to_0_5mm += 1;
+        } else if d < 1.0 {
+            stats.close_0_5_to_1_0mm += 1;
+        } else if d > max_f {
+            stats.open_gt_max_mm += 1;
+        }
+        colors.push(occlusal_clearance_to_rgb(d, max_f));
+    }
+    if !stats.min_distance_mm.is_finite() {
+        stats.min_distance_mm = 0.0;
+    }
+    (colors, stats)
+}
+
 /// Maps a surface distance in mm to a clinical heatmap RGB color:
 /// `0.0 mm` (blue) → `0.5 * max_mm` (green) → `max_mm` (red).
 pub fn distance_to_heatmap_rgb(dist_mm: f32, max_mm: f32) -> [f32; 3] {
@@ -402,5 +472,24 @@ mod tests {
             "expected ICP RMSE < 0.35 mm, got {:.4} mm",
             result.rmse_mm
         );
+    }
+
+    #[test]
+    fn occlusogram_highlights_close_opposing_contacts() {
+        let upper = generate_demo_arch(ArchKind::Upper);
+        let mut lower = upper.clone();
+        // Shift slightly vertically so some vertices are in contact and others separated
+        lower.transform_in_place(DMat4::from_translation(DVec3::new(0.0, 0.0, 0.1)));
+        let lower_bvh = MeshBvh::build(&lower);
+        let (colors, stats) = compute_occlusal_clearance_colors(&upper, &lower, &lower_bvh, 2.0);
+        assert_eq!(colors.len(), upper.vertex_count());
+        assert_eq!(stats.vertex_count, upper.vertex_count());
+        assert!(stats.contacts_heavy_lt_0_2mm > 0);
+        assert!(stats.min_distance_mm < 0.2);
+
+        let red = occlusal_clearance_to_rgb(0.05, 2.0);
+        let stone = occlusal_clearance_to_rgb(3.5, 2.0);
+        assert!(red[0] > 0.8 && red[1] < 0.3);
+        assert!((stone[0] - 0.86).abs() < 1e-4);
     }
 }

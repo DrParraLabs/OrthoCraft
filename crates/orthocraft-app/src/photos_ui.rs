@@ -13,17 +13,19 @@ use orthocraft_vault::{
 
 #[cfg(feature = "photo-ai")]
 use crate::photo_ai::{
-    CLIP_VISION_URL, FolderImportResult, YUNET_URL, analyze_photo_folder,
-    default_clip_vision_model_path, default_yunet_model_path, detect_extraoral_yunet_preset,
-    download_file_atomic,
+    CLIP_VISION_URL, FolderImportResult, MODNET_URL, YUNET_URL, analyze_photo_folder,
+    compute_portrait_alpha_modnet, default_clip_vision_model_path, default_modnet_model_path,
+    default_yunet_model_path, detect_extraoral_yunet_preset, download_file_atomic,
 };
 use crate::theme::{
-    ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED, inspector_section,
+    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED,
+    inspector_section,
 };
 
 pub struct LoadedPhoto {
     pub edit: PhotoEditRecord,
     pub original: DynamicImage,
+    pub alpha_matte: Option<image::GrayImage>,
     pub texture: TextureHandle,
     pub display_size: [usize; 2],
 }
@@ -76,7 +78,22 @@ pub struct PhotosUiState {
     #[cfg(feature = "photo-ai")]
     pub model_dl_rx: Option<Receiver<Result<(), String>>>,
     #[cfg(feature = "photo-ai")]
+    pub modnet_dl_rx: Option<Receiver<Result<(), String>>>,
+    #[cfg(feature = "photo-ai")]
     pub folder_candidates: HashMap<PhotoSlot, Vec<(PhotoEditRecord, f32)>>,
+    // 2D Facial Aesthetics analysis (thirds, fifths, convexity G'-Sn-Pog')
+    pub show_facial_analysis: bool,
+    pub facial_thirds_y: [f32; 4],
+    pub facial_fifths_x: [f32; 6],
+    pub profile_pts: [[f32; 2]; 3],
+    // Before / After longitudinal curtain comparator
+    pub compare_visit_id: Option<i64>,
+    pub compare_slot: Option<PhotoSlot>,
+    pub compare_load_request: Option<i64>,
+    pub compare_texture: Option<TextureHandle>,
+    pub compare_size: [usize; 2],
+    pub compare_label: Option<String>,
+    pub compare_curtain_frac: f32,
     pub status: Option<String>,
 }
 
@@ -107,7 +124,20 @@ impl Default for PhotosUiState {
             #[cfg(feature = "photo-ai")]
             model_dl_rx: None,
             #[cfg(feature = "photo-ai")]
+            modnet_dl_rx: None,
+            #[cfg(feature = "photo-ai")]
             folder_candidates: HashMap::new(),
+            show_facial_analysis: false,
+            facial_thirds_y: [0.16, 0.40, 0.62, 0.86],
+            facial_fifths_x: [0.15, 0.29, 0.43, 0.57, 0.71, 0.85],
+            profile_pts: [[0.56, 0.34], [0.64, 0.52], [0.58, 0.72]],
+            compare_visit_id: None,
+            compare_slot: None,
+            compare_load_request: None,
+            compare_texture: None,
+            compare_size: [0, 0],
+            compare_label: None,
+            compare_curtain_frac: 0.5,
             status: None,
         }
     }
@@ -180,12 +210,41 @@ impl PhotosUiState {
         self.fs_crop_draft = [0.1, 0.1, 0.8, 0.8];
         self.fs_crop_drag_mode = None;
         self.fs_uncropped_preview = None;
+        self.show_facial_analysis = false;
+        self.compare_visit_id = None;
+        self.compare_slot = None;
+        self.compare_load_request = None;
+        self.compare_texture = None;
+        self.compare_size = [0, 0];
+        self.compare_label = None;
         #[cfg(feature = "photo-ai")]
         {
             self.folder_import_rx = None;
             self.folder_candidates.clear();
         }
         self.status = None;
+    }
+
+    #[cfg(feature = "photo-ai")]
+    pub fn is_modnet_ready(&self) -> bool {
+        default_modnet_model_path().exists()
+    }
+
+    #[cfg(feature = "photo-ai")]
+    pub fn start_modnet_download(&mut self, ctx: &egui::Context) {
+        if self.modnet_dl_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.modnet_dl_rx = Some(rx);
+        self.status = Some("Descargando MODNet (6.6 MB · Apache-2.0)…".into());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let dest = default_modnet_model_path();
+            let res = download_file_atomic(MODNET_URL, &dest).map(|_| ());
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
     }
 
     /// Scans a folder of clinical photos (`.heic/.heif/.jpg/.png`) on a background thread
@@ -317,6 +376,26 @@ impl PhotosUiState {
     pub fn poll_background_tasks(&mut self, ctx: &egui::Context) {
         if self.folder_thumbs_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+        #[cfg(feature = "photo-ai")]
+        if let Some(ref rx) = self.modnet_dl_rx {
+            match rx.try_recv() {
+                Ok(Ok(())) => {
+                    self.modnet_dl_rx = None;
+                    self.status =
+                        Some("✓ Modelo MODNet descargado (fondo clínico retrato listo).".into());
+                }
+                Ok(Err(e)) => {
+                    self.modnet_dl_rx = None;
+                    self.status = Some(format!("Error descargando MODNet: {e}"));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.modnet_dl_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(150));
+                }
+            }
         }
         if let Some(ref rx) = self.folder_thumbs_rx {
             match rx.try_recv() {
@@ -653,7 +732,15 @@ impl PhotosUiState {
                 };
                 let mut edit = edit_override.unwrap_or_default();
                 edit.path = path_str.to_string();
-                let rendered = apply_photo_edits(&working, &edit);
+                #[cfg(feature = "photo-ai")]
+                let alpha_matte = if edit.bg_mode != 0 && slot.is_extraoral() {
+                    compute_portrait_alpha_modnet(&working).ok()
+                } else {
+                    None
+                };
+                #[cfg(not(feature = "photo-ai"))]
+                let alpha_matte: Option<image::GrayImage> = None;
+                let rendered = apply_photo_edits(&working, &edit, alpha_matte.as_ref());
                 let size = [rendered.width() as usize, rendered.height() as usize];
                 let color_img = ColorImage::from_rgba_unmultiplied(size, rendered.as_raw());
                 let tex = ctx.load_texture(
@@ -666,6 +753,7 @@ impl PhotosUiState {
                     LoadedPhoto {
                         edit,
                         original: working,
+                        alpha_matte,
                         texture: tex,
                         display_size: size,
                     },
@@ -681,7 +769,20 @@ impl PhotosUiState {
 
     pub fn refresh_slot_texture(&mut self, ctx: &egui::Context, slot: PhotoSlot) {
         if let Some(photo) = self.photos.get_mut(&slot) {
-            let rendered = apply_photo_edits(&photo.original, &photo.edit);
+            #[cfg(feature = "photo-ai")]
+            if photo.edit.bg_mode != 0 && slot.is_extraoral() && photo.alpha_matte.is_none() {
+                match compute_portrait_alpha_modnet(&photo.original) {
+                    Ok(matte) => {
+                        photo.alpha_matte = Some(matte);
+                    }
+                    Err(err) => {
+                        photo.edit.bg_mode = 0;
+                        self.status = Some(err);
+                    }
+                }
+            }
+            let rendered =
+                apply_photo_edits(&photo.original, &photo.edit, photo.alpha_matte.as_ref());
             let size = [rendered.width() as usize, rendered.height() as usize];
             let color_img = ColorImage::from_rgba_unmultiplied(size, rendered.as_raw());
             photo.texture = ctx.load_texture(
@@ -761,7 +862,8 @@ impl PhotosUiState {
         let draw_cell =
             |canvas: &mut RgbaImage, slot: PhotoSlot, x0: u32, y0: u32, cw: u32, ch: u32| {
                 if let Some(photo) = self.photos.get(&slot) {
-                    let edited = apply_photo_edits(&photo.original, &photo.edit);
+                    let edited =
+                        apply_photo_edits(&photo.original, &photo.edit, photo.alpha_matte.as_ref());
                     let dyn_img = DynamicImage::ImageRgba8(edited);
                     let fitted = dyn_img
                         .resize(cw, ch, imageops::FilterType::Lanczos3)
@@ -946,7 +1048,11 @@ fn rotate_rgba_bilinear(src: &RgbaImage, angle_deg: f32) -> RgbaImage {
     dst
 }
 
-fn apply_photo_edits(src: &DynamicImage, edit: &PhotoEditRecord) -> RgbaImage {
+pub(crate) fn apply_photo_edits(
+    src: &DynamicImage,
+    edit: &PhotoEditRecord,
+    alpha_matte: Option<&image::GrayImage>,
+) -> RgbaImage {
     let mut rgba = if edit.rotate_90_steps % 4 == 0 && !edit.flip_horizontal && !edit.flip_vertical
     {
         src.to_rgba8()
@@ -966,6 +1072,45 @@ fn apply_photo_edits(src: &DynamicImage, edit: &PhotoEditRecord) -> RgbaImage {
         }
         img.to_rgba8()
     };
+
+    if edit.bg_mode != 0
+        && let Some(matte_src) = alpha_matte
+    {
+        let mut matte_dyn = DynamicImage::ImageLuma8(matte_src.clone());
+        match edit.rotate_90_steps % 4 {
+            1 => matte_dyn = matte_dyn.rotate90(),
+            2 => matte_dyn = matte_dyn.rotate180(),
+            3 => matte_dyn = matte_dyn.rotate270(),
+            _ => {}
+        }
+        if edit.flip_horizontal {
+            matte_dyn = matte_dyn.fliph();
+        }
+        if edit.flip_vertical {
+            matte_dyn = matte_dyn.flipv();
+        }
+        let mut matte = matte_dyn.to_luma8();
+        if matte.dimensions() != rgba.dimensions() {
+            matte = imageops::resize(
+                &matte,
+                rgba.width(),
+                rgba.height(),
+                imageops::FilterType::Triangle,
+            );
+        }
+        let bg: [f32; 3] = match edit.bg_mode {
+            1 => [248.0, 250.0, 252.0], // Blanco clínico
+            2 => [214.0, 219.0, 226.0], // Gris neutro
+            3 => [26.0, 30.0, 38.0],    // Estudio oscuro
+            _ => [248.0, 250.0, 252.0],
+        };
+        for (px, m) in rgba.pixels_mut().zip(matte.pixels()) {
+            let a = (m.0[0] as f32 / 255.0).clamp(0.0, 1.0);
+            for ch in 0..3 {
+                px.0[ch] = (px.0[ch] as f32 * a + bg[ch] * (1.0 - a)).clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
 
     if edit.fine_angle_deg.abs() > 0.05 {
         rgba = rotate_rgba_bilinear(&rgba, edit.fine_angle_deg);
@@ -997,7 +1142,11 @@ fn apply_photo_edits(src: &DynamicImage, edit: &PhotoEditRecord) -> RgbaImage {
     rgba
 }
 
-pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
+pub fn draw_photos_side_panel(
+    ui: &mut Ui,
+    state: &mut PhotosUiState,
+    saved_visits: &[(i64, String)],
+) {
     egui::ScrollArea::vertical().show(ui, |ui| {
         let slot = state.selected_slot;
         let has_photo = state.photos.contains_key(&slot);
@@ -1222,6 +1371,10 @@ pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
         let mut changed_via_slider = false;
         let mut run_prepare_slot = false;
         let mut run_prepare_all = false;
+        #[cfg(feature = "photo-ai")]
+        let (modnet_ready, modnet_busy) = (state.is_modnet_ready(), state.modnet_dl_rx.is_some());
+        #[cfg(feature = "photo-ai")]
+        let mut trigger_modnet_dl = false;
         let prev_slot_edit = state.photos.get(&slot).map(|p| p.edit.clone());
         inspector_section(
             ui,
@@ -1316,6 +1469,50 @@ pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
                         changed_via_slider = true;
                     }
 
+                    if slot.is_extraoral() {
+                        ui.separator();
+                        let bg_labels = [
+                            "Original",
+                            "Blanco clínico",
+                            "Gris neutro",
+                            "Estudio oscuro",
+                        ];
+                        let cur_bg = (photo.edit.bg_mode as usize).min(3);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Fondo estudio:").size(11.0).color(TEXT_MUTED));
+                            egui::ComboBox::from_id_salt("photo_bg_mode_combo")
+                                .selected_text(bg_labels[cur_bg])
+                                .width(125.0)
+                                .show_ui(ui, |ui| {
+                                    for (idx, lbl) in bg_labels.iter().enumerate() {
+                                        if ui
+                                            .selectable_label(photo.edit.bg_mode == idx as u8, *lbl)
+                                            .clicked()
+                                        {
+                                            photo.edit.bg_mode = idx as u8;
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                        #[cfg(feature = "photo-ai")]
+                        if !modnet_ready
+                            && ui
+                                .add_enabled(
+                                    !modnet_busy,
+                                    egui::Button::new(if modnet_busy {
+                                        "Descargando MODNet…"
+                                    } else {
+                                        "Descargar MODNet (~6.6 MB)"
+                                    })
+                                    .small(),
+                                )
+                                .clicked()
+                        {
+                            trigger_modnet_dl = true;
+                        }
+                    }
+
                     ui.horizontal(|ui| {
                         if photo.edit.crop_rect.is_some() && ui.small_button("Quitar recorte").clicked() {
                             photo.edit.crop_rect = None;
@@ -1339,6 +1536,10 @@ pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
                 }
             },
         );
+        #[cfg(feature = "photo-ai")]
+        if trigger_modnet_dl {
+            state.start_modnet_download(ui.ctx());
+        }
         if run_prepare_slot {
             state.push_slot_undo(slot);
             state.prepare_slot_clinical(ui.ctx(), slot);
@@ -1393,7 +1594,183 @@ pub fn draw_photos_side_panel(ui: &mut Ui, state: &mut PhotosUiState) {
             },
         );
 
-        // 4. Exportar Collage
+        // 4. Análisis Facial Estético 2D (Tercios, Quintos y Convexidad)
+        inspector_section(
+            ui,
+            "photos_sec_facial_2d",
+            "Análisis Facial Estético 2D",
+            if state.show_facial_analysis {
+                Some(("Activo", ACCENT_TEAL))
+            } else {
+                None
+            },
+            false,
+            |ui| {
+                ui.checkbox(
+                    &mut state.show_facial_analysis,
+                    "Mostrar guías de tercios, quintos y convexidad",
+                );
+                let ys = state.facial_thirds_y;
+                let h_tot = (ys[3] - ys[0]).max(1e-4);
+                ui.label(
+                    RichText::new(format!(
+                        "Tercios (sup/med/inf): {:.0}% / {:.0}% / {:.0}%",
+                        (ys[1] - ys[0]) * 100.0 / h_tot,
+                        (ys[2] - ys[1]) * 100.0 / h_tot,
+                        (ys[3] - ys[2]) * 100.0 / h_tot,
+                    ))
+                    .size(11.0)
+                    .color(ACCENT_TEAL),
+                );
+                let xs = state.facial_fifths_x;
+                let w_tot = (xs[5] - xs[0]).max(1e-4);
+                ui.label(
+                    RichText::new(format!(
+                        "Quintos: {:.0}% | {:.0}% | {:.0}% | {:.0}% | {:.0}%",
+                        (xs[1] - xs[0]) * 100.0 / w_tot,
+                        (xs[2] - xs[1]) * 100.0 / w_tot,
+                        (xs[3] - xs[2]) * 100.0 / w_tot,
+                        (xs[4] - xs[3]) * 100.0 / w_tot,
+                        (xs[5] - xs[4]) * 100.0 / w_tot,
+                    ))
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+                );
+                let [g, sn, pog] = state.profile_pts;
+                let v1 = [g[0] - sn[0], g[1] - sn[1]];
+                let v2 = [pog[0] - sn[0], pog[1] - sn[1]];
+                let denom = (v1[0].hypot(v1[1]) * v2[0].hypot(v2[1])).max(1e-5);
+                let ang = ((v1[0] * v2[0] + v1[1] * v2[1]) / denom)
+                    .clamp(-1.0, 1.0)
+                    .acos()
+                    .to_degrees();
+                ui.label(
+                    RichText::new(format!("Ángulo convexidad (G'–Sn–Pog'): {ang:.1}°"))
+                        .size(11.0)
+                        .color(ACCENT_EMERALD),
+                );
+                ui.label(
+                    RichText::new("Ajuste manual (y₁..y₄):")
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                );
+                ui.horizontal(|ui| {
+                    for (i, y) in state.facial_thirds_y.iter_mut().enumerate() {
+                        ui.add(
+                            egui::DragValue::new(y)
+                                .speed(0.005)
+                                .range(0.02..=0.98)
+                                .prefix(format!("T{}:", i + 1))
+                                .max_decimals(2),
+                        );
+                    }
+                });
+                ui.label(
+                    RichText::new("Sugerencia: abre la foto en pantalla completa para ver las líneas sobre el retrato.")
+                        .size(9.5)
+                        .color(TEXT_MUTED),
+                );
+            },
+        );
+
+        // 5. Comparador Antes / Después (Cortina)
+        if let Some(vid) = state.compare_visit_id
+            && state.compare_slot != Some(slot)
+            && state.compare_load_request.is_none()
+        {
+            state.compare_load_request = Some(vid);
+        }
+        inspector_section(
+            ui,
+            "photos_sec_compare",
+            "Comparador Antes / Después",
+            if state.compare_texture.is_some() {
+                Some(("Activo", ACCENT_AMBER))
+            } else {
+                None
+            },
+            false,
+            |ui| {
+                if saved_visits.is_empty() {
+                    ui.label(
+                        RichText::new("Guarda al menos 2 visitas de un paciente para comparar la misma vista en el tiempo.")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    let sel_lbl = state
+                        .compare_visit_id
+                        .and_then(|vid| saved_visits.iter().find(|(id, _)| *id == vid))
+                        .map(|(_, l)| l.as_str())
+                        .unwrap_or("Elegir visita previa…");
+                    egui::ComboBox::from_id_salt("photo_cmp_visit_combo")
+                        .selected_text(sel_lbl)
+                        .width(220.0)
+                        .show_ui(ui, |ui| {
+                            for (vid, label) in saved_visits {
+                                if ui
+                                    .selectable_label(state.compare_visit_id == Some(*vid), label)
+                                    .clicked()
+                                {
+                                    state.compare_load_request = Some(*vid);
+                                }
+                            }
+                        });
+                    if let (Some(before_tex), Some(after_photo)) =
+                        (state.compare_texture.as_ref(), state.photos.get(&slot))
+                    {
+                        ui.add(
+                            egui::Slider::new(&mut state.compare_curtain_frac, 0.0..=1.0)
+                                .text("Cortina Antes/Después"),
+                        );
+                        let w = ui.available_width().max(180.0);
+                        let h = w * 0.78;
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+                        let painter = ui.painter_at(r);
+                        let split_x = r.left() + r.width() * state.compare_curtain_frac.clamp(0.0, 1.0);
+                        // Right side: current (Después)
+                        painter.image(
+                            after_photo.texture.id(),
+                            r,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        // Left side clipped: previous visit (Antes)
+                        let left_rect = Rect::from_min_max(r.min, Pos2::new(split_x, r.max.y));
+                        painter.with_clip_rect(left_rect).image(
+                            before_tex.id(),
+                            r,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        painter.line_segment(
+                            [Pos2::new(split_x, r.top()), Pos2::new(split_x, r.bottom())],
+                            Stroke::new(2.0, ACCENT_AMBER),
+                        );
+                        if let Some(ref lbl) = state.compare_label {
+                            painter.text(
+                                r.left_top() + Vec2::new(6.0, 6.0),
+                                egui::Align2::LEFT_TOP,
+                                lbl,
+                                egui::FontId::proportional(10.0),
+                                ACCENT_AMBER,
+                            );
+                        }
+                        if ui
+                            .small_button(RichText::new("Cerrar comparador").color(ACCENT_ROSE))
+                            .clicked()
+                        {
+                            state.compare_visit_id = None;
+                            state.compare_slot = None;
+                            state.compare_texture = None;
+                            state.compare_label = None;
+                        }
+                    }
+                }
+            },
+        );
+
+        // 6. Exportar Collage
         inspector_section(
             ui,
             "photos_sec_export",
@@ -1808,7 +2185,7 @@ fn refresh_fs_uncropped_preview(ctx: &egui::Context, state: &mut PhotosUiState, 
     if let Some(photo) = state.photos.get(&slot) {
         let mut no_crop = photo.edit.clone();
         no_crop.crop_rect = None;
-        let rendered = apply_photo_edits(&photo.original, &no_crop);
+        let rendered = apply_photo_edits(&photo.original, &no_crop, photo.alpha_matte.as_ref());
         let size = [rendered.width() as usize, rendered.height() as usize];
         let color_img = ColorImage::from_rgba_unmultiplied(size, rendered.as_raw());
         let tex = ctx.load_texture(
@@ -1899,6 +2276,36 @@ fn draw_fullscreen_photo_modal(ctx: &egui::Context, state: &mut PhotosUiState, s
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
             );
+
+            // Optional 2D Facial Aesthetics overlay (thirds / fifths / profile convexity)
+            if state.show_facial_analysis && slot.is_extraoral() && !state.fs_crop_mode {
+                let s_t = Stroke::new(1.1, Color32::from_rgba_unmultiplied(56, 189, 248, 190));
+                for yf in state.facial_thirds_y {
+                    let y = img_rect.min.y + yf * img_rect.height();
+                    painter.line_segment(
+                        [Pos2::new(img_rect.min.x, y), Pos2::new(img_rect.max.x, y)],
+                        s_t,
+                    );
+                }
+                let s_f = Stroke::new(0.9, Color32::from_rgba_unmultiplied(245, 158, 11, 150));
+                for xf in state.facial_fifths_x {
+                    let x = img_rect.min.x + xf * img_rect.width();
+                    painter.line_segment(
+                        [Pos2::new(x, img_rect.min.y), Pos2::new(x, img_rect.max.y)],
+                        s_f,
+                    );
+                }
+                let [g, sn, pog] = state.profile_pts;
+                let map_p = |p: [f32; 2]| {
+                    Pos2::new(
+                        img_rect.min.x + p[0] * img_rect.width(),
+                        img_rect.min.y + p[1] * img_rect.height(),
+                    )
+                };
+                let (pg, psn, ppog) = (map_p(g), map_p(sn), map_p(pog));
+                painter.line_segment([pg, psn], Stroke::new(1.5, ACCENT_EMERALD));
+                painter.line_segment([psn, ppog], Stroke::new(1.5, ACCENT_EMERALD));
+            }
 
             // Interactive crop overlay when `fs_crop_mode` is active
             if state.fs_crop_mode {

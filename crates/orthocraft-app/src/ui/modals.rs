@@ -870,6 +870,50 @@ impl OrthoCraftApp {
                     );
                 });
 
+                #[cfg(feature = "photo-ai")]
+                {
+                    ui.add_space(6.0);
+                    let modnet_ready = self.state.photos_ui.is_modnet_ready();
+                    let modnet_dl = self.state.photos_ui.modnet_dl_rx.is_some();
+                    card_frame(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("6. Fondo Clínico Retrato — Xenova/modnet (~6.6 MB)")
+                                    .strong()
+                                    .size(12.5),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if modnet_ready {
+                                    ui.label(
+                                        RichText::new("✓ Instalado")
+                                            .strong()
+                                            .color(ACCENT_EMERALD),
+                                    );
+                                } else if ui
+                                    .add_enabled(
+                                        !modnet_dl,
+                                        egui::Button::new(if modnet_dl {
+                                            "Descargando…"
+                                        } else {
+                                            "Descargar"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    self.state.photos_ui.start_modnet_download(ctx);
+                                }
+                            });
+                        });
+                        ui.label(
+                            RichText::new(
+                                "Estandariza el fondo de fotos extraorales (blanco clínico, gris neutro o estudio oscuro) · Apache-2.0",
+                            )
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                }
+
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

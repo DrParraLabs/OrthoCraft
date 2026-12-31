@@ -62,6 +62,8 @@ If OrthoCraft helps your research, education, or open-source orthodontics workfl
   - **Missing-Tooth Policy (Bolton & Discrepancy)**: `Bloquear hasta completar` (strict `6/6`, `10/10`, `12/12` with missing FDI warnings) or `Estimar con homólogo contralateral` (with scaled reference fallback and estimation notes).
   - Automatic calculations are labeled with a manual-review clinical disclaimer.
 - **Bolton Index**: Anterior (6) (`77.2 ± 1.65%`) and Overall (12) (`91.3 ± 1.91%`) with excess in mm ([Bolton, 1958](SOURCES.md)).
+- **Mixed Dentition Space Analysis**: **Tanaka–Johnston (1974)**, **Moyers (1988, P50/P75/P85)**, and **Nance (1947)** leeway space with 1-click import of the lower 4 incisors from the 3D arch model.
+- **3D Occlusogram (Opposing-Arch Contacts)**: Per-vertex clearance color map (`< 0.2 mm` heavy, `0.2–0.5 mm` light, `0.5–1.0 mm` close) with summary contact percentages for Upper and Lower arches.
 
 ### 3. CBCT / DICOM Viewer (`CBCT / DICOM`)
 - **Single-File & Folder Loading**: Open mono-frame or **multi-frame `.dcm` files** or recursively load full DICOM series folders (plus drag & drop and a built-in synthetic **Demo CBCT** phantom).
@@ -85,10 +87,12 @@ If OrthoCraft helps your research, education, or open-source orthodontics workfl
 
 ### 6. 2D Cephalometry (`Cefalometría 2D`)
 - **In-Memory Radiograph Viewer**: PNG/JPG lateral cephalograms, panoramic & PA radiographs with cursor-anchored zoom, pan, ruler calibration (`px/mm`), and optional 1-click **`CEPHA29`** auto-tracing.
-- **Clinical Panels & Export**: **Steiner**, **Ricketts**, **Palatal & Soft Tissue (E-Line)**, and **Björk–Jarabak** using **Chilean-Latin norms (Wang et al., 2023)** alongside classical norms. Exports to **Markdown** and **PDF**.
+- **Clinical Panels, Profilogram & Multi-Page Export**: **Steiner**, **Ricketts**, **Palatal & Soft Tissue (E-Line)**, **Björk–Jarabak**, **McNamara (1984)**, **Tweed & Wits (AO–BO)**, and **Downs & Kim (ODI/APDI)** using **Chilean-Latin norms (Wang et al., 2023)** alongside classical norms, plus an interactive **SD Profilogram (Wigglegram)**. Exports to **Markdown** and multi-page **PDF**.
+- **ABO Longitudinal Superimposition (`T0 vs T1`)**: Regional and cranial-base registration (`S–N`, `Ba–N`, `ANS–PNS`, `Go–Gn`) across saved visits (or manual `T0` snapshot) with `Δ` summary table and amber overlay.
+- **Interactive 2D VTO / STO Simulator**: Educational profile displacement sliders (`Maxilar`, `Mandíbula`, `U1`, `L1`) with live `24×16` mesh morphing of the overlaid profile photograph.
 
 ### 7. Clinical Photography (`Fotografías`)
-- **9-View Orthodontic Cross Montage**: 4 extraoral 3:4 views + 5 intraoral views with native `.heic`/`.heif` support, non-destructive edits, full-screen lightbox, optional local AI (`YuNet` + `CLIP`), and **PNG montage export**.
+- **9-View Orthodontic Cross Montage**: 4 extraoral 3:4 views + 5 intraoral views with native `.heic`/`.heif` support, non-destructive edits, full-screen lightbox, optional local AI (`YuNet` + `CLIP`), optional **uniform studio background matting** (`Xenova/modnet`, Apache-2.0, ~6.6 MB), **2D facial aesthetics guides** (thirds, fifths & `G'–Sn–Pog'` convexity), **Before/After curtain comparator** across saved visits, and **PNG montage export**.
 
 ### 8. Dataset & Research Tools (`tools/md_labeler` & `scripts/`)
 - **Anonymous M–D Dataset Export**: Export normalized 512-point crown clouds + adjusted mesiodistal endpoints directly from OrthoCraft with zero patient metadata.
