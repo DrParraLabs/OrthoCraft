@@ -80,6 +80,8 @@ pub fn segment_mesh_onnx(
     };
 
     let mut sampled_labels = vec![LABEL_GINGIVA; n];
+    let mut conf_sums: std::collections::HashMap<u8, (f64, usize)> =
+        std::collections::HashMap::new();
     for (i, out_lbl) in sampled_labels.iter_mut().enumerate() {
         let mut best_c = 0usize;
         let mut best_v = f32::NEG_INFINITY;
@@ -95,9 +97,29 @@ pub fn segment_mesh_onnx(
                 best_c = c;
             }
         }
+        // Softmax probability of the winning class using numerically stable max shift.
+        let mut sum_exp = 0.0f64;
+        if best_v.is_finite() {
+            for c in 0..num_classes {
+                let idx = if classes_first {
+                    c * n + i
+                } else {
+                    i * num_classes + c
+                };
+                let v = logits.get(idx).copied().unwrap_or(f32::NEG_INFINITY);
+                if v.is_finite() {
+                    sum_exp += ((v - best_v) as f64).exp();
+                }
+            }
+        }
+        let prob = if sum_exp > 0.0 {
+            (1.0 / sum_exp).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         // Exact iMeshSegNet 17-class FDI mapping (Tai-Hsien/MeshSegNet/meshsegnet/data.py):
         // 0 = gingiva; 1..=8 = 11..=18 (Upper) / 31..=38 (Lower); 9..=16 = 21..=28 (Upper) / 41..=48 (Lower)
-        *out_lbl = match (kind, best_c) {
+        let fdi = match (kind, best_c) {
             (_, 0) => LABEL_GINGIVA,
             (ArchKind::Upper, 1..=8) => 10 + best_c as u8,
             (ArchKind::Upper, 9..=16) => 20 + (best_c - 8) as u8,
@@ -105,8 +127,24 @@ pub fn segment_mesh_onnx(
             (ArchKind::Lower, 9..=16) => 40 + (best_c - 8) as u8,
             _ => LABEL_GINGIVA,
         };
+        *out_lbl = fdi;
+        if fdi != LABEL_GINGIVA {
+            let entry = conf_sums.entry(fdi).or_insert((0.0, 0));
+            entry.0 += prob;
+            entry.1 += 1;
+        }
     }
 
+    let mut tooth_confidences: Vec<(u8, f32)> = conf_sums
+        .into_iter()
+        .map(|(fdi, (sum, count))| (fdi, (sum / count.max(1) as f64) as f32))
+        .collect();
+    tooth_confidences.sort_by_key(|&(fdi, _)| fdi);
+
     let tri_labels = propagate_and_smooth_labels(mesh, &sampled.centroids, &sampled_labels, 2);
-    Ok(MeshSegmentation::from_triangle_labels(mesh, tri_labels))
+    Ok(MeshSegmentation::from_triangle_labels_with_confidences(
+        mesh,
+        tri_labels,
+        tooth_confidences,
+    ))
 }

@@ -1,7 +1,7 @@
 use eframe::egui::{self, Align, Layout, RichText, Ui, Vec2};
 
 use crate::state::WorkspaceMode;
-use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, TEXT_MUTED};
+use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, TEXT_MUTED};
 
 use super::{OrthoCraftApp, card_frame};
 
@@ -746,6 +746,36 @@ impl OrthoCraftApp {
                             .changed()
                         {
                             prefs_changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Logo PDF:").size(11.0).color(TEXT_MUTED));
+                        if ui.small_button("Seleccionar PNG/JPG…").clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title("Seleccionar logo clínico (PNG / JPG)")
+                                .add_filter("Imagen", &["png", "PNG", "jpg", "JPG", "jpeg", "JPEG"])
+                                .pick_file()
+                        {
+                            self.state.clinic_logo_path = path.display().to_string();
+                            self.state.clinic_logo_cache = None;
+                            prefs_changed = true;
+                        }
+                        if !self.state.clinic_logo_path.trim().is_empty() {
+                            let fname = std::path::Path::new(&self.state.clinic_logo_path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("logo");
+                            ui.label(RichText::new(fname).size(10.5).color(ACCENT_TEAL));
+                            if ui
+                                .small_button(RichText::new("Quitar").color(TEXT_MUTED))
+                                .clicked()
+                            {
+                                self.state.clinic_logo_path.clear();
+                                self.state.clinic_logo_cache = None;
+                                prefs_changed = true;
+                            }
+                        } else {
+                            ui.label(RichText::new("Sin logo").size(10.5).color(TEXT_MUTED));
                         }
                     });
                     if prefs_changed {

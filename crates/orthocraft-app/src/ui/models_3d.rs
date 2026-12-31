@@ -1559,14 +1559,20 @@ impl OrthoCraftApp {
 
             ui.add_space(8.0);
 
-            // Detected tooth widths & send to Bolton
-            let Some((widths, ant6, ov12)) = self
+            // Detected tooth widths, ONNX softmax confidence, fragmentation QA & send to Bolton
+            let Some((widths, conf_map, face_map, ant6, ov12)) = self
                 .state
                 .arch(kind)
                 .and_then(|a| a.segmentation.as_ref())
                 .map(|seg| {
+                    let cmap: std::collections::HashMap<u8, f32> =
+                        seg.tooth_confidences.iter().copied().collect();
+                    let fmap: std::collections::HashMap<u8, usize> =
+                        seg.tooth_face_counts.iter().copied().collect();
                     (
                         seg.tooth_widths_mm.clone(),
+                        cmap,
+                        fmap,
                         seg.anterior_6_sum_mm(kind),
                         seg.overall_12_sum_mm(kind),
                     )
@@ -1574,10 +1580,29 @@ impl OrthoCraftApp {
             else {
                 return;
             };
-            let outliers: Vec<u8> = widths
+            let review_items: Vec<(u8, String)> = widths
                 .iter()
-                .filter(|&&(_, w)| !(4.0..=13.5).contains(&w))
-                .map(|&(fdi, _)| fdi)
+                .filter_map(|&(fdi, w)| {
+                    let mut reasons = Vec::new();
+                    if !(4.0..=13.5).contains(&w) {
+                        reasons.push("ancho M–D atípico".to_string());
+                    }
+                    if let Some(&c) = conf_map.get(&fdi)
+                        && c < 0.58
+                    {
+                        reasons.push(format!("confianza {:.0}%", c * 100.0));
+                    }
+                    if let Some(&fc) = face_map.get(&fdi)
+                        && fc < 30
+                    {
+                        reasons.push(format!("fragmento {fc} caras"));
+                    }
+                    if reasons.is_empty() {
+                        None
+                    } else {
+                        Some((fdi, reasons.join(", ")))
+                    }
+                })
                 .collect();
 
             card_frame(ui, |ui| {
@@ -1598,43 +1623,62 @@ impl OrthoCraftApp {
                         .size(11.5)
                         .color(ACCENT_TEAL),
                 );
-                if !outliers.is_empty() {
-                    let list = outliers
-                        .iter()
-                        .map(u8::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ");
+                if widths.len() < 10 {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "⚠ Arcada incompleta ({} coronas detectadas; esperado ≥ 10–12).",
+                            widths.len()
+                        ))
+                        .size(10.5)
+                        .color(ACCENT_AMBER),
+                    );
+                }
+                if !review_items.is_empty() {
                     ui.add_space(3.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "⚠ Ancho M–D atípico (<4,0 o >13,5 mm) en FDI [{list}]: revisa con Pincel FDI."
-                            ))
+                    ui.label(
+                        RichText::new("⚠ Coronas por revisar (clic para activar Pincel FDI):")
                             .size(10.5)
                             .color(ACCENT_AMBER),
-                        );
-                        if let Some(&first_fdi) = outliers.first()
-                            && ui.small_button(format!("Corregir FDI {first_fdi}")).clicked()
-                        {
-                            self.state.seg_brush_label = first_fdi;
-                            self.state.tool_mode = ToolMode::PaintToothLabel;
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (fdi, reason) in &review_items {
+                            if ui
+                                .small_button(
+                                    RichText::new(format!("Revisar FDI {fdi}")).color(ACCENT_AMBER),
+                                )
+                                .on_hover_text(reason)
+                                .clicked()
+                            {
+                                self.state.seg_brush_label = *fdi;
+                                self.state.tool_mode = ToolMode::PaintToothLabel;
+                            }
                         }
                     });
                 }
                 ui.separator();
                 egui::Grid::new("fdi_widths_grid")
                     .num_columns(2)
-                    .spacing([16.0, 2.0])
+                    .spacing([14.0, 2.0])
                     .show(ui, |ui| {
                         for chunk in widths.chunks(2) {
                             for &(fdi, w) in chunk {
-                                let is_outlier = !(4.0..=13.5).contains(&w);
-                                let lbl = if is_outlier {
-                                    RichText::new(format!("FDI {fdi}: {w:.1} mm ⚠"))
-                                        .size(11.0)
-                                        .color(ACCENT_AMBER)
+                                let conf = conf_map.get(&fdi).copied();
+                                let faces = face_map.get(&fdi).copied().unwrap_or(usize::MAX);
+                                let flagged = !(4.0..=13.5).contains(&w)
+                                    || conf.is_some_and(|c| c < 0.58)
+                                    || faces < 30;
+                                let conf_str = conf
+                                    .map(|c| format!(" ({:.0}%)", c * 100.0))
+                                    .unwrap_or_default();
+                                let text = format!(
+                                    "FDI {fdi}: {w:.1} mm{conf_str}{}",
+                                    if flagged { " ⚠" } else { "" }
+                                );
+                                let lbl = if flagged {
+                                    RichText::new(text).size(10.8).color(ACCENT_AMBER)
                                 } else {
-                                    RichText::new(format!("FDI {fdi}: {w:.1} mm")).size(11.0)
+                                    RichText::new(text).size(10.8)
                                 };
                                 ui.label(lbl);
                             }

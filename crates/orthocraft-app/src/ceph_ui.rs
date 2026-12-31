@@ -296,6 +296,15 @@ pub struct CephUiState {
     pub draft_custom_has_norm: bool,
     pub draft_custom_mean: f64,
     pub draft_custom_sd: f64,
+    // Radiograph image quality check (CephX-style pre-flight warning)
+    pub image_quality_warnings: Vec<String>,
+    pub quality_warning_dismissed: bool,
+    // Composable report configuration (persisted in preferences.json except clinical notes)
+    pub export_panels: Vec<(CephPanel, bool)>,
+    pub export_include_profilogram: bool,
+    pub export_include_custom: bool,
+    pub export_clinical_notes: String,
+    pub export_prefs_changed: bool,
 }
 
 pub fn default_cepha29_model_path() -> PathBuf {
@@ -360,6 +369,13 @@ impl Default for CephUiState {
             draft_custom_has_norm: false,
             draft_custom_mean: 0.0,
             draft_custom_sd: 2.0,
+            image_quality_warnings: Vec::new(),
+            quality_warning_dismissed: false,
+            export_panels: CephPanel::ALL.into_iter().map(|p| (p, true)).collect(),
+            export_include_profilogram: true,
+            export_include_custom: true,
+            export_clinical_notes: String::new(),
+            export_prefs_changed: false,
         }
     }
 }
@@ -462,6 +478,8 @@ impl CephUiState {
         self.texture = None;
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
+        self.image_quality_warnings.clear();
+        self.quality_warning_dismissed = false;
     }
 
     pub fn clear_case(&mut self) {
@@ -487,6 +505,7 @@ impl CephUiState {
         self.vto = VtoSimState::default();
         self.vto_plans.clear();
         self.vto_compare_idx = None;
+        self.export_clinical_notes.clear();
     }
 
     pub fn can_undo(&self) -> bool {
@@ -539,6 +558,9 @@ impl CephUiState {
             Ok(dyn_img) => {
                 let rgba = dyn_img.to_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];
+                self.image_quality_warnings =
+                    evaluate_radiograph_quality(size[0], size[1], rgba.as_raw());
+                self.quality_warning_dismissed = false;
                 let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
                 let tex = ctx.load_texture("ceph_radiograph", color_img, TextureOptions::LINEAR);
                 self.texture = Some(tex);
@@ -948,14 +970,69 @@ pub fn draw_ceph_side_panel(
                     }
                 });
 
-                // Concise 1-line anatomical placement hint for active landmark
+                // Pre-flight radiograph quality alert (resolution / contrast / clipping)
+                if !ceph.image_quality_warnings.is_empty() && !ceph.quality_warning_dismissed {
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 24))
+                        .stroke(Stroke::new(1.0, ACCENT_AMBER))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("⚠ Calidad de imagen")
+                                        .strong()
+                                        .size(10.5)
+                                        .color(ACCENT_AMBER),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Ocultar").clicked() {
+                                            ceph.quality_warning_dismissed = true;
+                                        }
+                                    },
+                                );
+                            });
+                            for w in &ceph.image_quality_warnings {
+                                ui.label(RichText::new(format!("• {w}")).size(10.0).color(ACCENT_AMBER));
+                            }
+                        });
+                }
+
+                // 2D vector craniofacial schematic + concise anatomical guide for active landmark
                 if let Some(active_id) = ceph.active_landmark {
                     let info = active_id.info();
-                    ui.label(
-                        RichText::new(format!("📍 {}: {}", info.code, info.guide))
-                            .size(10.5)
-                            .color(ACCENT_TEAL),
-                    );
+                    let placed_pt = ceph.points.contains_key(&active_id);
+                    let conf_opt = ceph.confidences.get(&active_id).copied();
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        draw_landmark_schematic_2d(ui, active_id);
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!("{} — {}", info.code, info.name))
+                                    .strong()
+                                    .size(11.0)
+                                    .color(ACCENT_AMBER),
+                            );
+                            ui.label(RichText::new(info.guide).size(10.2).color(ACCENT_TEAL));
+                            let status_txt = if placed_pt {
+                                if let Some(c) = conf_opt {
+                                    format!("✓ Marcado (IA {:.0}%)", c * 100.0)
+                                } else {
+                                    "✓ Marcado (manual)".to_string()
+                                }
+                            } else {
+                                "Pendiente de marcar en la radiografía".to_string()
+                            };
+                            ui.label(
+                                RichText::new(status_txt)
+                                    .size(9.8)
+                                    .color(if placed_pt { ACCENT_EMERALD } else { TEXT_MUTED }),
+                            );
+                        });
+                    });
                 }
 
                 // Explicit AI low-confidence alert banner with 1-click jump to review with loupe
@@ -1302,7 +1379,7 @@ pub fn draw_ceph_side_panel(
             },
         );
 
-        // 4. Export Markdown / PDF
+        // 4. Export Markdown / PDF (Composable report builder)
         inspector_section(
             ui,
             "ceph_sec_export",
@@ -1310,6 +1387,71 @@ pub fn draw_ceph_side_panel(
             Some(("MD · PDF", TEXT_MUTED)),
             false,
             |ui| {
+                egui::CollapsingHeader::new(
+                    RichText::new("Componer bloques del informe").size(11.5),
+                )
+                .id_salt("ceph_export_composer")
+                .default_open(false)
+                .show(ui, |ui| {
+                    let mut move_swap: Option<(usize, usize)> = None;
+                    let len = ceph.export_panels.len();
+                    for idx in 0..len {
+                        let (panel, ref mut enabled) = ceph.export_panels[idx];
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(enabled, panel.title()).changed() {
+                                ceph.export_prefs_changed = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add_enabled(idx + 1 < len, egui::Button::new("↓").small())
+                                        .clicked()
+                                    {
+                                        move_swap = Some((idx, idx + 1));
+                                    }
+                                    if ui
+                                        .add_enabled(idx > 0, egui::Button::new("↑").small())
+                                        .clicked()
+                                    {
+                                        move_swap = Some((idx, idx - 1));
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    if let Some((a, b)) = move_swap {
+                        ceph.export_panels.swap(a, b);
+                        ceph.export_prefs_changed = true;
+                    }
+                    ui.separator();
+                    if ui
+                        .checkbox(
+                            &mut ceph.export_include_profilogram,
+                            "Incluir Profilograma gráfico (DE)",
+                        )
+                        .changed()
+                    {
+                        ceph.export_prefs_changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut ceph.export_include_custom,
+                            "Incluir Mi Análisis Personalizado",
+                        )
+                        .changed()
+                    {
+                        ceph.export_prefs_changed = true;
+                    }
+                    ui.add_space(3.0);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut ceph.export_clinical_notes)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Notas clínicas / diagnóstico para el informe (opcional)…"),
+                    );
+                });
+                ui.add_space(4.0);
                 if ceph.show_xi_warning {
                     ui.label(
                         RichText::new("Falta marcar Xi (necesario para Altura facial inf. y Arco mandibular). Pulsa de nuevo para exportar igual.")
@@ -1317,8 +1459,15 @@ pub fn draw_ceph_side_panel(
                             .color(ACCENT_AMBER),
                     );
                 }
+                let has_any_block = ceph.export_panels.iter().any(|&(_, en)| en)
+                    || ceph.export_include_profilogram
+                    || (ceph.export_include_custom && !ceph.custom_defs.is_empty())
+                    || !ceph.export_clinical_notes.trim().is_empty();
                 ui.horizontal(|ui| {
-                    if ui.button("Markdown (.md)…").clicked() {
+                    if ui
+                        .add_enabled(has_any_block, egui::Button::new("Markdown (.md)…"))
+                        .clicked()
+                    {
                         if !ceph.points.contains_key(&LandmarkId::Xi) && !ceph.show_xi_warning {
                             ceph.show_xi_warning = true;
                             ceph.active_landmark = Some(LandmarkId::Xi);
@@ -1346,7 +1495,10 @@ pub fn draw_ceph_side_panel(
                             }
                         }
                     }
-                    if ui.button("PDF (.pdf)…").clicked() {
+                    if ui
+                        .add_enabled(has_any_block, egui::Button::new("PDF (.pdf)…"))
+                        .clicked()
+                    {
                         if !ceph.points.contains_key(&LandmarkId::Xi) && !ceph.show_xi_warning {
                             ceph.show_xi_warning = true;
                             ceph.active_landmark = Some(LandmarkId::Xi);
@@ -2495,9 +2647,255 @@ pub fn draw_ceph_workspace(ui: &mut Ui, ceph: &mut CephUiState) {
     }
 }
 
+/// Evaluates basic pre-flight image quality of a lateral cephalogram before AI/manual tracing.
+pub fn evaluate_radiograph_quality(width: usize, height: usize, rgba: &[u8]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if width.min(height) < 600 {
+        warnings.push(format!(
+            "Resolución baja ({width}×{height} px; se recomienda ≥ 800 px para trazado preciso)."
+        ));
+    }
+
+    let pixel_count = (rgba.len() / 4).min(width.saturating_mul(height));
+    if pixel_count == 0 {
+        return warnings;
+    }
+    let step = (pixel_count / 8192).max(1);
+    let mut hist = [0usize; 256];
+    let mut sampled = 0usize;
+    let mut clipped = 0usize;
+
+    let mut i = 0usize;
+    while i < pixel_count {
+        let base = i * 4;
+        let r = rgba[base] as f32;
+        let g = rgba[base + 1] as f32;
+        let b = rgba[base + 2] as f32;
+        let luma = (0.299 * r + 0.587 * g + 0.114 * b)
+            .round()
+            .clamp(0.0, 255.0) as usize;
+        hist[luma] += 1;
+        if luma <= 3 || luma >= 252 {
+            clipped += 1;
+        }
+        sampled += 1;
+        i += step;
+    }
+
+    if sampled > 0 {
+        let target_p05 = (sampled as f64 * 0.05) as usize;
+        let target_p95 = (sampled as f64 * 0.95) as usize;
+        let mut acc = 0usize;
+        let mut p05 = 0usize;
+        let mut p95 = 255usize;
+        for (bin, &cnt) in hist.iter().enumerate() {
+            let prev = acc;
+            acc += cnt;
+            if prev <= target_p05 && acc >= target_p05 {
+                p05 = bin;
+            }
+            if prev <= target_p95 && acc >= target_p95 {
+                p95 = bin;
+                break;
+            }
+        }
+        if p95.saturating_sub(p05) < 45 {
+            warnings.push(
+                "Bajo contraste dinámico (rango P5–P95 < 45 niveles); verifica ventana/exposición antes de usar CEPHA29.".to_string(),
+            );
+        }
+        if (clipped as f64 / sampled as f64) > 0.45 {
+            warnings.push(
+                "Exposición extrema (>45% de píxeles saturados en negro o blanco); posibles bordes anatómicos lavados.".to_string(),
+            );
+        }
+    }
+
+    warnings
+}
+
+/// Draws a pure-vector 2D craniofacial lateral schematic (`104×104 px`) highlighting `active`.
+fn draw_landmark_schematic_2d(ui: &mut Ui, active: LandmarkId) {
+    let pal = crate::theme::palette(ui.ctx());
+    let size = Vec2::new(104.0, 104.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, CornerRadius::same(6), pal.bg_card);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, pal.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    let to_pos = |u: f32, v: f32| -> Pos2 {
+        Pos2::new(
+            rect.left() + u * rect.width(),
+            rect.top() + v * rect.height(),
+        )
+    };
+    let stroke_bone = Stroke::new(1.15, pal.text_muted.gamma_multiply(0.85));
+    let stroke_soft = Stroke::new(1.0, ACCENT_TEAL.gamma_multiply(0.45));
+    let stroke_dental = Stroke::new(1.15, Color32::from_rgb(205, 222, 232).gamma_multiply(0.75));
+
+    let draw_poly = |pts: &[[f32; 2]], stroke: Stroke| {
+        let mapped: Vec<Pos2> = pts.iter().map(|p| to_pos(p[0], p[1])).collect();
+        painter.add(egui::Shape::line(mapped, stroke));
+    };
+
+    // Cranial vault & cranial base (Po - Ba - S - N)
+    draw_poly(
+        &[
+            [0.14, 0.48],
+            [0.13, 0.31],
+            [0.24, 0.16],
+            [0.44, 0.11],
+            [0.62, 0.14],
+            [0.72, 0.22],
+            [0.74, 0.28],
+        ],
+        stroke_bone,
+    );
+    draw_poly(&[[0.23, 0.54], [0.38, 0.36], [0.74, 0.28]], stroke_bone);
+    // Sella turca cup & orbit contour
+    draw_poly(
+        &[[0.35, 0.34], [0.36, 0.39], [0.40, 0.39], [0.41, 0.34]],
+        stroke_bone,
+    );
+    draw_poly(
+        &[
+            [0.61, 0.31],
+            [0.69, 0.32],
+            [0.68, 0.40],
+            [0.61, 0.39],
+            [0.61, 0.31],
+        ],
+        stroke_bone,
+    );
+    // Maxilla (PNS - ANS - A)
+    draw_poly(
+        &[
+            [0.45, 0.46],
+            [0.47, 0.56],
+            [0.77, 0.56],
+            [0.74, 0.60],
+            [0.75, 0.64],
+        ],
+        stroke_bone,
+    );
+    // Mandible (Co - Ar - Go - Me - Gn - Pog - Pm - B)
+    draw_poly(
+        &[
+            [0.28, 0.46],
+            [0.27, 0.51],
+            [0.31, 0.74],
+            [0.54, 0.86],
+            [0.66, 0.90],
+            [0.71, 0.89],
+            [0.73, 0.85],
+            [0.72, 0.81],
+            [0.71, 0.77],
+            [0.72, 0.72],
+        ],
+        stroke_bone,
+    );
+    // Ramus anterior border to coronoid
+    draw_poly(
+        &[[0.28, 0.46], [0.39, 0.49], [0.42, 0.66], [0.62, 0.73]],
+        stroke_bone,
+    );
+    // Dental (U1, L1, U6)
+    draw_poly(&[[0.69, 0.59], [0.76, 0.68]], stroke_dental);
+    draw_poly(&[[0.68, 0.77], [0.74, 0.67]], stroke_dental);
+    painter.circle_stroke(to_pos(0.55, 0.64), 3.0, stroke_dental);
+    // Soft-tissue profile
+    draw_poly(
+        &[
+            [0.77, 0.25],
+            [0.80, 0.38],
+            [0.90, 0.51],
+            [0.82, 0.57],
+            [0.85, 0.64],
+            [0.81, 0.68],
+            [0.83, 0.72],
+            [0.79, 0.79],
+            [0.81, 0.85],
+            [0.73, 0.94],
+        ],
+        stroke_soft,
+    );
+
+    // Subtle reference dots for all 28 landmarks
+    for info in ALL_LANDMARKS {
+        let p = to_pos(info.schematic_uv[0], info.schematic_uv[1]);
+        painter.circle_filled(p, 1.4, pal.text_muted.gamma_multiply(0.55));
+    }
+
+    // Highlight active landmark with amber target ring + crosshair + code label
+    let info = active.info();
+    let target = to_pos(info.schematic_uv[0], info.schematic_uv[1]);
+    painter.circle_filled(
+        target,
+        7.0,
+        Color32::from_rgba_unmultiplied(245, 158, 11, 48),
+    );
+    painter.circle_stroke(target, 6.2, Stroke::new(1.5, ACCENT_AMBER));
+    painter.line_segment(
+        [
+            Pos2::new(target.x - 9.0, target.y),
+            Pos2::new(target.x + 9.0, target.y),
+        ],
+        Stroke::new(0.8, ACCENT_AMBER.gamma_multiply(0.85)),
+    );
+    painter.line_segment(
+        [
+            Pos2::new(target.x, target.y - 9.0),
+            Pos2::new(target.x, target.y + 9.0),
+        ],
+        Stroke::new(0.8, ACCENT_AMBER.gamma_multiply(0.85)),
+    );
+    painter.circle_filled(target, 2.5, ACCENT_AMBER);
+
+    painter.text(
+        Pos2::new(rect.left() + 5.0, rect.top() + 4.0),
+        egui::Align2::LEFT_TOP,
+        info.code,
+        FontId::proportional(9.5),
+        ACCENT_AMBER,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radiograph_quality_flags_low_res_and_low_contrast() {
+        // Low resolution + flat mid-gray image
+        let low = vec![128u8; 400 * 300 * 4];
+        let warnings = evaluate_radiograph_quality(400, 300, &low);
+        assert!(warnings.iter().any(|w| w.contains("Resolución baja")));
+        assert!(warnings.iter().any(|w| w.contains("Bajo contraste")));
+
+        // Good resolution + wide contrast gradient
+        let (w, h) = (800usize, 800usize);
+        let mut good = vec![255u8; w * h * 4];
+        for y in 0..h {
+            let v = ((y * 230) / h + 12) as u8;
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                good[idx] = v;
+                good[idx + 1] = v;
+                good[idx + 2] = v;
+            }
+        }
+        let ok_warnings = evaluate_radiograph_quality(w, h, &good);
+        assert!(
+            ok_warnings.is_empty(),
+            "unexpected warnings: {ok_warnings:?}"
+        );
+    }
 
     #[test]
     fn two_point_similarity_aligns_soft_tissue_prn_and_pog() {

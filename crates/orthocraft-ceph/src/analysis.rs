@@ -37,6 +37,31 @@ impl CephPanel {
         }
     }
 
+    pub fn as_id(self) -> &'static str {
+        match self {
+            Self::Steiner => "steiner",
+            Self::Ricketts => "ricketts",
+            Self::PalatalAndSoftTissue => "palatal_soft",
+            Self::BjorkJarabak => "bjork_jarabak",
+            Self::McNamara => "mcnamara",
+            Self::TweedAndWits => "tweed_wits",
+            Self::DownsAndKim => "downs_kim",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "steiner" => Some(Self::Steiner),
+            "ricketts" => Some(Self::Ricketts),
+            "palatal_soft" => Some(Self::PalatalAndSoftTissue),
+            "bjork_jarabak" => Some(Self::BjorkJarabak),
+            "mcnamara" => Some(Self::McNamara),
+            "tweed_wits" => Some(Self::TweedAndWits),
+            "downs_kim" => Some(Self::DownsAndKim),
+            _ => None,
+        }
+    }
+
     pub fn required_landmarks(self) -> &'static [LandmarkId] {
         use LandmarkId::*;
         match self {

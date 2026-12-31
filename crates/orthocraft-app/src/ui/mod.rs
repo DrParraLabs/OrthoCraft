@@ -108,6 +108,7 @@ impl eframe::App for OrthoCraftApp {
                 .show(ui, |ui| match self.state.workspace_mode {
                     WorkspaceMode::Models3D => self.draw_side_panel(ui),
                     WorkspaceMode::Cephalometry2D => {
+                        let clinic_logo = self.state.cached_clinic_logo();
                         let profile_photo = self
                             .state
                             .photos_ui
@@ -134,24 +135,37 @@ impl eframe::App for OrthoCraftApp {
                             .and_then(|vid| self.state.visits_cache.iter().find(|v| v.id == vid))
                             .map(|v| (v.label.clone(), v.date_iso.clone()))
                             .unwrap_or_else(|| (String::new(), format!("{ty:04}-{tm:02}-{td:02}")));
-                        let custom_metrics = self
+                        let custom_metrics = if self.state.ceph_ui.export_include_custom {
+                            self.state
+                                .ceph_ui
+                                .custom_defs
+                                .iter()
+                                .map(|def| {
+                                    (
+                                        def.name.clone(),
+                                        orthocraft_ceph::evaluate_custom_metric(
+                                            def,
+                                            &self.state.ceph_ui.points,
+                                            self.state.ceph_ui.calibration,
+                                        ),
+                                        def.kind.unit(),
+                                        def.norm,
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let enabled_panels: Vec<orthocraft_ceph::CephPanel> = self
                             .state
                             .ceph_ui
-                            .custom_defs
+                            .export_panels
                             .iter()
-                            .map(|def| {
-                                (
-                                    def.name.clone(),
-                                    orthocraft_ceph::evaluate_custom_metric(
-                                        def,
-                                        &self.state.ceph_ui.points,
-                                        self.state.ceph_ui.calibration,
-                                    ),
-                                    def.kind.unit(),
-                                    def.norm,
-                                )
-                            })
+                            .filter_map(|&(panel, enabled)| enabled.then_some(panel))
                             .collect();
+                        let clinic_logo_markdown_path =
+                            (!self.state.clinic_logo_path.trim().is_empty())
+                                .then(|| self.state.clinic_logo_path.trim().to_string());
                         let report_header = orthocraft_ceph::CephReportHeader {
                             clinic_name: self.state.clinic_name.clone(),
                             doctor_name: self.state.doctor_name.clone(),
@@ -159,6 +173,11 @@ impl eframe::App for OrthoCraftApp {
                             visit_label,
                             date_iso,
                             custom_metrics,
+                            enabled_panels: Some(enabled_panels),
+                            include_profilogram: self.state.ceph_ui.export_include_profilogram,
+                            clinical_notes: self.state.ceph_ui.export_clinical_notes.clone(),
+                            clinic_logo,
+                            clinic_logo_markdown_path,
                         };
                         draw_radiographs_side_panel(
                             ui,
@@ -168,6 +187,10 @@ impl eframe::App for OrthoCraftApp {
                             &saved_visits,
                             &report_header,
                         );
+                        if self.state.ceph_ui.export_prefs_changed {
+                            self.state.ceph_ui.export_prefs_changed = false;
+                            self.state.save_user_preferences();
+                        }
                         if let Some(vid) = self.state.ceph_ui.superimpose_load_request.take()
                             && let Some(ref vault) = self.state.vault
                             && let Ok(snap) = vault.load_visit_snapshot(vid)

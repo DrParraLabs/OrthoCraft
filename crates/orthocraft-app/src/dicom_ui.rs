@@ -11,7 +11,7 @@ use orthocraft_dicom::{
     compute_airway_analysis, estimate_auto_arch_curve_at_z_mm, eval_catmull_rom_2d,
     extract_cbct_surface_points, generate_demo_cbct, load_dicom_path,
     panoramic_curve_point_and_normal, project_xy_onto_panoramic_curve, raycast_volume_3d_mm,
-    reconstruct_cross_section_rgba, reconstruct_panoramic_rgba, render_mpr_slice_rgba,
+    reconstruct_cross_section_tilted_rgba, reconstruct_panoramic_rgba, render_mpr_slice_rgba,
     render_volume_3d_rgba,
 };
 use orthocraft_render::{VolumeRenderParams, VolumeViewportCallback, remove_volume, upload_volume};
@@ -206,6 +206,8 @@ pub struct DicomUiState {
     pub clip_max: [f32; 3],
     pub cross_pos_frac: f64,
     pub cross_width_mm: f64,
+    /// Cross-section obliquity tilt rotated around the arch tangent, clamped to ±30°.
+    pub cross_tilt_deg: f64,
     pub airway_result: Option<AirwayAnalysis>,
     pub tool_mode: DicomToolMode,
     pub pending_measure: Option<DicomMeasure2D>,
@@ -275,6 +277,7 @@ impl Default for DicomUiState {
             clip_max: [1.0, 1.0, 1.0],
             cross_pos_frac: 0.5,
             cross_width_mm: 24.0,
+            cross_tilt_deg: 0.0,
             airway_result: None,
             tool_mode: DicomToolMode::Navigate,
             pending_measure: None,
@@ -329,6 +332,7 @@ impl DicomUiState {
         self.maximized_quadrant = None;
         self.clip_min = [0.0, 0.0, 0.0];
         self.clip_max = [1.0, 1.0, 1.0];
+        self.cross_tilt_deg = 0.0;
         self.airway_result = None;
         self.pending_measure = None;
         self.measurements.clear();
@@ -623,11 +627,12 @@ impl DicomUiState {
             self.dirty_pano = false;
         }
         if self.dirty_cross {
-            let (w, h, rgba) = reconstruct_cross_section_rgba(
+            let (w, h, rgba) = reconstruct_cross_section_tilted_rgba(
                 vol,
                 &self.arch_curve_mm,
                 self.cross_pos_frac,
                 self.cross_width_mm,
+                self.cross_tilt_deg,
                 self.window_width,
                 self.window_level,
             );
@@ -658,6 +663,153 @@ impl DicomUiState {
             self.tex_vol3d = Some(ctx.load_texture("cbct_vol3d", img, TextureOptions::LINEAR));
             self.dirty_vol3d = false;
         }
+    }
+}
+
+/// Ordered 16-position FDI odontogram along the panoramic arch curve
+/// (`right posterior -> midline -> left posterior`), pairing upper and lower homologues.
+pub const CBCT_ODONTOGRAM_16: [(u8, u8, f64); 16] = [
+    (18, 48, 0.04),
+    (17, 47, 0.10),
+    (16, 46, 0.16),
+    (15, 45, 0.22),
+    (14, 44, 0.28),
+    (13, 43, 0.34),
+    (12, 42, 0.40),
+    (11, 41, 0.46),
+    (21, 31, 0.54),
+    (22, 32, 0.60),
+    (23, 33, 0.66),
+    (24, 34, 0.72),
+    (25, 35, 0.78),
+    (26, 36, 0.84),
+    (27, 37, 0.90),
+    (28, 38, 0.96),
+];
+
+/// Interactive 16-tooth visual FDI odontogram strip that highlights the tooth nearest
+/// `dicom.cross_pos_frac` and jumps synchronized MPR + cross-section slices on click.
+fn draw_cbct_odontogram_strip(ui: &mut Ui, dicom: &mut DicomUiState) {
+    let pal = crate::theme::palette(ui.ctx());
+    let avail_w = ui.available_width().max(220.0);
+    let height = 44.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, height), Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, CornerRadius::same(6), pal.bg_card);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(6),
+        Stroke::new(1.0, pal.border_subtle),
+        egui::StrokeKind::Inside,
+    );
+
+    let cell_w = rect.width() / 16.0;
+    let midline_x = rect.left() + cell_w * 8.0;
+    painter.line_segment(
+        [
+            Pos2::new(midline_x, rect.top() + 3.0),
+            Pos2::new(midline_x, rect.bottom() - 3.0),
+        ],
+        Stroke::new(1.0, ACCENT_TEAL.gamma_multiply(0.55)),
+    );
+
+    let nearest_idx = CBCT_ODONTOGRAM_16
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (a.2 - dicom.cross_pos_frac)
+                .abs()
+                .total_cmp(&(b.2 - dicom.cross_pos_frac).abs())
+        })
+        .map(|(i, _)| i);
+
+    let mut clicked_tooth: Option<(u8, u8, f64)> = None;
+    for (i, &(sup, inf, frac)) in CBCT_ODONTOGRAM_16.iter().enumerate() {
+        let cell = Rect::from_min_size(
+            Pos2::new(rect.left() + i as f32 * cell_w, rect.top()),
+            Vec2::new(cell_w, rect.height()),
+        );
+        let resp = ui.interact(
+            cell,
+            ui.scope_id().with(("cbct_odo_cell", sup)),
+            Sense::click(),
+        );
+        let active = nearest_idx == Some(i) && (dicom.cross_pos_frac - frac).abs() <= 0.06;
+        let hovered = resp.hovered();
+
+        let crown_h = match sup % 10 {
+            6..=8 => 17.0,
+            4..=5 => 15.0,
+            3 => 16.0,
+            _ => 14.0,
+        };
+        let crown_w = (cell_w - 2.6).max(6.0);
+        let crown_rect = Rect::from_center_size(
+            Pos2::new(cell.center().x, rect.top() + 18.0),
+            Vec2::new(crown_w, crown_h),
+        );
+        let fill = if active {
+            Color32::from_rgba_unmultiplied(16, 185, 129, 95)
+        } else if hovered {
+            Color32::from_rgba_unmultiplied(56, 189, 248, 65)
+        } else {
+            Color32::from_rgba_unmultiplied(203, 213, 225, 32)
+        };
+        let border = if active {
+            Stroke::new(1.3, ACCENT_EMERALD)
+        } else if hovered {
+            Stroke::new(1.1, ACCENT_TEAL)
+        } else {
+            Stroke::new(0.7, pal.border_subtle)
+        };
+        let radius = if sup % 10 == 3 { 4 } else { 3 };
+        painter.rect_filled(crown_rect, CornerRadius::same(radius), fill);
+        painter.rect_stroke(
+            crown_rect,
+            CornerRadius::same(radius),
+            border,
+            egui::StrokeKind::Inside,
+        );
+
+        let txt_col = if active {
+            ACCENT_EMERALD
+        } else if hovered {
+            Color32::WHITE
+        } else {
+            pal.text_muted
+        };
+        painter.text(
+            crown_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("{sup}"),
+            egui::FontId::proportional(if cell_w >= 17.0 { 8.0 } else { 6.8 }),
+            txt_col,
+        );
+        painter.text(
+            Pos2::new(cell.center().x, rect.bottom() - 6.5),
+            egui::Align2::CENTER_CENTER,
+            format!("{inf}"),
+            egui::FontId::proportional(if cell_w >= 17.0 { 6.8 } else { 5.8 }),
+            pal.text_muted.gamma_multiply(0.7),
+        );
+
+        if resp
+            .on_hover_text(format!(
+                "FDI {sup} / {inf} — Clic para centrar cortes MPR y transversal"
+            ))
+            .clicked()
+        {
+            clicked_tooth = Some((sup, inf, frac));
+        }
+    }
+
+    if let Some((sup, inf, frac)) = clicked_tooth {
+        dicom.jump_to_arch_fraction(frac);
+        dicom.status = Some(format!(
+            "Pieza FDI {sup}/{inf} centrada en MPR y corte transversal"
+        ));
+        dicom.status_is_error = false;
     }
 }
 
@@ -924,25 +1076,11 @@ pub fn draw_dicom_side_panel(
                     }
                     ui.separator();
                     ui.label(
-                        RichText::new("Ir a sector dental (FDI):")
+                        RichText::new("Odontograma FDI (clic para centrar MPR y corte):")
                             .size(10.5)
                             .color(TEXT_MUTED),
                     );
-                    ui.horizontal_wrapped(|ui| {
-                        for (lbl, frac) in [
-                            ("18-17", 0.08),
-                            ("16-14", 0.22),
-                            ("13", 0.36),
-                            ("11-21", 0.50),
-                            ("23", 0.64),
-                            ("24-26", 0.78),
-                            ("27-28", 0.92),
-                        ] {
-                            if ui.small_button(lbl).clicked() {
-                                dicom.jump_to_arch_fraction(frac);
-                            }
-                        }
-                    });
+                    draw_cbct_odontogram_strip(ui, dicom);
                 },
             );
 
@@ -1088,21 +1226,8 @@ pub fn draw_dicom_side_panel(
                 None,
                 false,
                 |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for (lbl, frac) in [
-                            ("18-17", 0.08),
-                            ("16-14", 0.22),
-                            ("13", 0.36),
-                            ("11-21", 0.50),
-                            ("23", 0.64),
-                            ("24-26", 0.78),
-                            ("27-28", 0.92),
-                        ] {
-                            if ui.small_button(lbl).clicked() {
-                                dicom.jump_to_arch_fraction(frac);
-                            }
-                        }
-                    });
+                    draw_cbct_odontogram_strip(ui, dicom);
+                    ui.add_space(2.0);
                     if ui
                         .add(
                             egui::Slider::new(&mut dicom.cross_pos_frac, 0.0..=1.0)
@@ -1123,6 +1248,26 @@ pub fn draw_dicom_side_panel(
                     {
                         dicom.dirty_cross = true;
                     }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut dicom.cross_tilt_deg,
+                                    -orthocraft_dicom::MAX_CROSS_SECTION_TILT_DEG
+                                        ..=orthocraft_dicom::MAX_CROSS_SECTION_TILT_DEG,
+                                )
+                                .text("Inclinación")
+                                .suffix("°"),
+                            )
+                            .changed()
+                        {
+                            dicom.dirty_cross = true;
+                        }
+                        if dicom.cross_tilt_deg.abs() > 0.1 && ui.small_button("0°").clicked() {
+                            dicom.cross_tilt_deg = 0.0;
+                            dicom.dirty_cross = true;
+                        }
+                    });
                     if let Some(ref tex) = dicom.tex_cross {
                         let avail_w = ui.available_width().clamp(120.0, 260.0);
                         let sz = tex.resolution_vec2();

@@ -25,8 +25,8 @@ pub use detector::{
 };
 pub use evidence::{ALL_CEPH_EVIDENCE, CephEvidence};
 pub use export::{
-    CephReportHeader, export_markdown, export_markdown_with_header, export_pdf_bytes,
-    export_pdf_bytes_with_header,
+    CephReportHeader, ClinicLogoRgb, decode_clinic_logo_rgb, export_markdown,
+    export_markdown_with_header, export_pdf_bytes, export_pdf_bytes_with_header,
 };
 pub use landmarks::{ALL_LANDMARKS, LandmarkId, LandmarkInfo};
 pub use superimposition::{SuperimpositionMode, align_trace_to_reference};

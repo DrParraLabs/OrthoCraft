@@ -1460,10 +1460,18 @@ pub fn compute_airway_analysis(
     }
 }
 
+/// Maximum allowed cross-section tilt angle (±30°, DenCT P4 spec) to prevent silent
+/// clipping of cortical/apical anatomy and severe out-of-plane distortion.
+pub const MAX_CROSS_SECTION_TILT_DEG: f64 = 30.0;
+
+/// Clamps cross-section tilt angle into `[-MAX_CROSS_SECTION_TILT_DEG, +MAX_CROSS_SECTION_TILT_DEG]`.
+#[inline]
+pub fn clamp_cross_section_tilt_deg(tilt_deg: f64) -> f64 {
+    tilt_deg.clamp(-MAX_CROSS_SECTION_TILT_DEG, MAX_CROSS_SECTION_TILT_DEG)
+}
+
 /// Evaluates the point and unit outward normal along the **arc-length resampled**
 /// 2D Catmull-Rom panoramic curve at `pos_frac ∈ [0, 1]`.
-///
-/// NOTE: If slice tilt is added in the future, clamp it to ±30° to prevent silent anatomy clipping.
 pub fn panoramic_curve_point_and_normal(
     ctrl_xy_mm: &[[f64; 2]],
     pos_frac: f64,
@@ -1492,6 +1500,31 @@ pub fn reconstruct_cross_section_rgba(
     window_width: f32,
     window_level: f32,
 ) -> (usize, usize, Vec<u8>) {
+    reconstruct_cross_section_tilted_rgba(
+        vol,
+        ctrl_xy_mm,
+        pos_frac,
+        width_mm,
+        0.0,
+        window_width,
+        window_level,
+    )
+}
+
+/// Reconstructs a cross-sectional CBCT slice at `pos_frac` along `ctrl_xy_mm` with an optional
+/// obliquity tilt rotated around the local arch tangent axis.
+///
+/// `tilt_deg` is strictly clamped to `±30°` (`MAX_CROSS_SECTION_TILT_DEG`, DenCT P4) to avoid
+/// silent clipping of cortical or apical anatomy outside the occlusal plane.
+pub fn reconstruct_cross_section_tilted_rgba(
+    vol: &DicomVolume,
+    ctrl_xy_mm: &[[f64; 2]],
+    pos_frac: f64,
+    width_mm: f64,
+    tilt_deg: f64,
+    window_width: f32,
+    window_level: f32,
+) -> (usize, usize, Vec<u8>) {
     let h = vol.dims[2].max(1);
     let sz = vol.spacing_mm[2].max(1e-6);
     let w = ((width_mm.max(6.0) / sz).round() as usize).clamp(48, 320);
@@ -1499,13 +1532,20 @@ pub fn reconstruct_cross_section_rgba(
     let Some((p, n)) = panoramic_curve_point_and_normal(ctrl_xy_mm, pos_frac) else {
         return (w, h, rgba);
     };
+    let clamped_deg = clamp_cross_section_tilt_deg(tilt_deg);
+    let (sa, ca) = clamped_deg.to_radians().sin_cos();
+    let u_axis = [n[0] * ca, n[1] * ca, -sa];
+    let v_axis = [n[0] * sa, n[1] * sa, ca];
+    let z_center_mm = (h.saturating_sub(1) as f64) * sz * 0.5;
     let half_w = width_mm.max(6.0) * 0.5;
     for col in 0..w {
         let u = (col as f64 / (w - 1).max(1) as f64) * 2.0 - 1.0;
-        let x_mm = p[0] + n[0] * (u * half_w);
-        let y_mm = p[1] + n[1] * (u * half_w);
+        let u_mm = u * half_w;
         for row in 0..h {
-            let z_mm = (h - 1 - row) as f64 * sz;
+            let v_mm = (h - 1 - row) as f64 * sz - z_center_mm;
+            let x_mm = p[0] + u_axis[0] * u_mm + v_axis[0] * v_mm;
+            let y_mm = p[1] + u_axis[1] * u_mm + v_axis[1] * v_mm;
+            let z_mm = z_center_mm + u_axis[2] * u_mm + v_axis[2] * v_mm;
             let hu = vol.sample_mm(x_mm, y_mm, z_mm);
             let g = hu_to_u8(hu, window_width, window_level);
             let idx = (row * w + col) * 4;
@@ -1975,5 +2015,31 @@ mod tests {
         assert!((0.0..0.35).contains(&t_r));
         assert!((0.35..0.65).contains(&t_mid));
         assert!((0.65..=1.0).contains(&t_l));
+    }
+
+    #[test]
+    fn cross_section_tilt_clamps_at_30_degrees() {
+        assert_eq!(clamp_cross_section_tilt_deg(45.0), 30.0);
+        assert_eq!(clamp_cross_section_tilt_deg(-90.0), -30.0);
+        assert_eq!(clamp_cross_section_tilt_deg(12.5), 12.5);
+
+        let vol = generate_demo_cbct();
+        let curve = vol.default_panoramic_curve_mm();
+        let (w0, h0, px0) = reconstruct_cross_section_rgba(&vol, &curve, 0.5, 24.0, 2200.0, 600.0);
+        let (w20, h20, px20) =
+            reconstruct_cross_section_tilted_rgba(&vol, &curve, 0.5, 24.0, 20.0, 2200.0, 600.0);
+        let (_, _, px30) =
+            reconstruct_cross_section_tilted_rgba(&vol, &curve, 0.5, 24.0, 30.0, 2200.0, 600.0);
+        let (_, _, px45) =
+            reconstruct_cross_section_tilted_rgba(&vol, &curve, 0.5, 24.0, 45.0, 2200.0, 600.0);
+        let (_, _, px_n30) =
+            reconstruct_cross_section_tilted_rgba(&vol, &curve, 0.5, 24.0, -30.0, 2200.0, 600.0);
+        let (_, _, px_n60) =
+            reconstruct_cross_section_tilted_rgba(&vol, &curve, 0.5, 24.0, -60.0, 2200.0, 600.0);
+
+        assert_eq!((w0, h0), (w20, h20));
+        assert_eq!(px30, px45, "tilt > +30° must clamp identically to +30°");
+        assert_eq!(px_n30, px_n60, "tilt < -30° must clamp identically to -30°");
+        assert_ne!(px0, px20, "oblique tilt should change the sampled slice");
     }
 }

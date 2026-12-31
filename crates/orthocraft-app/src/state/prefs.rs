@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use orthocraft_ceph::{CustomCephDef, CustomMetricKind, LandmarkId, landmark_from_code};
+use orthocraft_ceph::{CephPanel, CustomCephDef, CustomMetricKind, LandmarkId, landmark_from_code};
 use orthocraft_core::{ArchForm, BaseStyle, IntermolarCriterion};
 use serde_json::{Value, json};
 
@@ -91,8 +91,12 @@ struct UserPreferences {
     dicom_root_dir: Option<String>,
     clinic_name: String,
     doctor_name: String,
+    clinic_logo_path: String,
     clinical_theme: crate::theme::ClinicalTheme,
     custom_ceph_defs: Vec<CustomCephDef>,
+    ceph_export_panels: Vec<(CephPanel, bool)>,
+    ceph_export_include_profilogram: bool,
+    ceph_export_include_custom: bool,
 }
 
 impl UserPreferences {
@@ -116,8 +120,12 @@ impl UserPreferences {
             dicom_root_dir: state.dicom_ui.dicom_root_dir.clone(),
             clinic_name: state.clinic_name.clone(),
             doctor_name: state.doctor_name.clone(),
+            clinic_logo_path: state.clinic_logo_path.clone(),
             clinical_theme: state.clinical_theme,
             custom_ceph_defs: state.ceph_ui.custom_defs.clone(),
+            ceph_export_panels: state.ceph_ui.export_panels.clone(),
+            ceph_export_include_profilogram: state.ceph_ui.export_include_profilogram,
+            ceph_export_include_custom: state.ceph_ui.export_include_custom,
         }
     }
 
@@ -152,8 +160,20 @@ impl UserPreferences {
             .map(str::to_string);
         state.clinic_name = self.clinic_name.clone();
         state.doctor_name = self.doctor_name.clone();
+        let logo_p = self.clinic_logo_path.trim();
+        state.clinic_logo_path = if !logo_p.is_empty() && std::path::Path::new(logo_p).exists() {
+            logo_p.to_string()
+        } else {
+            String::new()
+        };
+        state.clinic_logo_cache = None;
         state.clinical_theme = self.clinical_theme;
         state.ceph_ui.custom_defs = self.custom_ceph_defs.clone();
+        if !self.ceph_export_panels.is_empty() {
+            state.ceph_ui.export_panels = self.ceph_export_panels.clone();
+        }
+        state.ceph_ui.export_include_profilogram = self.ceph_export_include_profilogram;
+        state.ceph_ui.export_include_custom = self.ceph_export_include_custom;
     }
 
     fn to_json_string(&self) -> Result<String, serde_json::Error> {
@@ -177,7 +197,20 @@ impl UserPreferences {
             "dicom_root_dir": self.dicom_root_dir,
             "clinic_name": self.clinic_name,
             "doctor_name": self.doctor_name,
+            "clinic_logo_path": self.clinic_logo_path,
             "clinical_theme": self.clinical_theme.as_id(),
+            "ceph_export_panels": self
+                .ceph_export_panels
+                .iter()
+                .map(|&(panel, enabled)| {
+                    json!({
+                        "panel": panel.as_id(),
+                        "enabled": enabled,
+                    })
+                })
+                .collect::<Vec<_>>(),
+            "ceph_export_include_profilogram": self.ceph_export_include_profilogram,
+            "ceph_export_include_custom": self.ceph_export_include_custom,
             "custom_ceph_defs": self
                 .custom_ceph_defs
                 .iter()
@@ -253,11 +286,49 @@ impl UserPreferences {
                 .map(str::to_string),
             clinic_name: get_str("clinic_name", &defaults.clinic_name),
             doctor_name: get_str("doctor_name", &defaults.doctor_name),
+            clinic_logo_path: get_str("clinic_logo_path", &defaults.clinic_logo_path),
             clinical_theme: obj
                 .get("clinical_theme")
                 .and_then(Value::as_str)
                 .map(crate::theme::ClinicalTheme::from_id)
                 .unwrap_or(defaults.clinical_theme),
+            ceph_export_panels: obj
+                .get("ceph_export_panels")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    let mut out: Vec<(CephPanel, bool)> = Vec::new();
+                    for item in arr {
+                        let Some(o) = item.as_object() else {
+                            continue;
+                        };
+                        let Some(panel) = o
+                            .get("panel")
+                            .and_then(Value::as_str)
+                            .and_then(CephPanel::from_id)
+                        else {
+                            continue;
+                        };
+                        let enabled = o.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                        if !out.iter().any(|&(p, _)| p == panel) {
+                            out.push((panel, enabled));
+                        }
+                    }
+                    for panel in CephPanel::ALL {
+                        if !out.iter().any(|&(p, _)| p == panel) {
+                            out.push((panel, true));
+                        }
+                    }
+                    out
+                })
+                .unwrap_or_else(|| defaults.ceph_export_panels.clone()),
+            ceph_export_include_profilogram: get_bool(
+                "ceph_export_include_profilogram",
+                defaults.ceph_export_include_profilogram,
+            ),
+            ceph_export_include_custom: get_bool(
+                "ceph_export_include_custom",
+                defaults.ceph_export_include_custom,
+            ),
             custom_ceph_defs: obj
                 .get("custom_ceph_defs")
                 .and_then(Value::as_array)
@@ -369,8 +440,12 @@ mod tests {
             dicom_root_dir: None,
             clinic_name: String::new(),
             doctor_name: String::new(),
+            clinic_logo_path: String::new(),
             clinical_theme: crate::theme::ClinicalTheme::DarkRadiology,
             custom_ceph_defs: Vec::new(),
+            ceph_export_panels: CephPanel::ALL.into_iter().map(|p| (p, true)).collect(),
+            ceph_export_include_profilogram: true,
+            ceph_export_include_custom: true,
         };
 
         let custom = UserPreferences {
@@ -392,6 +467,7 @@ mod tests {
             dicom_root_dir: Some("/Volumes/ClinicSSD/DICOM".to_string()),
             clinic_name: "Clínica Ortho".to_string(),
             doctor_name: "Dra. Demo".to_string(),
+            clinic_logo_path: "/logos/clinica.png".to_string(),
             clinical_theme: crate::theme::ClinicalTheme::LightClinic,
             custom_ceph_defs: vec![CustomCephDef {
                 name: "S–N (mm)".to_string(),
@@ -399,6 +475,17 @@ mod tests {
                 landmarks: vec![LandmarkId::S, LandmarkId::N],
                 norm: Some((71.0, 3.5)),
             }],
+            ceph_export_panels: vec![
+                (CephPanel::Ricketts, true),
+                (CephPanel::Steiner, false),
+                (CephPanel::PalatalAndSoftTissue, true),
+                (CephPanel::BjorkJarabak, true),
+                (CephPanel::McNamara, false),
+                (CephPanel::TweedAndWits, true),
+                (CephPanel::DownsAndKim, true),
+            ],
+            ceph_export_include_profilogram: false,
+            ceph_export_include_custom: false,
         };
 
         let json = custom.to_json_string().expect("serialize prefs");

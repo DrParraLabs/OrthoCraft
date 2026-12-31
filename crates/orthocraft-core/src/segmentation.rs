@@ -91,16 +91,31 @@ pub struct MeshSegmentation {
     pub vertex_labels: Vec<u8>,
     /// Automatic mesiodistal width (mm) per detected FDI tooth.
     pub tooth_widths_mm: Vec<(u8, f64)>,
+    /// Mean ONNX softmax confidence (`0.0..=1.0`) per detected FDI tooth (empty for heuristic fallback).
+    pub tooth_confidences: Vec<(u8, f32)>,
+    /// Triangle count assigned to each detected FDI tooth (used to flag fragmented specks).
+    pub tooth_face_counts: Vec<(u8, usize)>,
 }
 
 impl MeshSegmentation {
     pub fn from_triangle_labels(mesh: &TriangleMesh, triangle_labels: Vec<u8>) -> Self {
+        Self::from_triangle_labels_with_confidences(mesh, triangle_labels, Vec::new())
+    }
+
+    pub fn from_triangle_labels_with_confidences(
+        mesh: &TriangleMesh,
+        triangle_labels: Vec<u8>,
+        tooth_confidences: Vec<(u8, f32)>,
+    ) -> Self {
         let vertex_labels = triangle_to_vertex_labels(mesh, &triangle_labels);
         let tooth_widths_mm = compute_tooth_widths_mm(mesh, &vertex_labels);
+        let tooth_face_counts = compute_tooth_face_counts(&triangle_labels);
         Self {
             triangle_labels,
             vertex_labels,
             tooth_widths_mm,
+            tooth_confidences,
+            tooth_face_counts,
         }
     }
 
@@ -577,6 +592,19 @@ pub fn paint_segmentation_brush(
     }
     seg.vertex_labels = triangle_to_vertex_labels(mesh, &seg.triangle_labels);
     seg.tooth_widths_mm = compute_tooth_widths_mm(mesh, &seg.vertex_labels);
+    seg.tooth_face_counts = compute_tooth_face_counts(&seg.triangle_labels);
+}
+
+fn compute_tooth_face_counts(tri_labels: &[u8]) -> Vec<(u8, usize)> {
+    let mut counts: HashMap<u8, usize> = HashMap::new();
+    for &lbl in tri_labels {
+        if lbl != LABEL_GINGIVA {
+            *counts.entry(lbl).or_insert(0) += 1;
+        }
+    }
+    let mut out: Vec<(u8, usize)> = counts.into_iter().collect();
+    out.sort_by_key(|&(fdi, _)| fdi);
+    out
 }
 
 fn triangle_to_vertex_labels(mesh: &TriangleMesh, tri_labels: &[u8]) -> Vec<u8> {
@@ -1895,6 +1923,8 @@ mod tests {
             triangle_labels: seg.triangle_labels.clone(),
             vertex_labels: polluted_labels,
             tooth_widths_mm: seg.tooth_widths_mm.clone(),
+            tooth_confidences: Vec::new(),
+            tooth_face_counts: compute_tooth_face_counts(&seg.triangle_labels),
         };
         let polluted_ov = polluted_seg.compute_arch_analysis(&upper, ArchKind::Upper);
         let w12 = polluted_ov

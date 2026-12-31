@@ -329,6 +329,8 @@ pub struct AppState {
     pub applied_theme: Option<crate::theme::ClinicalTheme>,
     pub clinic_name: String,
     pub doctor_name: String,
+    pub clinic_logo_path: String,
+    pub clinic_logo_cache: Option<(String, orthocraft_ceph::ClinicLogoRgb)>,
     pub logo_texture: Option<eframe::egui::TextureHandle>,
     pub models_stl_auto_collapsed: bool,
 
@@ -484,6 +486,8 @@ impl AppState {
             applied_theme: None,
             clinic_name: String::new(),
             doctor_name: String::new(),
+            clinic_logo_path: String::new(),
+            clinic_logo_cache: None,
             logo_texture: None,
             models_stl_auto_collapsed: false,
             arch_load_error_upper: None,
@@ -503,6 +507,25 @@ impl AppState {
     pub fn set_status_error(&mut self, msg: impl Into<String>) {
         self.status_message = Some(msg.into());
         self.status_is_error = true;
+    }
+
+    /// Returns the decoded clinic logo thumbnail, caching it by file path so disk I/O
+    /// only runs when the configured path changes.
+    pub fn cached_clinic_logo(&mut self) -> Option<orthocraft_ceph::ClinicLogoRgb> {
+        let trimmed = self.clinic_logo_path.trim().to_string();
+        if trimmed.is_empty() {
+            self.clinic_logo_cache = None;
+            return None;
+        }
+        if let Some((ref cached_path, ref logo)) = self.clinic_logo_cache
+            && cached_path == &trimmed
+        {
+            return Some(logo.clone());
+        }
+        let bytes = std::fs::read(&trimmed).ok()?;
+        let logo = orthocraft_ceph::decode_clinic_logo_rgb(&bytes)?;
+        self.clinic_logo_cache = Some((trimmed, logo.clone()));
+        Some(logo)
     }
 
     pub fn arch_load_error(&self, kind: ArchKind) -> Option<&str> {
@@ -1382,5 +1405,89 @@ impl AppState {
         } else {
             ArchKind::Lower
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clear_workspace_resets_case_state_preserving_global_prefs() {
+        let mut state = AppState::new(None);
+        state.clinic_name = "Clínica Test".into();
+        state.doctor_name = "Dr. Test".into();
+        state.clinic_logo_path = "/logos/clinica.png".into();
+        state
+            .ceph_ui
+            .custom_defs
+            .push(orthocraft_ceph::CustomCephDef {
+                name: "Medida Test".into(),
+                kind: orthocraft_ceph::CustomMetricKind::DistanceMm,
+                landmarks: vec![
+                    orthocraft_ceph::LandmarkId::S,
+                    orthocraft_ceph::LandmarkId::N,
+                ],
+                norm: Some((70.0, 3.0)),
+            });
+
+        // Populate patient-scoped state
+        state.measurements.push(PointMeasurement {
+            id: 1,
+            label: "M1".into(),
+            start: [0.0, 0.0, 0.0],
+            end: [10.0, 0.0, 0.0],
+        });
+        state.occlusogram_enabled = true;
+        state.heatmap_enabled = true;
+        state.presentation_mode = true;
+        state.dicom_ui.cross_tilt_deg = 22.0;
+        state.ceph_ui.export_clinical_notes = "Nota temporal".into();
+        state
+            .ceph_ui
+            .image_quality_warnings
+            .push("Resolución baja".into());
+        state.ceph_ui.vto_plans.push(crate::ceph_ui::NamedVtoPlan {
+            name: "Plan A".into(),
+            state: crate::ceph_ui::VtoSimState::default(),
+        });
+
+        state.clear_workspace();
+
+        assert!(state.measurements.is_empty());
+        assert!(!state.occlusogram_enabled);
+        assert!(!state.heatmap_enabled);
+        assert!(!state.presentation_mode);
+        assert_eq!(state.dicom_ui.cross_tilt_deg, 0.0);
+        assert!(state.ceph_ui.export_clinical_notes.is_empty());
+        assert!(state.ceph_ui.vto_plans.is_empty());
+        assert!(state.ceph_ui.image_quality_warnings.is_empty());
+        // Global clinician preferences must survive patient reset
+        assert_eq!(state.clinic_name, "Clínica Test");
+        assert_eq!(state.doctor_name, "Dr. Test");
+        assert_eq!(state.clinic_logo_path, "/logos/clinica.png");
+        assert_eq!(state.ceph_ui.custom_defs.len(), 1);
+    }
+
+    #[test]
+    fn occlusogram_and_icp_heatmap_flags_guard_cleanly() {
+        let mut state = AppState::new(None);
+        state.occlusogram_enabled = true;
+        state.heatmap_enabled = true;
+        // Without a GPU state both refresh helpers return cleanly without panicking.
+        state.refresh_occlusogram();
+        state.refresh_heatmap();
+        // Verify VTO plan removal index hygiene
+        state.ceph_ui.vto_plans.push(crate::ceph_ui::NamedVtoPlan {
+            name: "P1".into(),
+            state: crate::ceph_ui::VtoSimState::default(),
+        });
+        state.ceph_ui.vto_plans.push(crate::ceph_ui::NamedVtoPlan {
+            name: "P2".into(),
+            state: crate::ceph_ui::VtoSimState::default(),
+        });
+        state.ceph_ui.vto_compare_idx = Some(1);
+        state.clear_workspace();
+        assert_eq!(state.ceph_ui.vto_compare_idx, None);
     }
 }
