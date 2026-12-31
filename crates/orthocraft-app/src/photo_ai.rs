@@ -556,6 +556,79 @@ fn filename_slot_boost(path: &Path, slot: PhotoSlot) -> f32 {
     if hit { 0.08 } else { 0.0 }
 }
 
+/// Picks the 90°-CW rotation (`0..=3`) that orients an occlusal photo vertically according to
+/// clinical convention:
+/// - **Upper occlusal** (`is_upper = true`): incisors/horseshoe apex point **UP** (`enamel_y` minimum).
+/// - **Lower occlusal** (`is_upper = false`): incisors/horseshoe apex point **DOWN** (`enamel_y` maximum).
+pub fn choose_occlusal_rotation_steps(enamel_offset: (f32, f32), is_upper: bool) -> u8 {
+    let (ox, oy) = enamel_offset;
+    let mut best_rot = 0u8;
+    let mut best_score = f32::NEG_INFINITY;
+    for rot in 0u8..4 {
+        // Rotating a vector (ox, oy) clockwise in image coordinates (x right, y down):
+        let (_rx, ry) = match rot {
+            1 => (-oy, ox),
+            2 => (-ox, -oy),
+            3 => (oy, -ox),
+            _ => (ox, oy),
+        };
+        let score = if is_upper { -ry } else { ry };
+        if score > best_score {
+            best_score = score;
+            best_rot = rot;
+        }
+    }
+    best_rot
+}
+
+/// Computes `(enamel_centroid_x - oral_box_cx, enamel_centroid_y - oral_box_cy)` for an occlusal photo.
+fn compute_occlusal_enamel_offset(img: &DynamicImage) -> Option<(f32, f32)> {
+    let small = img.resize(160, 160, FilterType::Triangle).to_rgb8();
+    let (sw, sh) = small.dimensions();
+    let mut ex = 0.0_f64;
+    let mut ey = 0.0_f64;
+    let mut e_cnt = 0u64;
+    let mut mx = 0.0_f64;
+    let mut my = 0.0_f64;
+    let mut m_cnt = 0u64;
+    for y in 0..sh {
+        for x in 0..sw {
+            let px = small.get_pixel(x, y);
+            let r = px[0] as f32;
+            let g = px[1] as f32;
+            let b = px[2] as f32;
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = if max_c > 1.0 {
+                (max_c - min_c) / max_c
+            } else {
+                0.0
+            };
+            let nx = x as f64 / sw as f64;
+            let ny = y as f64 / sh as f64;
+            if max_c > 145.0 && sat < 0.30 && r >= b * 0.95 {
+                ex += nx;
+                ey += ny;
+                e_cnt += 1;
+                mx += nx;
+                my += ny;
+                m_cnt += 1;
+            } else if r > 110.0 && r > g * 1.18 && r > b * 1.15 && max_c < 245.0 {
+                mx += nx;
+                my += ny;
+                m_cnt += 1;
+            }
+        }
+    }
+    if e_cnt < 30 || m_cnt < 60 {
+        return None;
+    }
+    Some((
+        (ex / e_cnt as f64 - mx / m_cnt as f64) as f32,
+        (ey / e_cnt as f64 - my / m_cnt as f64) as f32,
+    ))
+}
+
 /// Computes the normalized `(cx, cy)` centroid of bright tooth-enamel pixels
 /// to help disambiguate Right vs Left buccal views and Upper vs Lower occlusal views.
 fn compute_enamel_centroid(img: &DynamicImage) -> Option<(f32, f32)> {
@@ -666,6 +739,7 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
         rotate_90_steps: u8,
         face: Option<DetectedFace>,
         intra_crop: Option<[f32; 4]>,
+        occlusal_offset: Option<(f32, f32)>,
         scores: [f32; 9],
     }
 
@@ -699,6 +773,11 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
             .map_or(0.0, |f| estimate_mouth_smile_score(&img, f));
         let enamel_centroid = if !has_face {
             compute_enamel_centroid(&img)
+        } else {
+            None
+        };
+        let occlusal_offset = if !has_face {
+            compute_occlusal_enamel_offset(&img)
         } else {
             None
         };
@@ -743,6 +822,11 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
                     s += 0.06;
                     if let Some((cx, cy)) = enamel_centroid {
                         match slot {
+                            PhotoSlot::IntraoralFrontal => {
+                                // Frontal view has horizontally centered enamel distribution
+                                let sym = (0.5 - (cx - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+                                s += (sym - 0.5) * 0.12;
+                            }
                             PhotoSlot::IntraoralRightLateral => {
                                 s += ((0.5 - cx) * 0.14).clamp(-0.04, 0.04);
                             }
@@ -778,6 +862,7 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
             rotate_90_steps,
             face,
             intra_crop,
+            occlusal_offset,
             scores,
         });
     }
@@ -814,30 +899,43 @@ pub fn analyze_photo_folder(folder: &Path) -> Result<FolderImportResult, String>
                     Some(f.clinical_portrait_crop(cand.dims.0 as f32, cand.dims.1 as f32));
             }
         } else {
-            // Apply clinical mirror/rotation protocol for intraorals (original file stays intact)
-            // and map `intra_crop` into the post-transform coordinate space used by `apply_photo_edits`.
-            let transformed_crop = cand.intra_crop.map(|[cx, cy, cw, ch]| match slot {
-                PhotoSlot::IntraoralRightLateral | PhotoSlot::IntraoralLeftLateral => {
-                    // Horizontal flip: x' = 1 - x - w
-                    [(1.0 - cx - cw).clamp(0.0, 1.0), cy, cw, ch]
-                }
-                PhotoSlot::IntraoralUpperOcclusal | PhotoSlot::IntraoralLowerOcclusal => {
-                    // 180° rotation followed by horizontal flip = vertical flip: y' = 1 - y - h
-                    [cx, (1.0 - cy - ch).clamp(0.0, 1.0), cw, ch]
-                }
-                _ => [cx, cy, cw, ch],
-            });
+            // Apply clinical mirror/orientation protocol for intraorals (original file stays intact)
             match slot {
                 PhotoSlot::IntraoralRightLateral | PhotoSlot::IntraoralLeftLateral => {
                     edit.flip_horizontal = true;
+                    edit.crop_rect = cand
+                        .intra_crop
+                        .map(|[cx, cy, cw, ch]| [(1.0 - cx - cw).clamp(0.0, 1.0), cy, cw, ch]);
                 }
                 PhotoSlot::IntraoralUpperOcclusal | PhotoSlot::IntraoralLowerOcclusal => {
-                    edit.rotate_90_steps = 2;
+                    let is_upper = slot == PhotoSlot::IntraoralUpperOcclusal;
+                    // Orient horseshoe arch upright using enamel centroid vs oral cavity center
+                    // (incisors UP for Upper, incisors DOWN for Lower) instead of blind 180°.
+                    let rot = cand
+                        .occlusal_offset
+                        .map_or(2u8, |off| choose_occlusal_rotation_steps(off, is_upper));
+                    edit.rotate_90_steps = rot;
                     edit.flip_horizontal = true;
+                    // Map crop rect into post-rotation + horizontal-flip coordinates
+                    edit.crop_rect = cand.intra_crop.map(|[cx, cy, cw, ch]| {
+                        let (rx, ry, rw, rh) = match rot {
+                            1 => ((1.0 - cy - ch).clamp(0.0, 1.0), cx, ch, cw),
+                            2 => (
+                                (1.0 - cx - cw).clamp(0.0, 1.0),
+                                (1.0 - cy - ch).clamp(0.0, 1.0),
+                                cw,
+                                ch,
+                            ),
+                            3 => (cy, (1.0 - cx - cw).clamp(0.0, 1.0), ch, cw),
+                            _ => (cx, cy, cw, ch),
+                        };
+                        [(1.0 - rx - rw).clamp(0.0, 1.0), ry, rw, rh]
+                    });
                 }
-                _ => {}
+                _ => {
+                    edit.crop_rect = cand.intra_crop;
+                }
             }
-            edit.crop_rect = transformed_crop;
         }
         edit
     };
@@ -914,5 +1012,14 @@ mod tests {
         assert!(
             upright.upright_orientation_score() > upside_down.upright_orientation_score() + 1.0
         );
+    }
+
+    #[test]
+    fn occlusal_rotation_orients_upper_up_and_lower_down() {
+        assert_eq!(choose_occlusal_rotation_steps((0.0, -0.2), true), 0);
+        assert_eq!(choose_occlusal_rotation_steps((0.2, 0.0), true), 3);
+        assert_eq!(choose_occlusal_rotation_steps((0.0, 0.2), true), 2);
+        assert_eq!(choose_occlusal_rotation_steps((-0.2, 0.0), false), 3);
+        assert_eq!(choose_occlusal_rotation_steps((0.0, 0.2), false), 0);
     }
 }
