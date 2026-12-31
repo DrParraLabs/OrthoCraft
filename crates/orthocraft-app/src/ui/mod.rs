@@ -12,7 +12,7 @@ use crate::photos_ui::{draw_photos_side_panel, draw_photos_workspace};
 use crate::radiographs_ui::{draw_radiographs_side_panel, draw_radiographs_workspace};
 use crate::state::{AppState, SegmentationSource, ToolMode, UndoAction3D, WorkspaceMode};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED,
+    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BORDER_SUBTLE, TEXT_MUTED, card_frame,
     inspector_section, set_inspector_section_open,
 };
 
@@ -31,6 +31,10 @@ impl OrthoCraftApp {
 impl eframe::App for OrthoCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.state.applied_theme != Some(self.state.clinical_theme) {
+            crate::theme::apply_clinical_theme(&ctx, self.state.clinical_theme);
+            self.state.applied_theme = Some(self.state.clinical_theme);
+        }
         self.state.ceph_ui.poll_background_tasks();
         self.state.radiographs_ui.poll_background_tasks(&ctx);
         self.state.photos_ui.poll_background_tasks(&ctx);
@@ -53,7 +57,7 @@ impl eframe::App for OrthoCraftApp {
 
         if self.state.show_welcome {
             egui::CentralPanel::default()
-                .frame(egui::Frame::NONE.fill(Color32::from_rgb(17, 19, 24)))
+                .frame(egui::Frame::NONE.fill(crate::theme::palette(&ctx).bg_panel))
                 .show(ui, |ui| {
                     self.draw_welcome_screen(ui);
                 });
@@ -427,13 +431,14 @@ impl OrthoCraftApp {
     }
 
     fn draw_top_bar(&mut self, ui: &mut Ui) {
+        let pal = crate::theme::palette(ui.ctx());
         ui.horizontal(|ui| {
             if ui
                 .button(
                     RichText::new("OrthoCraft")
                         .strong()
                         .size(14.5)
-                        .color(Color32::WHITE),
+                        .color(pal.text_strong),
                 )
                 .on_hover_text("Volver a la pantalla de inicio")
                 .clicked()
@@ -444,47 +449,41 @@ impl OrthoCraftApp {
             ui.label(
                 RichText::new(format!("v{} · Local", env!("CARGO_PKG_VERSION")))
                     .size(11.0)
-                    .color(ACCENT_EMERALD),
+                    .color(pal.accent_emerald),
             );
 
             ui.separator();
 
-            // Workspace mode switcher: Fotografías -> Radiografías -> Modelos 3D
-            if ui
-                .selectable_label(
-                    self.state.workspace_mode == WorkspaceMode::ClinicalPhotos,
-                    "Fotografías",
-                )
-                .clicked()
-            {
-                self.state.workspace_mode = WorkspaceMode::ClinicalPhotos;
-            }
-            if ui
-                .selectable_label(
-                    self.state.workspace_mode == WorkspaceMode::Cephalometry2D,
-                    "Radiografías",
-                )
-                .clicked()
-            {
-                self.state.workspace_mode = WorkspaceMode::Cephalometry2D;
-            }
-            if ui
-                .selectable_label(
-                    self.state.workspace_mode == WorkspaceMode::Models3D,
-                    "Modelos 3D",
-                )
-                .clicked()
-            {
-                self.state.workspace_mode = WorkspaceMode::Models3D;
-            }
-            if ui
-                .selectable_label(
-                    self.state.workspace_mode == WorkspaceMode::DicomCbct,
-                    "CBCT / DICOM",
-                )
-                .clicked()
-            {
-                self.state.workspace_mode = WorkspaceMode::DicomCbct;
+            // Workspace mode switcher with live case pipeline status dots
+            let n_rx = usize::from(self.state.radiographs_ui.panoramic.is_loaded())
+                + usize::from(self.state.ceph_ui.texture.is_some())
+                + usize::from(self.state.radiographs_ui.frontal_pa.is_loaded());
+            let tabs = format_case_pipeline_tabs(
+                self.state.photos_ui.photos.len(),
+                n_rx,
+                !self.state.ceph_ui.points.is_empty(),
+                self.state.upper.is_some(),
+                self.state.lower.is_some(),
+                self.state.dicom_ui.volume.is_some(),
+            );
+            let modes = [
+                WorkspaceMode::ClinicalPhotos,
+                WorkspaceMode::Cephalometry2D,
+                WorkspaceMode::Models3D,
+                WorkspaceMode::DicomCbct,
+            ];
+            for (mode, (lbl, populated)) in modes.into_iter().zip(tabs) {
+                let selected = self.state.workspace_mode == mode;
+                let text = if selected {
+                    RichText::new(lbl).strong()
+                } else if populated {
+                    RichText::new(lbl).color(pal.accent_emerald)
+                } else {
+                    RichText::new(lbl)
+                };
+                if ui.selectable_label(selected, text).clicked() {
+                    self.state.workspace_mode = mode;
+                }
             }
 
             ui.separator();
@@ -532,12 +531,29 @@ impl OrthoCraftApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .button("Configuración")
-                    .on_hover_text(
-                        "Configuración de modelos IA locales (CEPHA29 / iMeshSegNet) y atlas 3D",
-                    )
+                    .on_hover_text("Configuración clínica, tema, modelos IA locales y atlas 3D")
                     .clicked()
                 {
                     self.state.show_model_setup = !self.state.show_model_setup;
+                }
+                let theme_lbl = match self.state.clinical_theme {
+                    crate::theme::ClinicalTheme::DarkRadiology => "☀ Claro",
+                    crate::theme::ClinicalTheme::LightClinic => "🌙 Oscuro",
+                };
+                if ui
+                    .button(theme_lbl)
+                    .on_hover_text("Cambiar entre tema Oscuro (Radiología) y Claro (Consulta)")
+                    .clicked()
+                {
+                    self.state.clinical_theme = match self.state.clinical_theme {
+                        crate::theme::ClinicalTheme::DarkRadiology => {
+                            crate::theme::ClinicalTheme::LightClinic
+                        }
+                        crate::theme::ClinicalTheme::LightClinic => {
+                            crate::theme::ClinicalTheme::DarkRadiology
+                        }
+                    };
+                    self.state.save_user_preferences();
                 }
                 let upd_label = if self.state.updater.has_update() {
                     RichText::new("● Actualizar").strong().color(ACCENT_EMERALD)
@@ -725,8 +741,79 @@ impl OrthoCraftApp {
             });
     }
 
+    fn active_step_guidance(&self) -> Option<String> {
+        match self.state.workspace_mode {
+            WorkspaceMode::Models3D => match self.state.tool_mode {
+                ToolMode::MeasurePointToPoint => Some(
+                    "Paso activo · Regla 3D: haz clic en 2 puntos sobre la malla (Esc para salir)"
+                        .into(),
+                ),
+                ToolMode::MeasureCrownWidth => Some(format!(
+                    "Paso activo · Calibre M–D (FDI {}): haz clic en mesial y distal (Esc para salir)",
+                    self.state.active_manual_fdi()
+                )),
+                ToolMode::PickIcpPair => Some(
+                    "Paso activo · Pares ICP: alterna clic en modelo Móvil y Referencia (mín. 3 pares)"
+                        .into(),
+                ),
+                ToolMode::PaintToothLabel => Some(
+                    "Paso activo · Pincel FDI: arrastra sobre los dientes para corregir la segmentación"
+                        .into(),
+                ),
+                ToolMode::Navigate => None,
+            },
+            WorkspaceMode::Cephalometry2D
+                if self.state.radiographs_ui.sub_view
+                    == crate::radiographs_ui::RadiographSubView::LateralCeph =>
+            {
+                if self.state.ceph_ui.profile_overlay.pick_step == 1 {
+                    Some(
+                        "Paso activo · Perfil (1/2): haz clic en Pronasal (Prn) sobre la foto"
+                            .into(),
+                    )
+                } else if self.state.ceph_ui.profile_overlay.pick_step == 2 {
+                    Some(
+                        "Paso activo · Perfil (2/2): haz clic en Pogonion blando (Pog') sobre la foto"
+                            .into(),
+                    )
+                } else if self.state.ceph_ui.tool == crate::ceph_ui::CephTool::CalibrateRuler {
+                    Some(
+                        "Paso activo · Calibración: marca 2 puntos conocidos en la regla de la Rx"
+                            .into(),
+                    )
+                } else {
+                    self.state.ceph_ui.active_landmark.map(|id| {
+                        let info = id.info();
+                        format!("Paso activo · {}: {}", info.code, info.guide)
+                    })
+                }
+            }
+            WorkspaceMode::DicomCbct => match self.state.dicom_ui.tool_mode {
+                crate::dicom_ui::DicomToolMode::MeasureMm => Some(
+                    "Paso activo · Regla CBCT: haz clic en 2 puntos sobre Axial, Coronal o Sagital"
+                        .into(),
+                ),
+                crate::dicom_ui::DicomToolMode::MeasureAngle => Some(
+                    "Paso activo · Ángulo CBCT: marca 3 puntos (el 2.º es el vértice)".into(),
+                ),
+                crate::dicom_ui::DicomToolMode::Navigate => None,
+            },
+            _ => None,
+        }
+    }
+
     fn draw_status_bar(&self, ui: &mut Ui) {
+        let pal = crate::theme::palette(ui.ctx());
         ui.horizontal(|ui| {
+            if let Some(step_guide) = self.active_step_guidance() {
+                ui.label(
+                    RichText::new(step_guide)
+                        .strong()
+                        .size(11.5)
+                        .color(pal.accent_teal),
+                );
+                ui.separator();
+            }
             if self.state.is_any_seg_running() {
                 ui.spinner();
                 let target = match (self.state.seg_running_upper, self.state.seg_running_lower) {
@@ -1031,15 +1118,6 @@ impl OrthoCraftApp {
     }
 }
 
-fn card_frame(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
-    egui::Frame::NONE
-        .fill(BG_CARD)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::same(10))
-        .show(ui, add_contents);
-}
-
 fn opt_mm_row(ui: &mut Ui, label: &str, value: &mut Option<f64>, linked_id: Option<usize>) {
     ui.horizontal(|ui| {
         ui.label(RichText::new(label).size(12.0));
@@ -1191,9 +1269,64 @@ pub(crate) fn format_segmentation_badge(
     }
 }
 
+pub(crate) fn format_case_pipeline_tabs(
+    n_photos: usize,
+    n_rx: usize,
+    has_ceph_trace: bool,
+    has_upper: bool,
+    has_lower: bool,
+    has_cbct: bool,
+) -> [(String, bool); 4] {
+    let photos = if n_photos > 0 {
+        (format!("● Fotografías ({n_photos}/9)"), true)
+    } else {
+        ("Fotografías".to_string(), false)
+    };
+    let rx = if n_rx > 0 && has_ceph_trace {
+        (format!("● Radiografías ({n_rx}/3 · Traz.)"), true)
+    } else if n_rx > 0 {
+        (format!("● Radiografías ({n_rx}/3)"), true)
+    } else if has_ceph_trace {
+        ("● Radiografías (Traz.)".to_string(), true)
+    } else {
+        ("Radiografías".to_string(), false)
+    };
+    let models = match (has_upper, has_lower) {
+        (true, true) => ("● Modelos 3D (S+I)".to_string(), true),
+        (true, false) => ("● Modelos 3D (Sup)".to_string(), true),
+        (false, true) => ("● Modelos 3D (Inf)".to_string(), true),
+        (false, false) => ("Modelos 3D".to_string(), false),
+    };
+    let cbct = if has_cbct {
+        ("● CBCT / DICOM".to_string(), true)
+    } else {
+        ("CBCT / DICOM".to_string(), false)
+    };
+    [photos, rx, models, cbct]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn case_pipeline_tabs_reflect_loaded_records() {
+        let empty = format_case_pipeline_tabs(0, 0, false, false, false, false);
+        assert!(empty.iter().all(|(_, ok)| !ok));
+        assert_eq!(empty[0].0, "Fotografías");
+        assert_eq!(empty[3].0, "CBCT / DICOM");
+
+        let full = format_case_pipeline_tabs(9, 3, true, true, true, true);
+        assert!(full.iter().all(|(_, ok)| *ok));
+        assert_eq!(full[0].0, "● Fotografías (9/9)");
+        assert_eq!(full[1].0, "● Radiografías (3/3 · Traz.)");
+        assert_eq!(full[2].0, "● Modelos 3D (S+I)");
+        assert_eq!(full[3].0, "● CBCT / DICOM");
+
+        let partial = format_case_pipeline_tabs(0, 1, false, true, false, false);
+        assert_eq!(partial[1], ("● Radiografías (1/3)".to_string(), true));
+        assert_eq!(partial[2], ("● Modelos 3D (Sup)".to_string(), true));
+    }
 
     #[test]
     fn segmentation_badge_distinguishes_ai_and_geometric() {

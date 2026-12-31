@@ -10,8 +10,9 @@ use orthocraft_dicom::{
     AirwayAnalysis, DicomVolume, MprPlane, PanoramicProjectionMode, VolumeRenderMode, WindowPreset,
     compute_airway_analysis, estimate_auto_arch_curve_at_z_mm, eval_catmull_rom_2d,
     extract_cbct_surface_points, generate_demo_cbct, load_dicom_path,
-    panoramic_curve_point_and_normal, reconstruct_cross_section_rgba, reconstruct_panoramic_rgba,
-    render_mpr_slice_rgba, render_volume_3d_rgba,
+    panoramic_curve_point_and_normal, project_xy_onto_panoramic_curve, raycast_volume_3d_mm,
+    reconstruct_cross_section_rgba, reconstruct_panoramic_rgba, render_mpr_slice_rgba,
+    render_volume_3d_rgba,
 };
 use orthocraft_render::{VolumeRenderParams, VolumeViewportCallback, remove_volume, upload_volume};
 
@@ -92,7 +93,7 @@ fn draw_slice_measurements(
 }
 
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED,
+    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BORDER_SUBTLE, TEXT_MUTED, card_frame,
     inspector_section,
 };
 
@@ -514,6 +515,59 @@ impl DicomUiState {
         }
     }
 
+    pub fn focus_mpr_at_mm(&mut self, p_mm: [f64; 3]) {
+        let Some(ref vol) = self.volume else {
+            return;
+        };
+        let [nx, ny, nz] = vol.dims;
+        let sp = vol.spacing_mm;
+        self.sagittal_idx = ((p_mm[0] / sp[0].max(1e-6)).round() as isize)
+            .clamp(0, nx.saturating_sub(1) as isize) as usize;
+        self.coronal_idx = ((p_mm[1] / sp[1].max(1e-6)).round() as isize)
+            .clamp(0, ny.saturating_sub(1) as isize) as usize;
+        self.axial_idx = ((p_mm[2] / sp[2].max(1e-6)).round() as isize)
+            .clamp(0, nz.saturating_sub(1) as isize) as usize;
+        self.dirty_axial = true;
+        self.dirty_coronal = true;
+        self.dirty_sagittal = true;
+        if let Some(frac) = project_xy_onto_panoramic_curve(&self.arch_curve_mm, [p_mm[0], p_mm[1]])
+        {
+            self.cross_pos_frac = frac;
+            self.dirty_cross = true;
+        }
+        self.status = Some(format!(
+            "Cortes MPR centrados en ({:.1}, {:.1}, {:.1} mm)",
+            p_mm[0], p_mm[1], p_mm[2]
+        ));
+        self.status_is_error = false;
+    }
+
+    pub fn jump_to_arch_fraction(&mut self, frac: f64) {
+        let f = frac.clamp(0.0, 1.0);
+        self.cross_pos_frac = f;
+        self.dirty_cross = true;
+        if let (Some(vol), Some((xy, _))) = (
+            self.volume.as_ref(),
+            panoramic_curve_point_and_normal(&self.arch_curve_mm, f),
+        ) {
+            let z_mm = self.axial_idx as f64 * vol.spacing_mm[2];
+            let [nx, ny, _] = vol.dims;
+            let sp = vol.spacing_mm;
+            self.sagittal_idx = ((xy[0] / sp[0].max(1e-6)).round() as isize)
+                .clamp(0, nx.saturating_sub(1) as isize) as usize;
+            self.coronal_idx = ((xy[1] / sp[1].max(1e-6)).round() as isize)
+                .clamp(0, ny.saturating_sub(1) as isize) as usize;
+            self.dirty_axial = true;
+            self.dirty_coronal = true;
+            self.dirty_sagittal = true;
+            self.status = Some(format!(
+                "Sector dental en ({:.1}, {:.1}, {:.1} mm)",
+                xy[0], xy[1], z_mm
+            ));
+            self.status_is_error = false;
+        }
+    }
+
     fn ensure_textures(&mut self, ctx: &egui::Context) {
         let Some(ref vol) = self.volume else {
             return;
@@ -623,12 +677,7 @@ pub fn draw_dicom_side_panel(
         ui.add_space(8.0);
 
         // Load card
-        egui::Frame::NONE
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(10))
-            .show(ui, |ui| {
+        card_frame(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Abrir .dcm…").clicked()
                         && let Some(file) = rfd::FileDialog::new()
@@ -873,6 +922,27 @@ pub fn draw_dicom_side_panel(
                         };
                         ui.label(RichText::new(hint).size(10.0).color(col));
                     }
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Ir a sector dental (FDI):")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        for (lbl, frac) in [
+                            ("18-17", 0.08),
+                            ("16-14", 0.22),
+                            ("13", 0.36),
+                            ("11-21", 0.50),
+                            ("23", 0.64),
+                            ("24-26", 0.78),
+                            ("27-28", 0.92),
+                        ] {
+                            if ui.small_button(lbl).clicked() {
+                                dicom.jump_to_arch_fraction(frac);
+                            }
+                        }
+                    });
                 },
             );
 
@@ -958,7 +1028,7 @@ pub fn draw_dicom_side_panel(
                             }
                         });
                         ui.label(
-                            RichText::new("Arrastrar/3 dedos: Pan · 2 dedos/Shift/Der.: Rotar · Pinch/Rueda: Zoom")
+                            RichText::new("Arrastrar: Pan · 2 dedos/Shift/Der.: Rotar · Rueda: Zoom · Doble clic: Centrar MPR")
                                 .size(10.0)
                                 .color(TEXT_MUTED),
                         );
@@ -1018,6 +1088,21 @@ pub fn draw_dicom_side_panel(
                 None,
                 false,
                 |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (lbl, frac) in [
+                            ("18-17", 0.08),
+                            ("16-14", 0.22),
+                            ("13", 0.36),
+                            ("11-21", 0.50),
+                            ("23", 0.64),
+                            ("24-26", 0.78),
+                            ("27-28", 0.92),
+                        ] {
+                            if ui.small_button(lbl).clicked() {
+                                dicom.jump_to_arch_fraction(frac);
+                            }
+                        }
+                    });
                     if ui
                         .add(
                             egui::Slider::new(&mut dicom.cross_pos_frac, 0.0..=1.0)
@@ -1729,6 +1814,52 @@ pub fn draw_dicom_workspace(
                 }
                 interacting = true;
                 dicom.dirty_vol3d = true;
+            }
+        }
+
+        if resp.double_clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+            && !(pos.x > quadrants[3].max.x - 84.0 && pos.y < quadrants[3].min.y + 30.0)
+        {
+            let target_uv_aspect = if dicom.gpu_uploaded && wgpu_state.is_some() {
+                let q = quadrants[3];
+                Some((
+                    [
+                        ((pos.x - q.min.x) / q.width().max(1.0)).clamp(0.0, 1.0),
+                        ((pos.y - q.min.y) / q.height().max(1.0)).clamp(0.0, 1.0),
+                    ],
+                    q.width() / q.height().max(1.0),
+                ))
+            } else {
+                dicom.tex_vol3d.as_ref().map(|tex| {
+                    let ir = fit_image_rect(quadrants[3], tex.resolution_vec2());
+                    (
+                        [
+                            ((pos.x - ir.min.x) / ir.width().max(1.0)).clamp(0.0, 1.0),
+                            ((pos.y - ir.min.y) / ir.height().max(1.0)).clamp(0.0, 1.0),
+                        ],
+                        ir.width() / ir.height().max(1.0),
+                    )
+                })
+            };
+            if let Some((uv, aspect)) = target_uv_aspect
+                && let Some(hit_mm) = dicom.volume.as_ref().and_then(|vol| {
+                    raycast_volume_3d_mm(
+                        vol,
+                        dicom.vol_mode,
+                        dicom.vol_yaw,
+                        dicom.vol_pitch,
+                        dicom.vol_zoom,
+                        dicom.vol_pan_mm,
+                        dicom.vol_thresh_offset,
+                        dicom.clip_min,
+                        dicom.clip_max,
+                        uv,
+                        aspect,
+                    )
+                })
+            {
+                dicom.focus_mpr_at_mm(hit_mm);
             }
         }
 

@@ -90,6 +90,7 @@ struct UserPreferences {
     dicom_root_dir: Option<String>,
     clinic_name: String,
     doctor_name: String,
+    clinical_theme: crate::theme::ClinicalTheme,
 }
 
 impl UserPreferences {
@@ -113,6 +114,7 @@ impl UserPreferences {
             dicom_root_dir: state.dicom_ui.dicom_root_dir.clone(),
             clinic_name: state.clinic_name.clone(),
             doctor_name: state.doctor_name.clone(),
+            clinical_theme: state.clinical_theme,
         }
     }
 
@@ -147,6 +149,7 @@ impl UserPreferences {
             .map(str::to_string);
         state.clinic_name = self.clinic_name.clone();
         state.doctor_name = self.doctor_name.clone();
+        state.clinical_theme = self.clinical_theme;
     }
 
     fn to_json_string(&self) -> Result<String, serde_json::Error> {
@@ -170,6 +173,7 @@ impl UserPreferences {
             "dicom_root_dir": self.dicom_root_dir,
             "clinic_name": self.clinic_name,
             "doctor_name": self.doctor_name,
+            "clinical_theme": self.clinical_theme.as_id(),
         });
         serde_json::to_string_pretty(&val)
     }
@@ -233,6 +237,11 @@ impl UserPreferences {
                 .map(str::to_string),
             clinic_name: get_str("clinic_name", &defaults.clinic_name),
             doctor_name: get_str("doctor_name", &defaults.doctor_name),
+            clinical_theme: obj
+                .get("clinical_theme")
+                .and_then(Value::as_str)
+                .map(crate::theme::ClinicalTheme::from_id)
+                .unwrap_or(defaults.clinical_theme),
         })
     }
 }
@@ -306,6 +315,7 @@ mod tests {
             dicom_root_dir: None,
             clinic_name: String::new(),
             doctor_name: String::new(),
+            clinical_theme: crate::theme::ClinicalTheme::DarkRadiology,
         };
 
         let custom = UserPreferences {
@@ -327,6 +337,7 @@ mod tests {
             dicom_root_dir: Some("/Volumes/ClinicSSD/DICOM".to_string()),
             clinic_name: "Clínica Ortho".to_string(),
             doctor_name: "Dra. Demo".to_string(),
+            clinical_theme: crate::theme::ClinicalTheme::LightClinic,
         };
 
         let json = custom.to_json_string().expect("serialize prefs");

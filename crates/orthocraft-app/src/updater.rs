@@ -16,7 +16,7 @@ use eframe::egui::{self, Align, Color32, CornerRadius, Layout, RichText, Stroke,
 use serde_json::Value;
 
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_CARD, BORDER_SUBTLE, TEXT_MUTED,
+    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BORDER_SUBTLE, TEXT_MUTED, palette,
 };
 
 const REPO_API_URL: &str =
@@ -167,18 +167,19 @@ impl UpdaterState {
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .fixed_size(Vec2::new(460.0, 0.0))
             .show(ctx, |ui| {
+                let pal = palette(ctx);
                 egui::Frame::NONE
-                    .fill(BG_CARD)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .fill(pal.bg_card)
+                    .stroke(Stroke::new(1.0, pal.border_subtle))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("Versión instalada:").color(TEXT_MUTED));
+                            ui.label(RichText::new("Versión instalada:").color(pal.text_muted));
                             ui.label(
                                 RichText::new(format!("v{CURRENT_VERSION}"))
                                     .strong()
-                                    .color(Color32::WHITE),
+                                    .color(pal.text_strong),
                             );
                         });
                         if let Some(ref root) = self.repo_root {

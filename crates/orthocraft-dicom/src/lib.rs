@@ -1554,6 +1554,199 @@ pub fn extract_cbct_surface_points(
     pts
 }
 
+/// Casts a single orthographic ray through the 3D CBCT volume (matching `volume.wgsl` camera
+/// basis & adaptive HU thresholds) and returns the first visible surface hit in mm.
+#[allow(clippy::too_many_arguments)]
+pub fn raycast_volume_3d_mm(
+    vol: &DicomVolume,
+    mode: VolumeRenderMode,
+    yaw_rad: f32,
+    pitch_rad: f32,
+    zoom: f32,
+    pan_mm: [f32; 2],
+    threshold_offset_hu: f32,
+    clip_min: [f32; 3],
+    clip_max: [f32; 3],
+    uv_norm: [f32; 2],
+    aspect: f32,
+) -> Option<[f64; 3]> {
+    let [lx, ly, lz] = vol.size_mm();
+    let center = [lx * 0.5, ly * 0.5, lz * 0.5];
+    let radius = (lx * lx + ly * ly + lz * lz).sqrt() * 0.52;
+
+    let cy = (yaw_rad as f64).cos();
+    let sy = (yaw_rad as f64).sin();
+    let cp = (pitch_rad as f64).cos();
+    let sp = (pitch_rad as f64).sin();
+
+    let fwd = [-sy * cp, cy * cp, -sp];
+    let right = [cy, sy, 0.0];
+    let up = [-sy * sp, cy * sp, cp];
+
+    let max_dim = lx.max(ly).max(lz).max(1.0);
+    let safe_zoom = (zoom as f64).clamp(0.35, 5.0);
+    let half_span = (max_dim * 0.62) / safe_zoom;
+    let cam_target = [
+        center[0] + right[0] * (pan_mm[0] as f64) + up[0] * (pan_mm[1] as f64),
+        center[1] + right[1] * (pan_mm[0] as f64) + up[1] * (pan_mm[1] as f64),
+        center[2] + right[2] * (pan_mm[0] as f64) + up[2] * (pan_mm[1] as f64),
+    ];
+
+    let cu = (uv_norm[0] as f64 * 2.0 - 1.0) * half_span * (aspect.max(0.1) as f64);
+    let cv = (1.0 - uv_norm[1] as f64 * 2.0) * half_span;
+    let ro = [
+        cam_target[0] - fwd[0] * radius * 1.6 + right[0] * cu + up[0] * cv,
+        cam_target[1] - fwd[1] * radius * 1.6 + right[1] * cu + up[1] * cv,
+        cam_target[2] - fwd[2] * radius * 1.6 + right[2] * cu + up[2] * cv,
+    ];
+
+    let bmin = [
+        clip_min[0].clamp(0.0, 1.0) as f64 * lx,
+        clip_min[1].clamp(0.0, 1.0) as f64 * ly,
+        clip_min[2].clamp(0.0, 1.0) as f64 * lz,
+    ];
+    let bmax = [
+        clip_max[0].clamp(0.0, 1.0) as f64 * lx,
+        clip_max[1].clamp(0.0, 1.0) as f64 * ly,
+        clip_max[2].clamp(0.0, 1.0) as f64 * lz,
+    ];
+
+    let mut tmin = f64::NEG_INFINITY;
+    let mut tmax = f64::INFINITY;
+    for a in 0..3 {
+        if fwd[a].abs() < 1e-8 {
+            if ro[a] < bmin[a] || ro[a] > bmax[a] {
+                return None;
+            }
+        } else {
+            let t1 = (bmin[a] - ro[a]) / fwd[a];
+            let t2 = (bmax[a] - ro[a]) / fwd[a];
+            tmin = tmin.max(t1.min(t2));
+            tmax = tmax.min(t1.max(t2));
+        }
+    }
+    let t0 = tmin.max(0.0);
+    if tmax <= t0 {
+        return None;
+    }
+
+    let range = (vol.max_hu as f32 - vol.min_hu as f32).max(1.0);
+    let thr_bone = (vol.min_hu as f32 + range * 0.48).clamp(250.0, 950.0) + threshold_offset_hu;
+    let thr_enamel = (vol.min_hu as f32 + range * 0.68).clamp(900.0, 2100.0) + threshold_offset_hu;
+    let thr_soft = (vol.min_hu as f32 + range * 0.24).clamp(-450.0, -50.0) + threshold_offset_hu;
+    let thr_air = -500.0 + threshold_offset_hu * 0.5;
+    let step_mm = (max_dim / 320.0).max(0.18);
+
+    let pt_at = |t: f64| -> [f64; 3] {
+        [
+            (ro[0] + fwd[0] * t).clamp(0.0, lx),
+            (ro[1] + fwd[1] * t).clamp(0.0, ly),
+            (ro[2] + fwd[2] * t).clamp(0.0, lz),
+        ]
+    };
+    let sample_t = |t: f64| -> f32 {
+        let p = pt_at(t);
+        vol.sample_mm(p[0], p[1], p[2])
+    };
+    let bisect = |mut lo: f64, mut hi: f64, thr: f32, above: bool| -> f64 {
+        for _ in 0..4 {
+            let mid = 0.5 * (lo + hi);
+            let hit = if above {
+                sample_t(mid) >= thr
+            } else {
+                sample_t(mid) <= thr
+            };
+            if hit {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+
+    let mut t = t0;
+    let mut t_prev = t0;
+    let mut entered_head = false;
+    let mut best_t = t0;
+    let mut best_hu = f32::NEG_INFINITY;
+
+    while t <= tmax {
+        let hu = sample_t(t);
+        match mode {
+            VolumeRenderMode::Bone3D | VolumeRenderMode::BoneDensity => {
+                if hu >= thr_bone {
+                    return Some(pt_at(bisect(t_prev, t, thr_bone, true)));
+                }
+            }
+            VolumeRenderMode::DentalEnamel => {
+                if hu >= thr_enamel {
+                    return Some(pt_at(bisect(t_prev, t, thr_enamel, true)));
+                }
+            }
+            VolumeRenderMode::SoftTissue => {
+                if hu >= thr_soft {
+                    return Some(pt_at(bisect(t_prev, t, thr_soft, true)));
+                }
+            }
+            VolumeRenderMode::Airway => {
+                if hu > thr_soft {
+                    entered_head = true;
+                } else if entered_head && hu <= thr_air {
+                    return Some(pt_at(bisect(t_prev, t, thr_air, false)));
+                }
+            }
+            VolumeRenderMode::Mip | VolumeRenderMode::XRaySum => {
+                if hu > best_hu {
+                    best_hu = hu;
+                    best_t = t;
+                }
+            }
+        }
+        t_prev = t;
+        t += step_mm;
+    }
+
+    if matches!(mode, VolumeRenderMode::Mip | VolumeRenderMode::XRaySum) && best_hu >= thr_soft {
+        Some(pt_at(best_t))
+    } else {
+        None
+    }
+}
+
+/// Projects a 2D axial `(x, y)` coordinate in mm onto the Catmull-Rom panoramic arch curve,
+/// returning its normalized physical arc-length fraction in `0.0..=1.0`.
+pub fn project_xy_onto_panoramic_curve(ctrl_mm: &[[f64; 2]], xy_mm: [f64; 2]) -> Option<f64> {
+    let dense = eval_catmull_rom_2d(ctrl_mm, 16);
+    if dense.len() < 2 {
+        return None;
+    }
+    let mut total_len = 0.0f64;
+    let mut best_dist_sq = f64::INFINITY;
+    let mut best_arc = 0.0f64;
+    for w in dense.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let seg_len_sq = dx * dx + dy * dy;
+        let seg_len = seg_len_sq.sqrt();
+        if seg_len > 1e-9 {
+            let s =
+                (((xy_mm[0] - a[0]) * dx + (xy_mm[1] - a[1]) * dy) / seg_len_sq).clamp(0.0, 1.0);
+            let px = a[0] + dx * s;
+            let py = a[1] + dy * s;
+            let d2 = (xy_mm[0] - px).powi(2) + (xy_mm[1] - py).powi(2);
+            if d2 < best_dist_sq {
+                best_dist_sq = d2;
+                best_arc = total_len + seg_len * s;
+            }
+        }
+        total_len += seg_len;
+    }
+    (total_len > 1e-6).then(|| (best_arc / total_len).clamp(0.0, 1.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1749,5 +1942,38 @@ mod tests {
         // Focal Z targeting: finds arch on slice inside dental band, returns None on empty outer slice
         assert!(estimate_auto_arch_curve_at_z_mm(&shifted, Some(24), 6.0).is_some());
         assert!(estimate_auto_arch_curve_at_z_mm(&shifted, Some(2), 4.0).is_none());
+    }
+
+    #[test]
+    fn raycast_volume_3d_and_curve_projection_sync_mpr() {
+        let vol = generate_demo_cbct();
+        let [lx, ly, lz] = vol.size_mm();
+        let hit = raycast_volume_3d_mm(
+            &vol,
+            VolumeRenderMode::Bone3D,
+            0.0,
+            0.0,
+            1.0,
+            [0.0, 0.0],
+            0.0,
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.5, 0.5],
+            1.0,
+        )
+        .expect("center ray should hit demo CBCT bone");
+        assert!(hit[0] >= 0.0 && hit[0] <= lx);
+        assert!(hit[1] >= 0.0 && hit[1] <= ly);
+        assert!(hit[2] >= 0.0 && hit[2] <= lz);
+
+        let curve = vol.default_panoramic_curve_mm();
+        let t_r = project_xy_onto_panoramic_curve(&curve, curve[0]).expect("right projection");
+        let t_mid = project_xy_onto_panoramic_curve(&curve, curve[curve.len() / 2])
+            .expect("anterior projection");
+        let t_l = project_xy_onto_panoramic_curve(&curve, curve[curve.len() - 1])
+            .expect("left projection");
+        assert!((0.0..0.35).contains(&t_r));
+        assert!((0.35..0.65).contains(&t_mid));
+        assert!((0.65..=1.0).contains(&t_l));
     }
 }

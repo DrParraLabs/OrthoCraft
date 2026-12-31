@@ -1,4 +1,4 @@
-use eframe::egui::{self, Align, Color32, Layout, RichText, Ui, Vec2};
+use eframe::egui::{self, Align, Layout, RichText, Ui, Vec2};
 
 use crate::state::WorkspaceMode;
 use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, TEXT_MUTED};
@@ -106,7 +106,13 @@ impl OrthoCraftApp {
                                 .color(ACCENT_AMBER),
                         );
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&rk).monospace().strong().size(12.5).color(Color32::WHITE));
+                            ui.label(
+                                RichText::new(&rk)
+                                    .monospace()
+                                    .strong()
+                                    .size(12.5)
+                                    .color(crate::theme::palette(ui.ctx()).text_strong),
+                            );
                             if ui.small_button("Copiar").clicked() {
                                 ui.ctx().copy_text(rk.clone());
                                 self.state.status_message = Some("Clave de Recuperación copiada al portapapeles.".into());
@@ -745,6 +751,17 @@ impl OrthoCraftApp {
                     if prefs_changed {
                         self.state.save_user_preferences();
                     }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Tema visual:").size(11.0).color(TEXT_MUTED));
+                        let prev_theme = self.state.clinical_theme;
+                        for th in crate::theme::ClinicalTheme::ALL {
+                            ui.selectable_value(&mut self.state.clinical_theme, th, th.label());
+                        }
+                        if self.state.clinical_theme != prev_theme {
+                            self.state.save_user_preferences();
+                        }
+                    });
                 });
 
                 ui.add_space(8.0);
@@ -1015,10 +1032,29 @@ impl OrthoCraftApp {
                     }
                     if ui
                         .button("Configuración")
-                        .on_hover_text("Configurar modelos IA locales y atlas 3D")
+                        .on_hover_text("Configurar clínica, tema, modelos IA locales y atlas 3D")
                         .clicked()
                     {
                         self.state.show_model_setup = true;
+                    }
+                    let theme_lbl = match self.state.clinical_theme {
+                        crate::theme::ClinicalTheme::DarkRadiology => "☀ Claro",
+                        crate::theme::ClinicalTheme::LightClinic => "🌙 Oscuro",
+                    };
+                    if ui
+                        .button(theme_lbl)
+                        .on_hover_text("Cambiar entre tema Oscuro (Radiología) y Claro (Consulta)")
+                        .clicked()
+                    {
+                        self.state.clinical_theme = match self.state.clinical_theme {
+                            crate::theme::ClinicalTheme::DarkRadiology => {
+                                crate::theme::ClinicalTheme::LightClinic
+                            }
+                            crate::theme::ClinicalTheme::LightClinic => {
+                                crate::theme::ClinicalTheme::DarkRadiology
+                            }
+                        };
+                        self.state.save_user_preferences();
                     }
                 });
             });
@@ -1036,7 +1072,7 @@ impl OrthoCraftApp {
                         RichText::new("OrthoCraft")
                             .strong()
                             .size(26.0)
-                            .color(Color32::WHITE),
+                            .color(crate::theme::palette(ui.ctx()).text_strong),
                     );
                     ui.label(
                         RichText::new("Ortodoncia Digital · 100% Local y Privado")
@@ -1055,7 +1091,7 @@ impl OrthoCraftApp {
                             RichText::new("Ver Pacientes")
                                 .strong()
                                 .size(16.0)
-                                .color(Color32::WHITE),
+                                .color(crate::theme::palette(ui.ctx()).text_strong),
                         );
                         ui.add_space(6.0);
                         ui.label(
@@ -1082,7 +1118,7 @@ impl OrthoCraftApp {
                             RichText::new("Análisis Rápido")
                                 .strong()
                                 .size(16.0)
-                                .color(Color32::WHITE),
+                                .color(crate::theme::palette(ui.ctx()).text_strong),
                         );
                         ui.add_space(6.0);
                         ui.label(
