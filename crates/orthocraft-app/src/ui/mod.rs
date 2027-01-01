@@ -10,9 +10,11 @@ use orthocraft_ortho::{BoltonDiagnosis, CrowdingSeverity};
 use crate::dicom_ui::{draw_dicom_side_panel, draw_dicom_workspace};
 use crate::photos_ui::{draw_photos_side_panel, draw_photos_workspace};
 use crate::radiographs_ui::{draw_radiographs_side_panel, draw_radiographs_workspace};
-use crate::state::{AppState, SegmentationSource, ToolMode, UndoAction3D, WorkspaceMode};
+use crate::state::{
+    AppState, Models3DInspectorTab, SegmentationSource, ToolMode, UndoAction3D, WorkspaceMode,
+};
 use crate::theme::{
-    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BORDER_SUBTLE, TEXT_MUTED, card_frame,
+    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, TEXT_MUTED, card_frame,
     inspector_section, set_inspector_section_open,
 };
 
@@ -319,8 +321,17 @@ impl eframe::App for OrthoCraftApp {
             }
         }
 
+        let central_bg = match self.state.workspace_mode {
+            WorkspaceMode::Models3D | WorkspaceMode::ClinicalPhotos => {
+                crate::theme::palette(&ctx).bg_panel
+            }
+            // Grayscale radiographs and CBCT slices stay on a dark neutral diagnostic frame.
+            WorkspaceMode::Cephalometry2D | WorkspaceMode::DicomCbct => {
+                Color32::from_rgb(17, 19, 24)
+            }
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(17, 19, 24)))
+            .frame(egui::Frame::NONE.fill(central_bg))
             .show(ui, |ui| match self.state.workspace_mode {
                 WorkspaceMode::Models3D => self.draw_viewport(ui),
                 WorkspaceMode::Cephalometry2D => draw_radiographs_workspace(
@@ -479,12 +490,16 @@ impl OrthoCraftApp {
     fn draw_top_bar(&mut self, ui: &mut Ui) {
         let pal = crate::theme::palette(ui.ctx());
         ui.horizontal(|ui| {
+            // Brand + subtle 100% Local badge
             if ui
-                .button(
-                    RichText::new("OrthoCraft")
-                        .strong()
-                        .size(14.5)
-                        .color(pal.text_strong),
+                .add(
+                    egui::Button::new(
+                        RichText::new("OrthoCraft")
+                            .strong()
+                            .size(15.5)
+                            .color(pal.text_strong),
+                    )
+                    .frame(false),
                 )
                 .on_hover_text("Volver a la pantalla de inicio")
                 .clicked()
@@ -492,57 +507,40 @@ impl OrthoCraftApp {
                 self.state.presentation_mode = false;
                 self.state.show_welcome = true;
             }
-            ui.label(
-                RichText::new(format!("v{} · Local", env!("CARGO_PKG_VERSION")))
-                    .size(11.0)
-                    .color(pal.accent_emerald),
-            );
+            egui::Frame::NONE
+                .fill(pal.accent_emerald.gamma_multiply(0.14))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(7, 2))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Local")
+                            .strong()
+                            .size(10.0)
+                            .color(pal.accent_emerald),
+                    );
+                });
 
-            ui.separator();
+            ui.add_space(4.0);
 
-            // Workspace mode switcher with live case pipeline status dots
-            let n_rx = usize::from(self.state.radiographs_ui.panoramic.is_loaded())
-                + usize::from(self.state.ceph_ui.texture.is_some())
-                + usize::from(self.state.radiographs_ui.frontal_pa.is_loaded());
-            let tabs = format_case_pipeline_tabs(
-                self.state.photos_ui.photos.len(),
-                n_rx,
-                !self.state.ceph_ui.points.is_empty(),
-                self.state.upper.is_some(),
-                self.state.lower.is_some(),
-                self.state.dicom_ui.volume.is_some(),
-            );
-            let modes = [
-                WorkspaceMode::ClinicalPhotos,
-                WorkspaceMode::Cephalometry2D,
-                WorkspaceMode::Models3D,
-                WorkspaceMode::DicomCbct,
-            ];
-            for (mode, (lbl, populated)) in modes.into_iter().zip(tabs) {
-                let selected = self.state.workspace_mode == mode;
-                let text = if selected {
-                    RichText::new(lbl).strong()
-                } else if populated {
-                    RichText::new(lbl).color(pal.accent_emerald)
-                } else {
-                    RichText::new(lbl)
-                };
-                if ui.selectable_label(selected, text).clicked() {
-                    self.state.workspace_mode = mode;
-                }
-            }
-
-            ui.separator();
-
+            // Patient chip
             let active_patient_lbl = self
                 .state
                 .active_patient_id
                 .and_then(|pid| self.state.patients_cache.iter().find(|p| p.id == pid))
-                .map(|p| format!("Paciente: {}", p.code_or_name))
+                .map(|p| p.code_or_name.clone())
                 .unwrap_or_else(|| "Pacientes".to_string());
             if ui
-                .button(active_patient_lbl)
-                .on_hover_text("Registro local opt-in de pacientes y visitas (SQLite)")
+                .add(
+                    egui::Button::new(
+                        RichText::new(active_patient_lbl)
+                            .size(12.0)
+                            .color(pal.text_strong),
+                    )
+                    .fill(pal.bg_subtle)
+                    .stroke(Stroke::new(0.8, pal.border_subtle))
+                    .corner_radius(CornerRadius::same(14)),
+                )
+                .on_hover_text("Registro local cifrado de pacientes y visitas (SQLite)")
                 .clicked()
             {
                 self.state.show_patients_window = !self.state.show_patients_window;
@@ -551,30 +549,42 @@ impl OrthoCraftApp {
                 }
             }
 
-            let can_undo = match self.state.workspace_mode {
-                WorkspaceMode::Models3D => self.state.can_undo_3d(),
-                WorkspaceMode::Cephalometry2D => self.state.ceph_ui.can_undo(),
-                WorkspaceMode::ClinicalPhotos => self.state.photos_ui.can_undo(),
-                WorkspaceMode::DicomCbct => false,
-            };
-            let undo_label = if cfg!(target_os = "macos") {
-                "Deshacer (⌘Z)"
-            } else {
-                "Deshacer (Ctrl+Z)"
-            };
-            if ui
-                .add_enabled(can_undo, egui::Button::new(undo_label))
-                .clicked()
-            {
-                match self.state.workspace_mode {
-                    WorkspaceMode::Models3D => self.state.undo_3d(),
-                    WorkspaceMode::Cephalometry2D => self.state.ceph_ui.undo(),
-                    WorkspaceMode::ClinicalPhotos => self.state.photos_ui.undo(ui.ctx()),
-                    WorkspaceMode::DicomCbct => {}
-                }
-            }
+            ui.add_space(6.0);
 
+            // Apple/Google segmented control for the 4 clinical pipeline modules
+            let n_rx = usize::from(self.state.radiographs_ui.panoramic.is_loaded())
+                + usize::from(self.state.ceph_ui.texture.is_some())
+                + usize::from(self.state.radiographs_ui.frontal_pa.is_loaded());
+            let populated = [
+                !self.state.photos_ui.photos.is_empty(),
+                n_rx > 0 || !self.state.ceph_ui.points.is_empty(),
+                self.state.upper.is_some() || self.state.lower.is_some(),
+                self.state.dicom_ui.volume.is_some(),
+            ];
+            let tabs = [
+                (WorkspaceMode::ClinicalPhotos, "Fotografías", populated[0]),
+                (WorkspaceMode::Cephalometry2D, "Radiografías", populated[1]),
+                (WorkspaceMode::Models3D, "Modelos 3D", populated[2]),
+                (WorkspaceMode::DicomCbct, "CBCT", populated[3]),
+            ];
+            crate::theme::segmented_container(ui, |ui| {
+                for (mode, lbl, has_data) in tabs {
+                    let selected = self.state.workspace_mode == mode;
+                    let dot = (has_data && !selected).then_some(pal.accent_emerald);
+                    if crate::theme::segmented_tab(ui, selected, lbl, dot).clicked() {
+                        self.state.workspace_mode = mode;
+                    }
+                }
+            });
+
+            // Right-side utility controls + primary chairside pill button
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if crate::theme::primary_pill_button(ui, "Presentar")
+                    .on_hover_text("Modo presentación limpio para paciente (F11)")
+                    .clicked()
+                {
+                    self.state.presentation_mode = true;
+                }
                 if ui
                     .button("Configuración")
                     .on_hover_text("Configuración clínica, tema, modelos IA locales y atlas 3D")
@@ -582,27 +592,10 @@ impl OrthoCraftApp {
                 {
                     self.state.show_model_setup = !self.state.show_model_setup;
                 }
-                let theme_lbl = match self.state.clinical_theme {
-                    crate::theme::ClinicalTheme::DarkRadiology => "☀ Claro",
-                    crate::theme::ClinicalTheme::LightClinic => "🌙 Oscuro",
-                };
-                if ui
-                    .button(theme_lbl)
-                    .on_hover_text("Cambiar entre tema Oscuro (Radiología) y Claro (Consulta)")
-                    .clicked()
-                {
-                    self.state.clinical_theme = match self.state.clinical_theme {
-                        crate::theme::ClinicalTheme::DarkRadiology => {
-                            crate::theme::ClinicalTheme::LightClinic
-                        }
-                        crate::theme::ClinicalTheme::LightClinic => {
-                            crate::theme::ClinicalTheme::DarkRadiology
-                        }
-                    };
-                    self.state.save_user_preferences();
-                }
                 let upd_label = if self.state.updater.has_update() {
-                    RichText::new("● Actualizar").strong().color(ACCENT_EMERALD)
+                    RichText::new("● Actualizar")
+                        .strong()
+                        .color(pal.accent_emerald)
                 } else {
                     RichText::new("Actualizar")
                 };
@@ -616,27 +609,61 @@ impl OrthoCraftApp {
                         self.state.updater.start_check();
                     }
                 }
+                let theme_lbl = match self.state.clinical_theme {
+                    crate::theme::ClinicalTheme::LightClinic => "🌙",
+                    crate::theme::ClinicalTheme::DarkRadiology => "☀",
+                };
                 if ui
-                    .button(RichText::new("Presentar").color(ACCENT_TEAL))
-                    .on_hover_text("Modo presentación limpio para paciente (F11)")
+                    .button(theme_lbl)
+                    .on_hover_text("Cambiar entre tema Claro (Consulta) y Oscuro (Radiología)")
                     .clicked()
                 {
-                    self.state.presentation_mode = true;
+                    self.state.clinical_theme = match self.state.clinical_theme {
+                        crate::theme::ClinicalTheme::LightClinic => {
+                            crate::theme::ClinicalTheme::DarkRadiology
+                        }
+                        crate::theme::ClinicalTheme::DarkRadiology => {
+                            crate::theme::ClinicalTheme::LightClinic
+                        }
+                    };
+                    self.state.save_user_preferences();
+                }
+                let can_undo = match self.state.workspace_mode {
+                    WorkspaceMode::Models3D => self.state.can_undo_3d(),
+                    WorkspaceMode::Cephalometry2D => self.state.ceph_ui.can_undo(),
+                    WorkspaceMode::ClinicalPhotos => self.state.photos_ui.can_undo(),
+                    WorkspaceMode::DicomCbct => false,
+                };
+                let undo_tip = if cfg!(target_os = "macos") {
+                    "Deshacer (⌘Z)"
+                } else {
+                    "Deshacer (Ctrl+Z)"
+                };
+                if ui
+                    .add_enabled(can_undo, egui::Button::new("↩"))
+                    .on_hover_text(undo_tip)
+                    .clicked()
+                {
+                    match self.state.workspace_mode {
+                        WorkspaceMode::Models3D => self.state.undo_3d(),
+                        WorkspaceMode::Cephalometry2D => self.state.ceph_ui.undo(),
+                        WorkspaceMode::ClinicalPhotos => self.state.photos_ui.undo(ui.ctx()),
+                        WorkspaceMode::DicomCbct => {}
+                    }
                 }
             });
         });
     }
 
     fn draw_presentation_hud(&mut self, ctx: &egui::Context) {
+        let pal = crate::theme::palette(ctx);
         egui::Area::new(egui::Id::unique("chairside_presentation_hud"))
             .anchor(egui::Align2::CENTER_TOP, egui::Vec2::new(0.0, 12.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(18, 22, 29, 232))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(12, 7))
+                crate::theme::floating_hud_frame(ctx)
+                    .corner_radius(CornerRadius::same(16))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             let title = self
@@ -650,8 +677,8 @@ impl OrthoCraftApp {
                             ui.label(
                                 RichText::new(title)
                                     .strong()
-                                    .size(12.0)
-                                    .color(Color32::WHITE),
+                                    .size(12.5)
+                                    .color(pal.text_strong),
                             );
                             ui.separator();
 
@@ -910,9 +937,9 @@ impl OrthoCraftApp {
             };
             let msg = self.state.status_message.as_deref().unwrap_or(default_msg);
             let msg_color = if self.state.status_is_error {
-                ACCENT_ROSE
+                pal.accent_rose
             } else {
-                TEXT_MUTED
+                pal.text_muted
             };
             ui.label(RichText::new(msg).size(11.5).color(msg_color));
 
@@ -926,14 +953,16 @@ impl OrthoCraftApp {
                     }
                     _ => "⌘Z: Deshacer · Zoom: Pellizcar/Rueda · Pan: Arrastrar",
                 };
-                ui.label(RichText::new(hints).size(11.0).color(TEXT_MUTED));
+                ui.label(RichText::new(hints).size(11.0).color(pal.text_muted));
             });
         });
     }
 
     fn draw_side_panel(&mut self, ui: &mut Ui) {
+        let pal = crate::theme::palette(ui.ctx());
         // Auto-collapse "Modelos STL" once both arches are loaded (still reopenable on click)
         let both_loaded = self.state.upper.is_some() && self.state.lower.is_some();
+        let any_loaded = self.state.upper.is_some() || self.state.lower.is_some();
         let hold_open =
             self.state.viewing_prev_models_visit.is_some() || self.state.icp_compare_active;
         if both_loaded && !hold_open && !self.state.models_stl_auto_collapsed {
@@ -943,242 +972,324 @@ impl OrthoCraftApp {
             self.state.models_stl_auto_collapsed = false;
         }
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            // 1. Modelos STL
-            let (stl_badge, stl_col) =
-                match (self.state.upper.is_some(), self.state.lower.is_some()) {
-                    (true, true) => ("Sup ✓ · Inf ✓", ACCENT_EMERALD),
-                    (true, false) => ("Solo Sup.", ACCENT_TEAL),
-                    (false, true) => ("Solo Inf.", ACCENT_TEAL),
-                    (false, false) => ("Sin STL", TEXT_MUTED),
+        // Fixed top summary KPI strip (Option A — Stitch Modern Clinical Light)
+        let bolton_res = self.state.bolton.evaluate();
+        if any_loaded {
+            let (bolton_val, bolton_col) = if let Some(ref ant) = bolton_res.anterior_6 {
+                let col = if ant.diagnosis == BoltonDiagnosis::Normal {
+                    pal.accent_emerald
+                } else {
+                    pal.accent_amber
                 };
-            inspector_section(
-                ui,
-                "m3d_sec_models",
-                "Modelos STL",
-                Some((stl_badge, stl_col)),
-                !both_loaded,
-                |ui| {
-                    if let Some(vid) = self.state.loaded_visit_id
-                        && let Some(v) = self.state.visits_cache.iter().find(|v| v.id == vid)
-                    {
-                        ui.label(
-                            RichText::new(format!("Registro activo: {} · {}", v.label, v.date_iso))
-                                .size(11.0)
-                                .color(ACCENT_TEAL),
-                        );
-                    }
-                    if let Some(prev_vid) = self.state.viewing_prev_models_visit {
-                        let prev_lbl = self
-                            .state
-                            .visits_cache
-                            .iter()
-                            .find(|v| v.id == prev_vid)
-                            .map(|v| format!("{} · {}", v.label, v.date_iso))
-                            .unwrap_or_else(|| format!("#{prev_vid}"));
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("Viendo STL de {prev_lbl} (solo lectura)"))
-                                    .size(10.5)
-                                    .color(ACCENT_AMBER),
-                            );
-                            if ui.small_button("Volver al actual").clicked() {
-                                self.state.exit_prev_models_preview();
-                            }
-                        });
-                        ui.add_space(4.0);
-                    } else if self.state.loaded_visit_id.is_some() {
-                        ui.add_space(4.0);
-                    }
-                    self.draw_arch_card(ui, ArchKind::Upper);
-                    ui.add_space(6.0);
-                    self.draw_arch_card(ui, ArchKind::Lower);
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .small_button("Cargar Demo")
-                            .on_hover_text("Genera arcadas de demostración en memoria")
-                            .clicked()
-                        {
-                            self.state.load_demo_arches();
-                        }
-                        if self.state.active_patient_id.is_some()
-                            && !self.state.visits_cache.is_empty()
-                        {
-                            let mut load_models_vid: Option<i64> = None;
-                            ui.menu_button("Ver fechas previas…", |ui| {
-                                for v in &self.state.visits_cache {
-                                    let is_active = self.state.loaded_visit_id == Some(v.id);
-                                    let lbl = if is_active {
-                                        format!("{} · {} (actual)", v.label, v.date_iso)
-                                    } else {
-                                        format!("{} · {}", v.label, v.date_iso)
-                                    };
-                                    if ui.button(lbl).clicked() {
-                                        load_models_vid = Some(v.id);
-                                        ui.close();
-                                    }
-                                }
-                            });
-                            if let Some(vid) = load_models_vid {
-                                self.state.load_visit_models_only(vid);
-                            }
-                        }
-                    });
-                },
+                (format!("{:.1}%", ant.ratio_percent), col)
+            } else {
+                ("—".to_string(), pal.text_muted)
+            };
+            let disc_res = self.state.upper_discrepancy.evaluate();
+            let (disc_val, disc_col) = if self.state.upper_discrepancy.required_space_mm > 0.0 {
+                let col = if disc_res.discrepancy_mm >= -1.0 {
+                    pal.accent_emerald
+                } else {
+                    pal.accent_rose
+                };
+                (format!("{:+.1} mm", disc_res.discrepancy_mm), col)
+            } else {
+                ("—".to_string(), pal.text_muted)
+            };
+            let (seg_lbl, seg_col) = format_segmentation_badge(
+                self.state.upper.as_ref().and_then(|a| a.seg_source),
+                self.state.lower.as_ref().and_then(|a| a.seg_source),
             );
+            ui.columns(3, |cols| {
+                crate::theme::kpi_chip(&mut cols[0], "Bolton Ant.", &bolton_val, bolton_col);
+                crate::theme::kpi_chip(&mut cols[1], "Discrep. Sup.", &disc_val, disc_col);
+                crate::theme::kpi_chip(&mut cols[2], "Coronas", &seg_lbl, seg_col);
+            });
+            ui.add_space(8.0);
+        }
 
-            // 2. Mediciones 3D (only shown in inspector when there are measurements; toggle button lives in the 3D viewport HUD)
-            if !self.state.measurements.is_empty() {
-                let ruler_badge = format!("{} med.", self.state.measurements.len());
+        // 3 focused inspector sub-tabs instead of a tall wall of 8 accordions
+        crate::theme::segmented_container(ui, |ui| {
+            let tab_w = (ui.available_width() - 8.0).max(180.0) / 3.0;
+            for tab in Models3DInspectorTab::ALL {
+                let selected = self.state.models_3d_tab == tab;
+                let btn = egui::Button::new(if selected {
+                    RichText::new(tab.label())
+                        .strong()
+                        .size(11.5)
+                        .color(pal.accent_teal)
+                } else {
+                    RichText::new(tab.label()).size(11.5).color(pal.text_muted)
+                })
+                .fill(if selected {
+                    pal.bg_card
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(if selected {
+                    Stroke::new(0.8, pal.border_subtle)
+                } else {
+                    Stroke::NONE
+                })
+                .corner_radius(CornerRadius::same(8))
+                .min_size(egui::Vec2::new(tab_w, 25.0));
+                if ui.add(btn).clicked() {
+                    self.state.models_3d_tab = tab;
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| match self.state.models_3d_tab {
+            Models3DInspectorTab::Diagnosis => {
+                // 1. Modelos STL
+                let (stl_badge, stl_col) =
+                    match (self.state.upper.is_some(), self.state.lower.is_some()) {
+                        (true, true) => ("Sup ✓ · Inf ✓", pal.accent_emerald),
+                        (true, false) => ("Solo Sup.", pal.accent_teal),
+                        (false, true) => ("Solo Inf.", pal.accent_teal),
+                        (false, false) => ("Sin STL", pal.text_muted),
+                    };
                 inspector_section(
                     ui,
-                    "m3d_sec_ruler",
-                    "Mediciones 3D",
-                    Some((&ruler_badge, ACCENT_TEAL)),
-                    true,
+                    "m3d_sec_models",
+                    "Modelos 3D (STL / PLY / OBJ)",
+                    Some((stl_badge, stl_col)),
+                    !both_loaded,
                     |ui| {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Limpiar todas").clicked() {
-                                    let prev = std::mem::take(&mut self.state.measurements);
-                                    self.state.clear_all_measurement_links();
-                                    self.state
-                                        .push_undo_3d(UndoAction3D::MeasurementsCleared(prev));
-                                    self.state.pending_point = None;
+                        if let Some(vid) = self.state.loaded_visit_id
+                            && let Some(v) = self.state.visits_cache.iter().find(|v| v.id == vid)
+                        {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Registro activo: {} · {}",
+                                    v.label, v.date_iso
+                                ))
+                                .size(11.0)
+                                .color(pal.accent_teal),
+                            );
+                        }
+                        if let Some(prev_vid) = self.state.viewing_prev_models_visit {
+                            let prev_lbl = self
+                                .state
+                                .visits_cache
+                                .iter()
+                                .find(|v| v.id == prev_vid)
+                                .map(|v| format!("{} · {}", v.label, v.date_iso))
+                                .unwrap_or_else(|| format!("#{prev_vid}"));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Viendo STL de {prev_lbl} (solo lectura)"
+                                    ))
+                                    .size(10.5)
+                                    .color(pal.accent_amber),
+                                );
+                                if ui.small_button("Volver al actual").clicked() {
+                                    self.state.exit_prev_models_preview();
                                 }
                             });
+                            ui.add_space(4.0);
+                        } else if self.state.loaded_visit_id.is_some() {
+                            ui.add_space(4.0);
+                        }
+                        self.draw_arch_card(ui, ArchKind::Upper);
+                        ui.add_space(6.0);
+                        self.draw_arch_card(ui, ArchKind::Lower);
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button("Cargar Demo")
+                                .on_hover_text("Genera arcadas de demostración en memoria")
+                                .clicked()
+                            {
+                                self.state.load_demo_arches();
+                            }
+                            if self.state.active_patient_id.is_some()
+                                && !self.state.visits_cache.is_empty()
+                            {
+                                let mut load_models_vid: Option<i64> = None;
+                                ui.menu_button("Ver fechas previas…", |ui| {
+                                    for v in &self.state.visits_cache {
+                                        let is_active = self.state.loaded_visit_id == Some(v.id);
+                                        let lbl = if is_active {
+                                            format!("{} · {} (actual)", v.label, v.date_iso)
+                                        } else {
+                                            format!("{} · {}", v.label, v.date_iso)
+                                        };
+                                        if ui.button(lbl).clicked() {
+                                            load_models_vid = Some(v.id);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                if let Some(vid) = load_models_vid {
+                                    self.state.load_visit_models_only(vid);
+                                }
+                            }
                         });
-                        ui.add_space(4.0);
-                        self.draw_ruler_measurements_list(ui);
+                    },
+                );
+
+                // 2. Mediciones 3D
+                if !self.state.measurements.is_empty() {
+                    let ruler_badge = format!("{} med.", self.state.measurements.len());
+                    inspector_section(
+                        ui,
+                        "m3d_sec_ruler",
+                        "Mediciones 3D",
+                        Some((&ruler_badge, pal.accent_teal)),
+                        true,
+                        |ui| {
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Limpiar todas").clicked() {
+                                        let prev = std::mem::take(&mut self.state.measurements);
+                                        self.state.clear_all_measurement_links();
+                                        self.state
+                                            .push_undo_3d(UndoAction3D::MeasurementsCleared(prev));
+                                        self.state.pending_point = None;
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            self.draw_ruler_measurements_list(ui);
+                        },
+                    );
+                }
+
+                // 3. Análisis Ortodóncico
+                let (ortho_badge, ortho_col) = if let Some(ref ant) = bolton_res.anterior_6 {
+                    (format!("Bolton {:.1}%", ant.ratio_percent), pal.accent_teal)
+                } else {
+                    ("6–6".to_string(), pal.text_muted)
+                };
+                inspector_section(
+                    ui,
+                    "m3d_sec_ortho",
+                    "Análisis Ortodóncico",
+                    Some((&ortho_badge, ortho_col)),
+                    true,
+                    |ui| {
+                        self.draw_orthodontics_tab(ui);
+                    },
+                );
+
+                // 4. Coronas FDI (IA o Geométrica)
+                let (seg_badge, seg_col) = if self.state.is_any_seg_running() {
+                    ("Segmentando…".to_string(), pal.accent_teal)
+                } else {
+                    format_segmentation_badge(
+                        self.state.upper.as_ref().and_then(|a| a.seg_source),
+                        self.state.lower.as_ref().and_then(|a| a.seg_source),
+                    )
+                };
+                inspector_section(
+                    ui,
+                    "m3d_sec_crowns",
+                    "Coronas FDI (IA)",
+                    Some((&seg_badge, seg_col)),
+                    false,
+                    |ui| {
+                        self.draw_segmentation_tab(ui);
                     },
                 );
             }
-
-            // 3. Análisis Ortodóncico
-            let bolton_res = self.state.bolton.evaluate();
-            let (ortho_badge, ortho_col) = if let Some(ref ant) = bolton_res.anterior_6 {
-                (format!("Bolton {:.1}%", ant.ratio_percent), ACCENT_TEAL)
-            } else {
-                ("6–6".to_string(), TEXT_MUTED)
-            };
-            inspector_section(
-                ui,
-                "m3d_sec_ortho",
-                "Análisis Ortodóncico",
-                Some((&ortho_badge, ortho_col)),
-                true,
-                |ui| {
-                    self.draw_orthodontics_tab(ui);
-                },
-            );
-
-            // 4. Coronas FDI (IA o Geométrica)
-            let (seg_badge, seg_col) = if self.state.is_any_seg_running() {
-                ("Segmentando…".to_string(), ACCENT_TEAL)
-            } else {
-                format_segmentation_badge(
-                    self.state.upper.as_ref().and_then(|a| a.seg_source),
-                    self.state.lower.as_ref().and_then(|a| a.seg_source),
-                )
-            };
-            inspector_section(
-                ui,
-                "m3d_sec_crowns",
-                "Coronas FDI (IA)",
-                Some((&seg_badge, seg_col)),
-                false,
-                |ui| {
-                    self.draw_segmentation_tab(ui);
-                },
-            );
-
-            // 5. Simulador de Alineamiento
-            let has_sim = self.state.sim_upper.is_some() || self.state.sim_lower.is_some();
-            let sim_badge = if has_sim {
-                format!("{:.0}%", self.state.sim_progress * 100.0)
-            } else {
-                "Sillón".to_string()
-            };
-            inspector_section(
-                ui,
-                "m3d_sec_sim",
-                "Simulador de Alineamiento",
-                Some((
-                    &sim_badge,
-                    if has_sim { ACCENT_EMERALD } else { TEXT_MUTED },
-                )),
-                false,
-                |ui| {
-                    self.draw_simulator_tab(ui);
-                },
-            );
-
-            // 6. Oclusograma 3D (Contactos)
-            let (occ_badge, occ_col) = if self.state.occlusogram_enabled {
-                if let Some(st) = self.state.occlusogram_stats_upper {
-                    (format!("mín. {:.2} mm", st.min_distance_mm), ACCENT_EMERALD)
+            Models3DInspectorTab::Simulation => {
+                let has_sim = self.state.sim_upper.is_some() || self.state.sim_lower.is_some();
+                let sim_badge = if has_sim {
+                    format!("{:.0}%", self.state.sim_progress * 100.0)
                 } else {
-                    ("Activo".to_string(), ACCENT_TEAL)
-                }
-            } else {
-                ("Sup↔Inf".to_string(), TEXT_MUTED)
-            };
-            inspector_section(
-                ui,
-                "m3d_sec_occluso",
-                "Oclusograma 3D (Contactos)",
-                Some((&occ_badge, occ_col)),
-                false,
-                |ui| {
-                    self.draw_occlusogram_tab(ui);
-                },
-            );
+                    "Sillón".to_string()
+                };
+                inspector_section(
+                    ui,
+                    "m3d_sec_sim",
+                    "Simulador de Alineamiento",
+                    Some((
+                        &sim_badge,
+                        if has_sim {
+                            pal.accent_emerald
+                        } else {
+                            pal.text_muted
+                        },
+                    )),
+                    true,
+                    |ui| {
+                        self.draw_simulator_tab(ui);
+                    },
+                );
 
-            // 7. Registro ICP & Mapa de Calor
-            let (icp_badge, icp_col) = if let Some(ref res) = self.state.icp_last_result {
-                (format!("RMSE {:.2} mm", res.rmse_mm), ACCENT_EMERALD)
-            } else {
-                ("—".to_string(), TEXT_MUTED)
-            };
-            inspector_section(
-                ui,
-                "m3d_sec_icp",
-                "Registro ICP & Mapa de Calor",
-                Some((&icp_badge, icp_col)),
-                false,
-                |ui| {
-                    self.draw_registration_icp_tab(ui);
-                },
-            );
-
-            // 7. Zócalos 3D (Impresión)
-            let active_base_rep = match self.state.base_target_arch {
-                orthocraft_core::ArchKind::Upper => self.state.base_report_upper.as_ref(),
-                orthocraft_core::ArchKind::Lower => self.state.base_report_lower.as_ref(),
-            };
-            let (base_badge, base_col) = if let Some(rep) = active_base_rep {
-                if rep.is_watertight() {
-                    (
-                        format!("✓ {:.1} mL", rep.estimated_volume_cm3),
-                        ACCENT_EMERALD,
-                    )
+                let (occ_badge, occ_col) = if self.state.occlusogram_enabled {
+                    if let Some(st) = self.state.occlusogram_stats_upper {
+                        (
+                            format!("mín. {:.2} mm", st.min_distance_mm),
+                            pal.accent_emerald,
+                        )
+                    } else {
+                        ("Activo".to_string(), pal.accent_teal)
+                    }
                 } else {
-                    (format!("{} bordes", rep.open_boundary_edges), ACCENT_AMBER)
-                }
-            } else {
-                ("STL 3D".to_string(), TEXT_MUTED)
-            };
-            inspector_section(
-                ui,
-                "m3d_sec_bases",
-                "Zócalos 3D (Impresión)",
-                Some((&base_badge, base_col)),
-                false,
-                |ui| {
-                    self.draw_base_builder_tab(ui);
-                },
-            );
+                    ("Sup↔Inf".to_string(), pal.text_muted)
+                };
+                inspector_section(
+                    ui,
+                    "m3d_sec_occluso",
+                    "Oclusograma 3D (Contactos)",
+                    Some((&occ_badge, occ_col)),
+                    both_loaded,
+                    |ui| {
+                        self.draw_occlusogram_tab(ui);
+                    },
+                );
+            }
+            Models3DInspectorTab::PrintAndIcp => {
+                let (icp_badge, icp_col) = if let Some(ref res) = self.state.icp_last_result {
+                    (format!("RMSE {:.2} mm", res.rmse_mm), pal.accent_emerald)
+                } else {
+                    ("—".to_string(), pal.text_muted)
+                };
+                inspector_section(
+                    ui,
+                    "m3d_sec_icp",
+                    "Registro ICP & Mapa de Calor",
+                    Some((&icp_badge, icp_col)),
+                    true,
+                    |ui| {
+                        self.draw_registration_icp_tab(ui);
+                    },
+                );
+
+                let active_base_rep = match self.state.base_target_arch {
+                    orthocraft_core::ArchKind::Upper => self.state.base_report_upper.as_ref(),
+                    orthocraft_core::ArchKind::Lower => self.state.base_report_lower.as_ref(),
+                };
+                let (base_badge, base_col) = if let Some(rep) = active_base_rep {
+                    if rep.is_watertight() {
+                        (
+                            format!("✓ {:.1} mL", rep.estimated_volume_cm3),
+                            pal.accent_emerald,
+                        )
+                    } else {
+                        (
+                            format!("{} bordes", rep.open_boundary_edges),
+                            pal.accent_amber,
+                        )
+                    }
+                } else {
+                    ("STL 3D".to_string(), pal.text_muted)
+                };
+                inspector_section(
+                    ui,
+                    "m3d_sec_bases",
+                    "Zócalos 3D (Impresión)",
+                    Some((&base_badge, base_col)),
+                    true,
+                    |ui| {
+                        self.draw_base_builder_tab(ui);
+                    },
+                );
+            }
         });
     }
 }
@@ -1334,6 +1445,7 @@ pub(crate) fn format_segmentation_badge(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn format_case_pipeline_tabs(
     n_photos: usize,
     n_rx: usize,

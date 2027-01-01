@@ -66,7 +66,7 @@ fn main() -> eframe::Result<()> {
         "OrthoCraft",
         options,
         Box::new(|cc| {
-            theme::apply_clinical_dark_theme(&cc.egui_ctx);
+            theme::apply_clinical_theme(&cc.egui_ctx, theme::ClinicalTheme::default());
             if let Some(ref wgpu_state) = cc.wgpu_render_state {
                 orthocraft_render::renderer::init_renderer(wgpu_state);
             }

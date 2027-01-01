@@ -7,9 +7,7 @@ use orthocraft_core::ArchKind;
 use orthocraft_render::{CameraPreset, UpAxis, ViewportCallback, ViewportScene};
 
 use crate::state::{ToolMode, UndoAction3D};
-use crate::theme::{
-    ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL, BG_VIEWPORT, BORDER_SUBTLE, TEXT_MUTED,
-};
+use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL};
 
 use super::OrthoCraftApp;
 
@@ -281,7 +279,7 @@ impl OrthoCraftApp {
             scene: ViewportScene {
                 camera: self.state.camera.clone(),
                 arches: self.state.render_states(),
-                clear_color: BG_VIEWPORT,
+                clear_color: crate::theme::viewport_3d_clear_color(self.state.clinical_theme),
             },
             viewport_size_px: viewport_px,
         };
@@ -299,34 +297,34 @@ impl OrthoCraftApp {
 
         // Empty-state prompt when no STL is loaded
         if self.state.upper.is_none() && self.state.lower.is_none() {
+            let pal = crate::theme::palette(ui.ctx());
             let center = rect.center();
             egui::Area::new(egui::Id::unique("empty_viewport_prompt"))
                 .fixed_pos(center - Vec2::new(190.0, 90.0))
                 .show(ui.ctx(), |ui| {
-                    egui::Frame::NONE
-                        .fill(Color32::from_rgba_unmultiplied(20, 23, 29, 230))
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::same(20))
+                    crate::theme::floating_hud_frame(ui.ctx())
+                        .inner_margin(egui::Margin::same(22))
                         .show(ui, |ui| {
                             ui.set_width(340.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
                                     RichText::new("Sin modelos cargados")
                                         .strong()
-                                        .size(16.0)
-                                        .color(Color32::WHITE),
+                                        .size(16.5)
+                                        .color(pal.text_strong),
                                 );
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(
-                                        "Arrastra archivos .STL aquí o selecciona cada arcada desde el panel derecho.",
+                                        "Arrastra archivos .STL, .PLY o .OBJ aquí o cárgalos desde el inspector.",
                                     )
                                     .size(12.5)
-                                    .color(TEXT_MUTED),
+                                    .color(pal.text_muted),
                                 );
-                                ui.add_space(12.0);
-                                if ui.button("Cargar modelos Demo").clicked() {
+                                ui.add_space(14.0);
+                                if crate::theme::primary_pill_button(ui, "Cargar modelos Demo")
+                                    .clicked()
+                                {
                                     self.state.load_demo_arches();
                                 }
                             });
@@ -351,11 +349,7 @@ impl OrthoCraftApp {
             .pivot(egui::Align2::RIGHT_TOP)
             .fixed_pos(Pos2::new(rect.right() - 12.0, rect.top() + 12.0))
             .show(ui.ctx(), |ui| {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(20, 23, 29, 218))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(10, 7))
+                crate::theme::floating_hud_frame(ui.ctx())
                     .show(ui, |ui| {
                         ui.spacing_mut().slider_width = 78.0;
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
@@ -457,6 +451,20 @@ impl OrthoCraftApp {
                                     self.state.save_user_preferences();
                                 }
                             }
+                            if self.state.upper.is_some() && self.state.lower.is_some() {
+                                let occ = self.state.occlusogram_enabled;
+                                if ui
+                                    .selectable_label(
+                                        occ,
+                                        RichText::new("Oclusograma").size(11.5),
+                                    )
+                                    .on_hover_text("Activar/desactivar mapa de contactos oclusales 3D")
+                                    .clicked()
+                                {
+                                    self.state.occlusogram_enabled = !occ;
+                                    self.state.refresh_occlusogram();
+                                }
+                            }
                         });
                     });
             });
@@ -465,13 +473,10 @@ impl OrthoCraftApp {
     fn draw_viewport_views_hud(&mut self, ui: &Ui, rect: Rect) {
         egui::Area::new(egui::Id::unique("viewport_views_hud"))
             .pivot(egui::Align2::CENTER_BOTTOM)
-            .fixed_pos(Pos2::new(rect.center().x, rect.bottom() - 12.0))
+            .fixed_pos(Pos2::new(rect.center().x, rect.bottom() - 14.0))
             .show(ui.ctx(), |ui| {
-                egui::Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(20, 23, 29, 218))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(8, 5))
+                crate::theme::floating_hud_frame(ui.ctx())
+                    .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);

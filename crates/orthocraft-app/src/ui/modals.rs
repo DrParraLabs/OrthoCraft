@@ -1035,18 +1035,21 @@ impl OrthoCraftApp {
             ));
         }
 
+        let pal = crate::theme::palette(ui.ctx());
         let rect = ui.available_rect_before_wrap();
         let center = rect.center();
-        let card_w = 560.0;
-        let card_h = 440.0;
+        let card_w = 640.0;
+        let card_h = 430.0;
 
-        // Top-right dedicated actions bar on the welcome splash (Update & Configuration)
+        // Top-right dedicated actions bar on the welcome splash (Update, Config, Theme)
         egui::Area::new(egui::Id::unique("welcome_topbar_area"))
-            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 14.0))
+            .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-18.0, 14.0))
             .show(ui.ctx(), |ui| {
                 ui.horizontal(|ui| {
                     let upd_label = if self.state.updater.has_update() {
-                        RichText::new("● Actualizar").strong().color(ACCENT_EMERALD)
+                        RichText::new("● Actualizar")
+                            .strong()
+                            .color(pal.accent_emerald)
                     } else {
                         RichText::new("Actualizar")
                     };
@@ -1068,20 +1071,20 @@ impl OrthoCraftApp {
                         self.state.show_model_setup = true;
                     }
                     let theme_lbl = match self.state.clinical_theme {
-                        crate::theme::ClinicalTheme::DarkRadiology => "☀ Claro",
                         crate::theme::ClinicalTheme::LightClinic => "🌙 Oscuro",
+                        crate::theme::ClinicalTheme::DarkRadiology => "☀ Claro",
                     };
                     if ui
                         .button(theme_lbl)
-                        .on_hover_text("Cambiar entre tema Oscuro (Radiología) y Claro (Consulta)")
+                        .on_hover_text("Cambiar entre tema Claro (Consulta) y Oscuro (Radiología)")
                         .clicked()
                     {
                         self.state.clinical_theme = match self.state.clinical_theme {
-                            crate::theme::ClinicalTheme::DarkRadiology => {
-                                crate::theme::ClinicalTheme::LightClinic
-                            }
                             crate::theme::ClinicalTheme::LightClinic => {
                                 crate::theme::ClinicalTheme::DarkRadiology
+                            }
+                            crate::theme::ClinicalTheme::DarkRadiology => {
+                                crate::theme::ClinicalTheme::LightClinic
                             }
                         };
                         self.state.save_user_preferences();
@@ -1095,45 +1098,64 @@ impl OrthoCraftApp {
                 ui.set_width(card_w);
                 ui.vertical_centered(|ui| {
                     if let Some(ref tex) = self.state.logo_texture {
-                        ui.add(egui::Image::new((tex.id(), Vec2::splat(78.0))));
+                        ui.add(egui::Image::new((tex.id(), Vec2::splat(74.0))));
                         ui.add_space(8.0);
                     }
                     ui.label(
                         RichText::new("OrthoCraft")
                             .strong()
-                            .size(26.0)
-                            .color(crate::theme::palette(ui.ctx()).text_strong),
+                            .size(28.0)
+                            .color(pal.text_strong),
                     );
-                    ui.label(
-                        RichText::new("Ortodoncia Digital · 100% Local y Privado")
-                            .size(13.0)
-                            .color(ACCENT_EMERALD),
-                    );
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(pal.accent_emerald.gamma_multiply(0.14))
+                        .corner_radius(egui::CornerRadius::same(14))
+                        .inner_margin(egui::Margin::symmetric(12, 4))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Ortodoncia Digital · 100% Local y Privado")
+                                    .strong()
+                                    .size(11.5)
+                                    .color(pal.accent_emerald),
+                            );
+                        });
                 });
 
-                ui.add_space(20.0);
+                ui.add_space(22.0);
 
                 ui.columns(2, |cols| {
-                    // Option 1: Ver Pacientes
+                    // Option 1: Ver Pacientes (Encrypted Vault)
                     card_frame(&mut cols[0], |ui| {
-                        ui.set_min_height(165.0);
+                        ui.set_min_height(178.0);
                         ui.label(
-                            RichText::new("Ver Pacientes")
+                            RichText::new("Pacientes")
                                 .strong()
-                                .size(16.0)
-                                .color(crate::theme::palette(ui.ctx()).text_strong),
+                                .size(17.0)
+                                .color(pal.text_strong),
                         );
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Abre la vault cifrada (XChaCha20-Poly1305 · Keychain) para gestionar pacientes, visitas y retomar STL, cefalometrías y fotografías clínicas.",
+                                "Abre tu vault local cifrada (XChaCha20-Poly1305) para gestionar fichas, visitas e historial de STL, radiografías y fotografías.",
                             )
-                            .size(12.0)
-                            .color(TEXT_MUTED),
+                            .size(12.2)
+                            .color(pal.text_muted),
                         );
-                        ui.add_space(16.0);
+                        ui.add_space(26.0);
                         if ui
-                            .add_sized([230.0, 34.0], egui::Button::new(RichText::new("Abrir Pacientes").strong()))
+                            .add_sized(
+                                [ui.available_width(), 38.0],
+                                egui::Button::new(
+                                    RichText::new("Abrir Pacientes")
+                                        .strong()
+                                        .size(13.0)
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(pal.accent_teal)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(egui::CornerRadius::same(19)),
+                            )
                             .clicked()
                         {
                             self.state.ensure_vault_open();
@@ -1141,56 +1163,93 @@ impl OrthoCraftApp {
                         }
                     });
 
-                    // Option 2: Análisis Rápido (En memoria)
+                    // Option 2: Análisis Rápido (In-memory 2×2 launchpad)
                     card_frame(&mut cols[1], |ui| {
-                        ui.set_min_height(165.0);
+                        ui.set_min_height(178.0);
                         ui.label(
                             RichText::new("Análisis Rápido")
                                 .strong()
-                                .size(16.0)
-                                .color(crate::theme::palette(ui.ctx()).text_strong),
+                                .size(17.0)
+                                .color(pal.text_strong),
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(4.0);
                         ui.label(
-                            RichText::new(
-                                "Trabaja 100% en memoria sin guardar datos en disco. Elige el módulo:",
-                            )
-                            .size(12.0)
-                            .color(TEXT_MUTED),
+                            RichText::new("En memoria, sin guardar datos en disco.")
+                                .size(11.8)
+                                .color(pal.text_muted),
                         );
                         ui.add_space(10.0);
-                        if ui
-                            .add_sized([230.0, 28.0], egui::Button::new("1. Fotografías Clínicas"))
-                            .clicked()
-                        {
-                            self.state.enter_quick_analysis();
-                            self.state.workspace_mode = WorkspaceMode::ClinicalPhotos;
-                            self.state.show_welcome = false;
-                        }
-                        if ui
-                            .add_sized([230.0, 28.0], egui::Button::new("2. Radiografías (2D)"))
-                            .clicked()
-                        {
-                            self.state.enter_quick_analysis();
-                            self.state.workspace_mode = WorkspaceMode::Cephalometry2D;
-                            self.state.show_welcome = false;
-                        }
-                        if ui
-                            .add_sized([230.0, 28.0], egui::Button::new("3. Modelos 3D (STL)"))
-                            .clicked()
-                        {
-                            self.state.enter_quick_analysis();
-                            self.state.workspace_mode = WorkspaceMode::Models3D;
-                            self.state.show_welcome = false;
-                        }
-                        if ui
-                            .add_sized([230.0, 28.0], egui::Button::new("4. CBCT / DICOM (.dcm)"))
-                            .clicked()
-                        {
-                            self.state.enter_quick_analysis();
-                            self.state.workspace_mode = WorkspaceMode::DicomCbct;
-                            self.state.show_welcome = false;
-                        }
+
+                        let tile_btn = |ui: &mut Ui, title: &str, sub: &str| -> bool {
+                            let w = ui.available_width();
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(w, 52.0),
+                                egui::Sense::click(),
+                            );
+                            let fill = if resp.hovered() {
+                                pal.accent_tonal
+                            } else {
+                                pal.bg_subtle
+                            };
+                            let stroke = if resp.hovered() {
+                                egui::Stroke::new(1.0, pal.accent_teal)
+                            } else {
+                                egui::Stroke::new(1.0, pal.border_subtle)
+                            };
+                            let p = ui.painter_at(rect);
+                            p.rect_filled(rect, egui::CornerRadius::same(10), fill);
+                            p.rect_stroke(
+                                rect,
+                                egui::CornerRadius::same(10),
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                            p.text(
+                                rect.left_top() + Vec2::new(10.0, 10.0),
+                                egui::Align2::LEFT_TOP,
+                                title,
+                                egui::FontId::proportional(12.2),
+                                if resp.hovered() {
+                                    pal.accent_teal
+                                } else {
+                                    pal.text_strong
+                                },
+                            );
+                            p.text(
+                                rect.left_bottom() + Vec2::new(10.0, -9.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                sub,
+                                egui::FontId::proportional(10.0),
+                                pal.text_muted,
+                            );
+                            resp.clicked()
+                        };
+
+                        ui.columns(2, |g| {
+                            if tile_btn(&mut g[0], "Fotografías", "9 vistas · IA") {
+                                self.state.enter_quick_analysis();
+                                self.state.workspace_mode = WorkspaceMode::ClinicalPhotos;
+                                self.state.show_welcome = false;
+                            }
+                            if tile_btn(&mut g[1], "Radiografías", "OPG · Cefalo 2D") {
+                                self.state.enter_quick_analysis();
+                                self.state.workspace_mode = WorkspaceMode::Cephalometry2D;
+                                self.state.show_welcome = false;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.columns(2, |g| {
+                            if tile_btn(&mut g[0], "Modelos 3D", "STL · Bolton · Sim.") {
+                                self.state.enter_quick_analysis();
+                                self.state.workspace_mode = WorkspaceMode::Models3D;
+                                self.state.show_welcome = false;
+                            }
+                            if tile_btn(&mut g[1], "CBCT / DICOM", "MPR · 3D GPU") {
+                                self.state.enter_quick_analysis();
+                                self.state.workspace_mode = WorkspaceMode::DicomCbct;
+                                self.state.show_welcome = false;
+                            }
+                        });
                     });
                 });
 
@@ -1204,23 +1263,43 @@ impl OrthoCraftApp {
 
                 card_frame(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Modelos IA locales:").size(11.5).color(TEXT_MUTED));
                         ui.label(
-                            RichText::new(if cepha_ok { "CEPHA29 ✓" } else { "CEPHA29 (pendiente)" })
+                            RichText::new("Modelos IA locales:")
                                 .size(11.5)
-                                .color(if cepha_ok { ACCENT_EMERALD } else { ACCENT_AMBER }),
+                                .color(pal.text_muted),
                         );
-                        ui.label(RichText::new("·").color(TEXT_MUTED));
                         ui.label(
-                            RichText::new(if imesh_ok { "iMeshSegNet ✓" } else { "iMeshSegNet (opcional)" })
-                                .size(11.5)
-                                .color(if imesh_ok { ACCENT_EMERALD } else { TEXT_MUTED }),
+                            RichText::new(if cepha_ok {
+                                "CEPHA29 ✓"
+                            } else {
+                                "CEPHA29 (pendiente)"
+                            })
+                            .size(11.5)
+                            .color(if cepha_ok {
+                                pal.accent_emerald
+                            } else {
+                                pal.accent_amber
+                            }),
+                        );
+                        ui.label(RichText::new("·").color(pal.text_muted));
+                        ui.label(
+                            RichText::new(if imesh_ok {
+                                "iMeshSegNet ✓"
+                            } else {
+                                "iMeshSegNet (opcional)"
+                            })
+                            .size(11.5)
+                            .color(if imesh_ok {
+                                pal.accent_emerald
+                            } else {
+                                pal.text_muted
+                            }),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
                                     .size(11.0)
-                                    .color(TEXT_MUTED),
+                                    .color(pal.text_muted),
                             );
                         });
                     });
@@ -1233,7 +1312,7 @@ impl OrthoCraftApp {
                             "Uso educativo y de investigación (PolyForm Noncommercial) · No es un dispositivo médico certificado.",
                         )
                         .size(10.5)
-                        .color(TEXT_MUTED),
+                        .color(pal.text_muted),
                     );
                 });
             });
