@@ -6,7 +6,7 @@ use glam::DVec3;
 use orthocraft_core::ArchKind;
 use orthocraft_render::{CameraPreset, UpAxis, ViewportCallback, ViewportScene};
 
-use crate::state::{ToolMode, UndoAction3D};
+use crate::state::{ActiveToolDrawer, ToolMode, UndoAction3D};
 use crate::theme::{ACCENT_AMBER, ACCENT_EMERALD, ACCENT_ROSE, ACCENT_TEAL};
 
 use super::OrthoCraftApp;
@@ -289,18 +289,24 @@ impl OrthoCraftApp {
         // Draw crisp 2D overlays for 3D measurements
         self.draw_measurement_overlays(ui, rect);
 
-        // Always-visible HUD overlays inside the 3D viewport
-        if self.state.upper.is_some() || self.state.lower.is_some() {
-            self.draw_viewport_arch_hud(ui, rect);
+        // Medit-style floating HUD overlays (hidden automatically in Chairside Presentation mode)
+        if !self.state.presentation_mode {
+            self.draw_medit_guide_banner(ui, rect);
+            self.draw_medit_data_tree(ui, rect);
+            self.draw_medit_side_views_rail(ui, rect);
+            self.draw_medit_bottom_dock(ui, rect);
+            self.draw_medit_tool_drawer(ui, rect);
         }
-        self.draw_viewport_views_hud(ui, rect);
 
-        // Empty-state prompt when no STL is loaded
-        if self.state.upper.is_none() && self.state.lower.is_none() {
+        // Empty-state prompt when no STL is loaded and no drawer is open
+        if self.state.upper.is_none()
+            && self.state.lower.is_none()
+            && self.state.active_3d_drawer.is_none()
+        {
             let pal = crate::theme::palette(ui.ctx());
             let center = rect.center();
             egui::Area::new(egui::Id::unique("empty_viewport_prompt"))
-                .fixed_pos(center - Vec2::new(190.0, 90.0))
+                .fixed_pos(center - Vec2::new(185.0, 95.0))
                 .show(ui.ctx(), |ui| {
                     crate::theme::floating_hud_frame(ui.ctx())
                         .inner_margin(egui::Margin::same(22))
@@ -308,7 +314,7 @@ impl OrthoCraftApp {
                             ui.set_width(340.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    RichText::new("Sin modelos cargados")
+                                    RichText::new("Escenario 3D listo")
                                         .strong()
                                         .size(16.5)
                                         .color(pal.text_strong),
@@ -316,17 +322,24 @@ impl OrthoCraftApp {
                                 ui.add_space(6.0);
                                 ui.label(
                                     RichText::new(
-                                        "Arrastra archivos .STL, .PLY o .OBJ aquí o cárgalos desde el inspector.",
+                                        "Arrastra tus archivos .STL, .PLY o .OBJ directamente al lienzo, o abre una arcada.",
                                     )
-                                    .size(12.5)
+                                    .size(12.2)
                                     .color(pal.text_muted),
                                 );
                                 ui.add_space(14.0);
-                                if crate::theme::primary_pill_button(ui, "Cargar modelos Demo")
-                                    .clicked()
-                                {
-                                    self.state.load_demo_arches();
-                                }
+                                ui.horizontal(|ui| {
+                                    ui.add_space(28.0);
+                                    if crate::theme::primary_pill_button(ui, "Abrir modelos…")
+                                        .clicked()
+                                    {
+                                        self.state.active_3d_drawer =
+                                            Some(ActiveToolDrawer::Models);
+                                    }
+                                    if ui.button("Cargar Demo").clicked() {
+                                        self.state.load_demo_arches();
+                                    }
+                                });
                             });
                         });
                 });
@@ -344,20 +357,110 @@ impl OrthoCraftApp {
         }
     }
 
-    fn draw_viewport_arch_hud(&mut self, ui: &Ui, rect: Rect) {
-        egui::Area::new(egui::Id::unique("viewport_arch_hud"))
-            .pivot(egui::Align2::RIGHT_TOP)
-            .fixed_pos(Pos2::new(rect.right() - 12.0, rect.top() + 12.0))
+    /// Medit-style contextual 1-line Guide Message Box at top-center (only when a tool is active).
+    fn draw_medit_guide_banner(&mut self, ui: &Ui, rect: Rect) {
+        let Some(guide) = self.active_step_guidance() else {
+            return;
+        };
+        let pal = crate::theme::palette(ui.ctx());
+        egui::Area::new(egui::Id::unique("medit_guide_banner"))
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(Pos2::new(rect.center().x, rect.top() + 14.0))
             .show(ui.ctx(), |ui| {
                 crate::theme::floating_hud_frame(ui.ctx())
+                    .stroke(Stroke::new(1.2, pal.accent_teal))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(egui::Margin::symmetric(14, 6))
                     .show(ui, |ui| {
-                        ui.spacing_mut().slider_width = 78.0;
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("●").size(10.0).color(pal.accent_teal));
+                            ui.label(
+                                RichText::new(guide)
+                                    .strong()
+                                    .size(11.8)
+                                    .color(pal.text_strong),
+                            );
+                            if ui.small_button("Listo (Esc)").clicked() {
+                                self.state.tool_mode = ToolMode::Navigate;
+                                self.state.pending_point = None;
+                            }
+                        });
+                    });
+            });
+    }
+
+    /// Medit-style collapsible left Data Tree for arches, transparency, display layers, and quick KPIs.
+    fn draw_medit_data_tree(&mut self, ui: &Ui, rect: Rect) {
+        let pal = crate::theme::palette(ui.ctx());
+        egui::Area::new(egui::Id::unique("medit_data_tree"))
+            .pivot(egui::Align2::LEFT_TOP)
+            .fixed_pos(Pos2::new(rect.left() + 14.0, rect.top() + 14.0))
+            .show(ui.ctx(), |ui| {
+                if !self.state.show_data_tree {
+                    crate::theme::floating_hud_frame(ui.ctx())
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(egui::Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Capas ›")
+                                            .strong()
+                                            .size(11.5)
+                                            .color(pal.text_strong),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                self.state.show_data_tree = true;
+                            }
+                        });
+                    return;
+                }
+
+                crate::theme::floating_hud_frame(ui.ctx())
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(216.0);
+                        ui.spacing_mut().slider_width = 86.0;
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Capas")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(pal.text_strong),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("‹")
+                                        .on_hover_text("Plegar árbol de datos")
+                                        .clicked()
+                                    {
+                                        self.state.show_data_tree = false;
+                                    }
+                                    if ui
+                                        .small_button("+")
+                                        .on_hover_text("Cargar / gestionar archivos 3D")
+                                        .clicked()
+                                    {
+                                        self.state.active_3d_drawer =
+                                            Some(ActiveToolDrawer::Models);
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.separator();
 
                         let (upper_lbl, lower_lbl) = if self.state.icp_compare_active {
                             ("Antes", "Después")
                         } else {
-                            ("Sup.", "Inf.")
+                            ("Superior", "Inferior")
                         };
 
                         if let Some(ref mut upper) = self.state.upper {
@@ -366,12 +469,26 @@ impl OrthoCraftApp {
                                     &mut upper.visible,
                                     RichText::new(upper_lbl).size(11.5).strong(),
                                 );
-                                ui.add(
-                                    egui::Slider::new(&mut upper.alpha, 0.15..=1.0)
-                                        .show_value(true)
-                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Slider::new(&mut upper.alpha, 0.15..=1.0)
+                                                .show_value(false),
+                                        );
+                                    },
                                 );
                             });
+                        } else if ui.small_button(format!("+ Cargar {upper_lbl}…")).clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title("Seleccionar modelo 3D Superior")
+                                .add_filter(
+                                    "Modelos 3D",
+                                    &["stl", "STL", "ply", "PLY", "obj", "OBJ"],
+                                )
+                                .pick_file()
+                        {
+                            self.state.load_arch_from_path(ArchKind::Upper, &path);
                         }
 
                         if let Some(ref mut lower) = self.state.lower {
@@ -380,16 +497,28 @@ impl OrthoCraftApp {
                                     &mut lower.visible,
                                     RichText::new(lower_lbl).size(11.5).strong(),
                                 );
-                                ui.add(
-                                    egui::Slider::new(&mut lower.alpha, 0.15..=1.0)
-                                        .show_value(true)
-                                        .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Slider::new(&mut lower.alpha, 0.15..=1.0)
+                                                .show_value(false),
+                                        );
+                                    },
                                 );
                             });
+                        } else if ui.small_button(format!("+ Cargar {lower_lbl}…")).clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title("Seleccionar modelo 3D Inferior")
+                                .add_filter(
+                                    "Modelos 3D",
+                                    &["stl", "STL", "ply", "PLY", "obj", "OBJ"],
+                                )
+                                .pick_file()
+                        {
+                            self.state.load_arch_from_path(ArchKind::Lower, &path);
                         }
 
-                        ui.separator();
-                        let rule_active = self.state.tool_mode == ToolMode::MeasurePointToPoint;
                         let has_any_seg = self
                             .state
                             .upper
@@ -410,100 +539,164 @@ impl OrthoCraftApp {
                                 .lower
                                 .as_ref()
                                 .is_some_and(|a| a.showing_fdi_colors);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(
-                                    rule_active,
-                                    RichText::new("Regla 3D (M)").size(11.5),
-                                )
-                                .on_hover_text("Medir distancia punto a punto en mm sobre el STL (atajo: M)")
-                                .clicked()
-                            {
-                                self.state.tool_mode = if rule_active {
-                                    self.state.pending_point = None;
-                                    ToolMode::Navigate
-                                } else {
-                                    ToolMode::MeasurePointToPoint
-                                };
-                            }
-                            if has_any_seg {
-                                if ui
-                                    .selectable_label(
-                                        any_colored,
-                                        RichText::new("Colores FDI").size(11.5),
-                                    )
-                                    .on_hover_text("Mostrar u ocultar los colores de segmentación FDI sobre los modelos 3D")
-                                    .clicked()
-                                {
-                                    let next = !any_colored;
-                                    self.state.set_segmentation_colors_visible(ArchKind::Upper, next);
-                                    self.state.set_segmentation_colors_visible(ArchKind::Lower, next);
+
+                        if has_any_seg || (self.state.upper.is_some() && self.state.lower.is_some())
+                        {
+                            ui.separator();
+                            ui.horizontal_wrapped(|ui| {
+                                if has_any_seg {
+                                    if ui
+                                        .selectable_label(
+                                            any_colored,
+                                            RichText::new("FDI").size(11.0),
+                                        )
+                                        .on_hover_text("Colores de segmentación por diente FDI")
+                                        .clicked()
+                                    {
+                                        let next = !any_colored;
+                                        self.state
+                                            .set_segmentation_colors_visible(ArchKind::Upper, next);
+                                        self.state
+                                            .set_segmentation_colors_visible(ArchKind::Lower, next);
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            self.state.show_analysis_overlay,
+                                            RichText::new("Medidas").size(11.0),
+                                        )
+                                        .on_hover_text(
+                                            "Overlay 3D de coronas, perímetro y anchuras",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.state.show_analysis_overlay =
+                                            !self.state.show_analysis_overlay;
+                                        self.state.save_user_preferences();
+                                    }
                                 }
-                                if ui
-                                    .selectable_label(
-                                        self.state.show_analysis_overlay,
-                                        RichText::new("Medidas 3D").size(11.5),
-                                    )
-                                    .on_hover_text("Mostrar u ocultar las medidas 3D de coronas, perímetro y anchuras")
-                                    .clicked()
-                                {
-                                    self.state.show_analysis_overlay = !self.state.show_analysis_overlay;
-                                    self.state.save_user_preferences();
+                                if self.state.upper.is_some() && self.state.lower.is_some() {
+                                    let occ = self.state.occlusogram_enabled;
+                                    if ui
+                                        .selectable_label(
+                                            occ,
+                                            RichText::new("Contactos").size(11.0),
+                                        )
+                                        .on_hover_text("Oclusograma 3D de contactos oclusales")
+                                        .clicked()
+                                    {
+                                        self.state.occlusogram_enabled = !occ;
+                                        self.state.refresh_occlusogram();
+                                    }
                                 }
-                            }
-                            if self.state.upper.is_some() && self.state.lower.is_some() {
-                                let occ = self.state.occlusogram_enabled;
-                                if ui
-                                    .selectable_label(
-                                        occ,
-                                        RichText::new("Oclusograma").size(11.5),
-                                    )
-                                    .on_hover_text("Activar/desactivar mapa de contactos oclusales 3D")
-                                    .clicked()
-                                {
-                                    self.state.occlusogram_enabled = !occ;
-                                    self.state.refresh_occlusogram();
+                            });
+                        }
+
+                        // Compact live KPI footer inside Data Tree when metrics exist
+                        let bolton_res = self.state.bolton.evaluate();
+                        let has_disc = self.state.upper_discrepancy.required_space_mm > 0.0;
+                        if bolton_res.anterior_6.is_some() || has_disc {
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if let Some(ref ant) = bolton_res.anterior_6 {
+                                    ui.label(
+                                        RichText::new(format!("Bolton {:.1}%", ant.ratio_percent))
+                                            .strong()
+                                            .size(10.8)
+                                            .color(pal.accent_teal),
+                                    );
                                 }
-                            }
-                        });
+                                if has_disc {
+                                    let d = self.state.upper_discrepancy.evaluate().discrepancy_mm;
+                                    let col = if d >= -1.0 {
+                                        pal.accent_emerald
+                                    } else {
+                                        pal.accent_rose
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("Δ {d:+.1} mm"))
+                                            .strong()
+                                            .size(10.8)
+                                            .color(col),
+                                    );
+                                }
+                            });
+                        }
                     });
             });
     }
 
-    fn draw_viewport_views_hud(&mut self, ui: &Ui, rect: Rect) {
-        egui::Area::new(egui::Id::unique("viewport_views_hud"))
-            .pivot(egui::Align2::CENTER_BOTTOM)
-            .fixed_pos(Pos2::new(rect.center().x, rect.bottom() - 14.0))
+    /// Medit-style slim vertical right Side Toolbar for instant 3D view presets & framing.
+    fn draw_medit_side_views_rail(&mut self, ui: &Ui, rect: Rect) {
+        let pal = crate::theme::palette(ui.ctx());
+        egui::Area::new(egui::Id::unique("medit_side_views_rail"))
+            .pivot(egui::Align2::RIGHT_CENTER)
+            .fixed_pos(Pos2::new(rect.right() - 14.0, rect.center().y - 16.0))
             .show(ui.ctx(), |ui| {
                 crate::theme::floating_hud_frame(ui.ctx())
-                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(5, 8))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                            for preset in [
-                                CameraPreset::Perspective,
-                                CameraPreset::UpperOcclusal,
-                                CameraPreset::LowerOcclusal,
-                                CameraPreset::Frontal,
-                                CameraPreset::RightLateral,
-                                CameraPreset::LeftLateral,
-                            ] {
-                                if ui.small_button(preset.label()).clicked() {
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+                            let views = [
+                                (CameraPreset::Perspective, "3D", "Vista perspectiva 3D"),
+                                (CameraPreset::Frontal, "Fren", "Vista frontal"),
+                                (CameraPreset::UpperOcclusal, "Sup", "Oclusal superior"),
+                                (CameraPreset::LowerOcclusal, "Inf", "Oclusal inferior"),
+                                (CameraPreset::RightLateral, "Der", "Lateral derecha"),
+                                (CameraPreset::LeftLateral, "Izq", "Lateral izquierda"),
+                            ];
+                            for (preset, short, tip) in views {
+                                if ui
+                                    .add_sized(
+                                        [38.0, 24.0],
+                                        egui::Button::new(
+                                            RichText::new(short).size(10.5).color(pal.text_strong),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .corner_radius(CornerRadius::same(7)),
+                                    )
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
                                     self.state.camera.set_preset(preset);
                                     self.state.fit_camera();
                                 }
                             }
                             ui.separator();
                             if ui
-                                .small_button("Encuadrar (F)")
-                                .on_hover_text("Ajustar cámara a los modelos visibles")
+                                .add_sized(
+                                    [38.0, 24.0],
+                                    egui::Button::new(
+                                        RichText::new("Fit")
+                                            .strong()
+                                            .size(10.5)
+                                            .color(pal.accent_teal),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .on_hover_text("Encuadrar modelos (F)")
                                 .clicked()
                             {
                                 self.state.fit_camera();
                             }
-                            ui.separator();
+                            let axis_short = match self.state.camera.up_axis {
+                                UpAxis::YUp => "Y↑",
+                                UpAxis::ZUp => "Z↑",
+                            };
                             if ui
-                                .small_button(self.state.camera.up_axis.label())
+                                .add_sized(
+                                    [38.0, 24.0],
+                                    egui::Button::new(
+                                        RichText::new(axis_short).size(10.5).color(pal.text_muted),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
                                 .on_hover_text(
                                     "Cambiar eje vertical (Y-Up: Medit/iTero · Z-Up: 3Shape/CAD)",
                                 )
@@ -518,6 +711,170 @@ impl OrthoCraftApp {
                         });
                     });
             });
+    }
+
+    /// Medit-style floating Bottom Contextual Dock + bottom-left Undo pill.
+    fn draw_medit_bottom_dock(&mut self, ui: &Ui, rect: Rect) {
+        let pal = crate::theme::palette(ui.ctx());
+
+        // Bottom-left Undo control (Medit Action Control Button)
+        if self.state.can_undo_3d() {
+            egui::Area::new(egui::Id::unique("medit_undo_pill"))
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(Pos2::new(rect.left() + 14.0, rect.bottom() - 14.0))
+                .show(ui.ctx(), |ui| {
+                    crate::theme::floating_hud_frame(ui.ctx())
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Deshacer").size(11.5).color(pal.text_strong),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text("Deshacer última acción 3D (⌘Z)")
+                                .clicked()
+                            {
+                                self.state.undo_3d();
+                            }
+                        });
+                });
+        }
+
+        // Bottom-center Tool Dock
+        egui::Area::new(egui::Id::unique("medit_bottom_dock"))
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(Pos2::new(rect.center().x, rect.bottom() - 14.0))
+            .show(ui.ctx(), |ui| {
+                crate::theme::floating_hud_frame(ui.ctx())
+                    .corner_radius(CornerRadius::same(20))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
+
+                            let dock_btn = |ui: &mut Ui, label: &str, active: bool| -> bool {
+                                let text = if active {
+                                    RichText::new(label)
+                                        .strong()
+                                        .size(11.8)
+                                        .color(pal.accent_teal)
+                                } else {
+                                    RichText::new(label).size(11.8).color(pal.text_strong)
+                                };
+                                ui.add(
+                                    egui::Button::new(text)
+                                        .fill(if active {
+                                            pal.accent_tonal
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(if active {
+                                            Stroke::new(1.0, pal.accent_teal)
+                                        } else {
+                                            Stroke::NONE
+                                        })
+                                        .corner_radius(CornerRadius::same(14))
+                                        .min_size(Vec2::new(0.0, 28.0)),
+                                )
+                                .clicked()
+                            };
+
+                            if dock_btn(
+                                ui,
+                                ActiveToolDrawer::Models.dock_label(),
+                                self.state.active_3d_drawer == Some(ActiveToolDrawer::Models),
+                            ) {
+                                self.state.active_3d_drawer = if self.state.active_3d_drawer
+                                    == Some(ActiveToolDrawer::Models)
+                                {
+                                    None
+                                } else {
+                                    Some(ActiveToolDrawer::Models)
+                                };
+                            }
+
+                            let ruler_on = self.state.tool_mode == ToolMode::MeasurePointToPoint;
+                            if dock_btn(ui, "Regla", ruler_on) {
+                                self.state.tool_mode = if ruler_on {
+                                    self.state.pending_point = None;
+                                    ToolMode::Navigate
+                                } else {
+                                    ToolMode::MeasurePointToPoint
+                                };
+                            }
+
+                            ui.separator();
+
+                            for drawer in [
+                                ActiveToolDrawer::OrthoAnalysis,
+                                ActiveToolDrawer::CrownsAi,
+                                ActiveToolDrawer::Simulator,
+                                ActiveToolDrawer::Occlusogram,
+                                ActiveToolDrawer::IcpHeatmap,
+                                ActiveToolDrawer::Bases3D,
+                            ] {
+                                let active = self.state.active_3d_drawer == Some(drawer);
+                                if dock_btn(ui, drawer.dock_label(), active) {
+                                    self.state.active_3d_drawer =
+                                        if active { None } else { Some(drawer) };
+                                }
+                            }
+                        });
+                    });
+            });
+    }
+
+    /// Medit-style single on-demand floating tool drawer (appears beside the right view rail only when needed).
+    fn draw_medit_tool_drawer(&mut self, ui: &Ui, rect: Rect) {
+        let Some(drawer) = self.state.active_3d_drawer else {
+            return;
+        };
+        let pal = crate::theme::palette(ui.ctx());
+        let max_h = (rect.height() - 104.0).clamp(240.0, 660.0);
+        let mut close_drawer = false;
+        egui::Area::new(egui::Id::unique("medit_tool_drawer"))
+            .pivot(egui::Align2::RIGHT_TOP)
+            .fixed_pos(Pos2::new(rect.right() - 72.0, rect.top() + 14.0))
+            .show(ui.ctx(), |ui| {
+                crate::theme::floating_hud_frame(ui.ctx())
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(342.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(drawer.title())
+                                    .strong()
+                                    .size(13.5)
+                                    .color(pal.text_strong),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text("Cerrar panel y despejar visor")
+                                        .clicked()
+                                    {
+                                        close_drawer = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(max_h)
+                            .show(ui, |ui| {
+                                self.draw_models_3d_drawer_body(ui, drawer);
+                            });
+                    });
+            });
+        if close_drawer {
+            self.state.active_3d_drawer = None;
+        }
     }
 
     fn draw_measurement_overlays(&self, ui: &Ui, rect: Rect) {

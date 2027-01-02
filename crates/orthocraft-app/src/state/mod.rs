@@ -130,22 +130,40 @@ pub enum WorkspaceMode {
     DicomCbct,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Models3DInspectorTab {
-    #[default]
-    Diagnosis,
-    Simulation,
-    PrintAndIcp,
+/// On-demand floating tool drawer in Medit-style 3D workspace (opened from the bottom dock).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveToolDrawer {
+    Models,
+    OrthoAnalysis,
+    CrownsAi,
+    Simulator,
+    Occlusogram,
+    IcpHeatmap,
+    Bases3D,
 }
 
-impl Models3DInspectorTab {
-    pub const ALL: [Self; 3] = [Self::Diagnosis, Self::Simulation, Self::PrintAndIcp];
-
-    pub fn label(self) -> &'static str {
+impl ActiveToolDrawer {
+    pub fn title(self) -> &'static str {
         match self {
-            Self::Diagnosis => "Diagnóstico",
-            Self::Simulation => "Simulación",
-            Self::PrintAndIcp => "ICP y Zócalos",
+            Self::Models => "Modelos 3D y Mediciones",
+            Self::OrthoAnalysis => "Análisis Ortodóncico",
+            Self::CrownsAi => "Coronas FDI (IA)",
+            Self::Simulator => "Simulador de Alineamiento",
+            Self::Occlusogram => "Oclusograma 3D",
+            Self::IcpHeatmap => "Registro ICP y Mapa de Calor",
+            Self::Bases3D => "Zócalos 3D (Impresión)",
+        }
+    }
+
+    pub fn dock_label(self) -> &'static str {
+        match self {
+            Self::Models => "Modelos",
+            Self::OrthoAnalysis => "Análisis",
+            Self::CrownsAi => "Coronas IA",
+            Self::Simulator => "Simulador",
+            Self::Occlusogram => "Oclusograma",
+            Self::IcpHeatmap => "ICP",
+            Self::Bases3D => "Zócalos",
         }
     }
 }
@@ -353,7 +371,8 @@ pub struct AppState {
     pub clinic_logo_cache: Option<(String, orthocraft_ceph::ClinicLogoRgb)>,
     pub logo_texture: Option<eframe::egui::TextureHandle>,
     pub models_stl_auto_collapsed: bool,
-    pub models_3d_tab: Models3DInspectorTab,
+    pub active_3d_drawer: Option<ActiveToolDrawer>,
+    pub show_data_tree: bool,
 
     pub arch_load_error_upper: Option<String>,
     pub arch_load_error_lower: Option<String>,
@@ -511,7 +530,8 @@ impl AppState {
             clinic_logo_cache: None,
             logo_texture: None,
             models_stl_auto_collapsed: false,
-            models_3d_tab: Models3DInspectorTab::default(),
+            active_3d_drawer: None,
+            show_data_tree: true,
             arch_load_error_upper: None,
             arch_load_error_lower: None,
             status_message: None,

@@ -4,18 +4,73 @@ use eframe::egui::{
 };
 
 pub const BG_VIEWPORT: [f64; 3] = [0.067, 0.075, 0.094]; // #111318
-/// Soft clinical daylight 3D stage (`#E6ECF4`-equivalent in linear sRGB for wgpu clear color).
-pub const BG_VIEWPORT_LIGHT: [f64; 3] = [0.79, 0.84, 0.90];
+/// Soft clinical daylight 3D stage (`#ECEFF4`-equivalent in linear sRGB for wgpu clear color, Medit-style).
+pub const BG_VIEWPORT_LIGHT: [f64; 3] = [0.83, 0.86, 0.90];
 pub const BG_PANEL: Color32 = Color32::from_rgb(20, 23, 29);
 pub const BG_CARD: Color32 = Color32::from_rgb(28, 32, 41);
 pub const BG_SECTION_HEADER: Color32 = Color32::from_rgb(30, 35, 45);
 pub const BG_SECTION_BODY: Color32 = Color32::from_rgb(23, 27, 34);
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(46, 52, 66);
-pub const ACCENT_TEAL: Color32 = Color32::from_rgb(56, 189, 248);
-pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(52, 211, 153);
-pub const ACCENT_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
-pub const ACCENT_ROSE: Color32 = Color32::from_rgb(251, 113, 133);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+/// Calibrated clinical accents legible on both Modern Clinical Light (#FFFFFF/#F5F7FA) and Dark Radiology panels.
+pub const ACCENT_TEAL: Color32 = Color32::from_rgb(2, 132, 199); // #0284C7
+pub const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 150, 92); // #10965C
+pub const ACCENT_AMBER: Color32 = Color32::from_rgb(217, 119, 6); // #D97706
+pub const ACCENT_ROSE: Color32 = Color32::from_rgb(225, 29, 72); // #E11D48
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(100, 116, 139); // #64748B
+
+/// Installs native OS sans-serif UI typography (San Francisco on macOS, Segoe UI on Windows,
+/// Inter/DejaVu on Linux) ahead of egui's fallback fonts so the app looks like a native clinical product.
+pub fn install_system_clinical_font(ctx: &egui::Context) {
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+    } else if cfg!(target_os = "windows") {
+        &[
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+            "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ]
+    };
+
+    let mut fonts = egui::FontDefinitions::default();
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "clinical_ui_sans".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "clinical_ui_sans".to_owned());
+            break;
+        }
+    }
+
+    if cfg!(target_os = "macos")
+        && let Ok(bytes) = std::fs::read("/System/Library/Fonts/SFNSMono.ttf")
+    {
+        fonts.font_data.insert(
+            "clinical_ui_mono".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        fonts
+            .families
+            .entry(egui::FontFamily::Monospace)
+            .or_default()
+            .insert(0, "clinical_ui_mono".to_owned());
+    }
+
+    ctx.set_fonts(fonts);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClinicalTheme {
@@ -87,12 +142,12 @@ pub fn palette_for(theme: ClinicalTheme) -> ThemePalette {
             bg_hud: Color32::from_rgba_unmultiplied(20, 23, 29, 232),
             border_subtle: BORDER_SUBTLE,
             text_strong: Color32::from_rgb(236, 240, 248),
-            text_muted: TEXT_MUTED,
-            accent_teal: ACCENT_TEAL,
+            text_muted: Color32::from_rgb(148, 163, 184),
+            accent_teal: Color32::from_rgb(56, 189, 248),
             accent_tonal: Color32::from_rgba_unmultiplied(56, 189, 248, 45),
-            accent_emerald: ACCENT_EMERALD,
-            accent_amber: ACCENT_AMBER,
-            accent_rose: ACCENT_ROSE,
+            accent_emerald: Color32::from_rgb(52, 211, 153),
+            accent_amber: Color32::from_rgb(251, 191, 36),
+            accent_rose: Color32::from_rgb(251, 113, 133),
             shadow_card: Shadow::NONE,
             shadow_hud: Shadow {
                 offset: [0, 4],
@@ -224,23 +279,6 @@ pub fn segmented_tab(
         ui.painter().circle_filled(dot_pos, 2.7, dot_col);
     }
     resp
-}
-
-/// Compact clinical KPI summary chip with tabular numeric emphasis.
-pub fn kpi_chip(ui: &mut egui::Ui, label: &str, value: &str, value_color: Color32) {
-    let pal = palette(ui.ctx());
-    egui::Frame::NONE
-        .fill(pal.bg_subtle)
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(RichText::new(label).size(9.8).color(pal.text_muted));
-                ui.label(RichText::new(value).strong().size(12.5).color(value_color));
-            });
-        });
 }
 
 /// Programmatically opens or collapses an `inspector_section` by its `id_salt`.

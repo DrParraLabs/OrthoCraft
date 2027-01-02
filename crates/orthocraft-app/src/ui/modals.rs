@@ -1071,8 +1071,8 @@ impl OrthoCraftApp {
                         self.state.show_model_setup = true;
                     }
                     let theme_lbl = match self.state.clinical_theme {
-                        crate::theme::ClinicalTheme::LightClinic => "🌙 Oscuro",
-                        crate::theme::ClinicalTheme::DarkRadiology => "☀ Claro",
+                        crate::theme::ClinicalTheme::LightClinic => "Oscuro",
+                        crate::theme::ClinicalTheme::DarkRadiology => "Claro",
                     };
                     if ui
                         .button(theme_lbl)
