@@ -2871,7 +2871,7 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-app"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "dirs",
  "eframe",
@@ -2893,7 +2893,7 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-ceph"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "image",
  "ort",
@@ -2901,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-cli"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "glam",
  "orthocraft-ceph",
@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-core"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "glam",
  "ort",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-dicom"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "dicom-object",
  "thiserror 2.0.24",
@@ -2930,11 +2930,11 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-ortho"
-version = "0.1.13"
+version = "0.1.14"
 
 [[package]]
 name = "orthocraft-render"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "bytemuck",
  "egui",
@@ -2946,7 +2946,7 @@ dependencies = [
 
 [[package]]
 name = "orthocraft-vault"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "argon2",
  "base64 0.22.1",

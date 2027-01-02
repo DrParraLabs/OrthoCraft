@@ -23,7 +23,7 @@
 
 ---
 
-## Preview Status (`v0.1.13-preview`)
+## Preview Status (`v0.1.14-preview`)
 
 - **Platforms**: Actively tested on **macOS (Apple Silicon `arm64`, Metal)**. **Windows** and **Linux** are built and verified continuously in GitHub Actions CI (`fmt`, `clippy -D warnings`, `cargo test --workspace`), with native OS keychain backends configured per platform (`macOS Keychain`, `Windows Credential Manager`, `Linux Secret Service`) and Recovery Key fallback when no keyring daemon is available.
 - **ONNX Runtime**: Optional local AI inference (`CEPHA29`, `iMeshSegNet`, `YuNet`, `CLIP`) currently uses `ort 2.0.0-rc.15` (release candidate) and will migrate to `ort 2.0` stable upon release.
@@ -122,7 +122,7 @@ crates/
 
 ## Installation (Build from Source)
 
-> **Why build from source in `v0.1.13-preview`?**  
+> **Why build from source in `v0.1.14-preview`?**  
 > Pre-built unsigned binaries trigger **macOS Gatekeeper** and **Windows SmartScreen** warnings until notarized releases are published. Compiling locally with Rust takes ~2–3 minutes on the first run and runs natively with zero Gatekeeper warnings.
 
 ### Quick Install with AI (Recommended for Non-Developers)
