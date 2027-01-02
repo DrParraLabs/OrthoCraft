@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs OrthoCraft.app into /Applications (symlinked to target/release/OrthoCraft)
-# so it appears in Spotlight, Launchpad, and the Dock while keeping 1-click in-app updates working.
+# Installs a self-contained, ad-hoc signed OrthoCraft.app into /Applications
+# so it never breaks if target/ is cleaned, while storing repo_root.txt so 1-click in-app updates work.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -18,7 +18,9 @@ fi
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-ln -sf "$BIN" "$APP_DIR/Contents/MacOS/OrthoCraft"
+cp "$BIN" "$APP_DIR/Contents/MacOS/OrthoCraft"
+chmod +x "$APP_DIR/Contents/MacOS/OrthoCraft"
+printf '%s\n' "$REPO_DIR" > "$APP_DIR/Contents/Resources/repo_root.txt"
 if [[ -f "$ICON" ]]; then
   cp "$ICON" "$APP_DIR/Contents/Resources/icon.icns"
 fi
@@ -52,5 +54,10 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "✓ Installed $APP_DIR -> $BIN"
+# Ad-hoc sign so macOS Gatekeeper / LaunchServices accepts the self-contained bundle cleanly.
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+fi
+
+echo "✓ Installed $APP_DIR (copied from $BIN)"
 echo "You can now open OrthoCraft from Applications, Spotlight, or the Dock."

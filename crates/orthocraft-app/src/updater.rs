@@ -353,6 +353,17 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 fn detect_repo_root() -> Option<PathBuf> {
     let is_repo = |p: &Path| p.join(".git").exists() && p.join("Cargo.toml").exists();
     if let Ok(exe) = std::env::current_exe() {
+        // Inside macOS /Applications/OrthoCraft.app/Contents/MacOS/OrthoCraft,
+        // read Contents/Resources/repo_root.txt written by install_macos_app.sh.
+        if let Some(contents_dir) = exe.parent().and_then(Path::parent) {
+            let marker = contents_dir.join("Resources").join("repo_root.txt");
+            if let Ok(raw) = std::fs::read_to_string(marker) {
+                let candidate = PathBuf::from(raw.trim());
+                if is_repo(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
         let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
         for anc in resolved.ancestors() {
             if is_repo(anc) {
@@ -562,14 +573,35 @@ fn run_git_update_and_build(repo: &Path, tx: &mpsc::Sender<BgEvent>) -> Result<P
         "OrthoCraft"
     };
     let exe_path = repo.join("target").join("release").join(bin_name);
-    if exe_path.exists() {
-        Ok(exe_path)
-    } else {
-        Err(format!(
+    if !exe_path.exists() {
+        return Err(format!(
             "No se encontró el binario compilado en {}",
             exe_path.display()
-        ))
+        ));
     }
+
+    // On macOS, refresh /Applications/OrthoCraft.app (copy regular executable + ad-hoc sign)
+    // so Launchpad/Spotlight always launch the new version cleanly.
+    #[cfg(target_os = "macos")]
+    {
+        let app_dir = PathBuf::from("/Applications/OrthoCraft.app");
+        let installer = repo.join("scripts").join("install_macos_app.sh");
+        if app_dir.exists() && installer.is_file() {
+            let _ = tx.send(BgEvent::BuildLine(
+                "Actualizando /Applications/OrthoCraft.app…".into(),
+            ));
+            let mut sh = enriched_command("bash");
+            sh.current_dir(repo).arg(&installer);
+            if run_cmd_stream(&mut sh, tx).is_ok() {
+                let app_exe = app_dir.join("Contents").join("MacOS").join("OrthoCraft");
+                if app_exe.is_file() {
+                    return Ok(app_exe);
+                }
+            }
+        }
+    }
+
+    Ok(exe_path)
 }
 
 #[cfg(test)]
